@@ -26,9 +26,11 @@
 //!   recorded for the host (`present_clock::note_shown`): when it was shown,
 //!   or, for any frame dropped on the way (`drop_packet`), that it was not.
 //!
-//! Ring size: [`CLOCK_SLOTS`]. A copy that finds every slot read by a frame
-//! still waiting takes the oldest waiting frame's slot: that frame would have
-//! given way to a newer one anyway.
+//! Ring size: [`CLOCK_SLOTS`]. A copy takes, of the slots no waiting frame
+//! reads, the one presented longest ago ([`free_slot`]), since its copy waits
+//! for that present. A copy that finds every slot read by a frame still
+//! waiting takes the oldest waiting frame's slot: that frame would have given
+//! way to a newer one anyway.
 
 use std::sync::PoisonError;
 
@@ -68,6 +70,23 @@ const _: () = assert!(
     CLOCK_SLOTS <= super::SNAPSHOT_SLOTS,
     "the slots are the snapshot ring's"
 );
+
+/// The slot a copy takes: of those no waiting frame reads, the one presented longest ago.
+///
+/// A copy into a slot waits on the GPU for the slot's last present, so the
+/// slot whose present is oldest is the one likeliest not to hold the frame
+/// back. The first free slot would, with at most one frame waiting, be the
+/// slot of the frame two before, and every frame would wait for a present
+/// only two frames old: on a display slower than the host's clock, presents
+/// commit at the display's rate, and the game, held to that rate, never gets
+/// ahead far enough for an older frame to give way again. A slot never
+/// presented counts as the oldest; of equals, the lowest index. `None` when a
+/// waiting frame reads every slot.
+pub(super) fn free_slot(inner: &super::Inner) -> Option<usize> {
+    (0..CLOCK_SLOTS)
+        .filter(|&i| !inner.pending.iter().any(|p| p.slot == Some(i)))
+        .min_by_key(|&i| inner.slots[i].as_ref().map_or(0, |slot| slot.shown))
+}
 
 /// What a device presents with under the host's clock.
 ///
@@ -152,9 +171,7 @@ pub fn copy_for_present(
     };
     let mut inner = state.lock();
     let index = loop {
-        if let Some(free) =
-            (0..CLOCK_SLOTS).find(|&i| !inner.pending.iter().any(|p| p.slot == Some(i)))
-        {
+        if let Some(free) = free_slot(&inner) {
             break free;
         }
         // Every slot is read by a frame still waiting: the oldest gives way.
