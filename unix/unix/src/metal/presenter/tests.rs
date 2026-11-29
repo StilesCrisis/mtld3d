@@ -252,6 +252,52 @@ fn slots_prefer_free_then_the_oldest_reader() {
     );
 }
 
+/// A slot read by the present of sequence `shown`, under the host's clock.
+fn presented_slot(shown: u64) -> Slot {
+    let mut slot = slot(0);
+    slot.shown = shown;
+    slot
+}
+
+#[test]
+fn the_clock_copy_takes_the_free_slot_presented_longest_ago() {
+    let mut inner = empty_inner();
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(0),
+        "none allocated: the first"
+    );
+    inner.slots[0] = Some(presented_slot(9));
+    inner.slots[1] = Some(presented_slot(7));
+    inner.slots[2] = Some(presented_slot(8));
+    inner.slots[3] = Some(presented_slot(10));
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(1),
+        "the oldest present, not the first free slot"
+    );
+    inner.pending.push_back(packet(11, Some(1)));
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(2),
+        "a slot a waiting frame reads is not free"
+    );
+    inner.slots[3] = None;
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(3),
+        "a slot never presented counts as the oldest"
+    );
+    for (seq, slot) in [(12, 0), (13, 2), (14, 3)] {
+        inner.pending.push_back(packet(seq, Some(slot)));
+    }
+    assert_eq!(
+        clock::free_slot(&inner),
+        None,
+        "every slot read by a waiting frame"
+    );
+}
+
 #[test]
 fn a_slot_at_another_geometry_is_replaced() {
     let slot = slot(0);
