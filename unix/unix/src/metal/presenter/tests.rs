@@ -306,55 +306,79 @@ const REFRESH_60_NS: u64 = 16_666_667;
 #[test]
 fn only_a_display_slower_than_the_clock_has_surplus_frames() {
     assert_eq!(
-        clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS),
+        clock::slow_present_ns(CABINET_NS, REFRESH_60_NS),
         Some(12_499_998)
     );
-    assert_eq!(clock::min_spacing_ns(CABINET_NS, 8_333_333), None, "120 Hz");
     assert_eq!(
-        clock::min_spacing_ns(REFRESH_60_NS, REFRESH_60_NS),
+        clock::slow_present_ns(CABINET_NS, 8_333_333),
+        None,
+        "120 Hz"
+    );
+    assert_eq!(
+        clock::slow_present_ns(REFRESH_60_NS, REFRESH_60_NS),
         None,
         "a 60 Hz game on a 60 Hz display"
     );
-    assert_eq!(clock::min_spacing_ns(CABINET_NS, 0), None, "unknown rate");
+    assert_eq!(clock::slow_present_ns(CABINET_NS, 0), None, "unknown rate");
 }
 
-/// The frames a captured half-speed rut began with (milliseconds between them): after a
-/// stall three drawables were free, so none waited and all were presented.
+/// Which of the frames due at these microseconds are presented on a 60 Hz display.
+fn presented(due_us: impl Iterator<Item = u64>) -> Vec<bool> {
+    let mut free = 0;
+    due_us
+        .map(|us| {
+            let due = 1_000_000_000 + us * 1000;
+            let shown = !clock::surplus(due, free, REFRESH_60_NS);
+            if shown {
+                free = clock::next_free(due, free, REFRESH_60_NS);
+            }
+            shown
+        })
+        .collect()
+}
+
+/// The frames a captured half-speed rut began with: after a stall three drawables were
+/// free, so none waited and all were presented.
 #[test]
 fn a_burst_after_a_stall_presents_no_more_than_the_display_shows() {
-    let spacing = clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
-    let mut due = 1_000_000_000;
-    let mut last = 0;
-    let mut presented = Vec::new();
-    for gap_us in [0, 49_930, 6_990, 6_800, 7_450, 25_360] {
-        due += gap_us * 1000;
-        let shown = !clock::surplus(due, last, spacing);
-        if shown {
-            last = due;
-        }
-        presented.push(shown);
+    let shown = presented([0, 49_930, 56_920, 63_720, 71_170, 96_530].into_iter());
+    assert_eq!(shown, [true, true, false, true, false, true]);
+}
+
+/// Frames that fit no whole number of times in a refresh still give every refresh one.
+#[test]
+fn frames_of_any_rate_above_the_display_give_every_refresh_one() {
+    for period_us in [8_334, 8_960, 9_700, 11_000, 12_500] {
+        let frames = 600_000_000 / period_us / 100;
+        let count = presented((0..frames).map(|i| i * period_us))
+            .iter()
+            .filter(|shown| **shown)
+            .count();
+        let refreshes = usize::try_from(frames * period_us * 1000 / REFRESH_60_NS).expect("small");
+        assert!(
+            count.abs_diff(refreshes) <= 1,
+            "{period_us} us: {count} frames for {refreshes} refreshes"
+        );
     }
-    assert_eq!(presented, [true, true, false, true, false, true]);
 }
 
 #[test]
 fn surplus_is_nothing_without_a_last_frame_or_behind_a_later_one() {
-    let spacing = clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
-    assert!(!clock::surplus(5, 0, spacing), "the first frame");
+    assert!(!clock::surplus(5, 0, REFRESH_60_NS), "the first frame");
     assert!(
-        !clock::surplus(1_000, 2_000, spacing),
+        !clock::surplus(1_000, 10 * REFRESH_60_NS, REFRESH_60_NS),
         "a clock begun again must not drop every frame"
     );
-    assert!(
-        !clock::surplus(1_000 + 2 * CABINET_NS, 1_000, spacing),
-        "every other tick is each refresh's frame"
+    assert_eq!(
+        clock::next_free(1_000, 10 * REFRESH_60_NS, REFRESH_60_NS),
+        1_000 + REFRESH_60_NS
     );
 }
 
 #[test]
 fn a_full_queue_drains_by_one_frame_a_second() {
     const MS: u64 = 1_000_000;
-    let spacing = clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
+    let slow = clock::slow_present_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
     // As in the captured rut: presents take a refresh, frames commit 8 ms past their time.
     let rut = || clock::Drain {
         now: 5_008 * MS,
@@ -362,7 +386,7 @@ fn a_full_queue_drains_by_one_frame_a_second() {
         last_present: 16_600_000,
         dropped_at: 0,
     };
-    let drains = |drain: &clock::Drain| clock::drains(drain, CABINET_NS, spacing);
+    let drains = |drain: &clock::Drain| clock::drains(drain, CABINET_NS, slow);
     assert!(drains(&rut()));
     assert!(
         !drains(&clock::Drain {
