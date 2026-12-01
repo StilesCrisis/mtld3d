@@ -299,6 +299,98 @@ fn the_clock_copy_takes_the_free_slot_presented_longest_ago() {
     );
 }
 
+/// The cabinet clock's period and a 60 Hz display's refresh, in nanoseconds.
+const CABINET_NS: u64 = 8_334_570;
+const REFRESH_60_NS: u64 = 16_666_667;
+
+#[test]
+fn only_a_display_slower_than_the_clock_has_surplus_frames() {
+    assert_eq!(
+        clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS),
+        Some(12_499_998)
+    );
+    assert_eq!(clock::min_spacing_ns(CABINET_NS, 8_333_333), None, "120 Hz");
+    assert_eq!(
+        clock::min_spacing_ns(REFRESH_60_NS, REFRESH_60_NS),
+        None,
+        "a 60 Hz game on a 60 Hz display"
+    );
+    assert_eq!(clock::min_spacing_ns(CABINET_NS, 0), None, "unknown rate");
+}
+
+/// The frames a captured half-speed rut began with (milliseconds between them): after a
+/// stall three drawables were free, so none waited and all were presented.
+#[test]
+fn a_burst_after_a_stall_presents_no_more_than_the_display_shows() {
+    let spacing = clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
+    let mut due = 1_000_000_000;
+    let mut last = 0;
+    let mut presented = Vec::new();
+    for gap_us in [0, 49_930, 6_990, 6_800, 7_450, 25_360] {
+        due += gap_us * 1000;
+        let shown = !clock::surplus(due, last, spacing);
+        if shown {
+            last = due;
+        }
+        presented.push(shown);
+    }
+    assert_eq!(presented, [true, true, false, true, false, true]);
+}
+
+#[test]
+fn surplus_is_nothing_without_a_last_frame_or_behind_a_later_one() {
+    let spacing = clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
+    assert!(!clock::surplus(5, 0, spacing), "the first frame");
+    assert!(
+        !clock::surplus(1_000, 2_000, spacing),
+        "a clock begun again must not drop every frame"
+    );
+    assert!(
+        !clock::surplus(1_000 + 2 * CABINET_NS, 1_000, spacing),
+        "every other tick is each refresh's frame"
+    );
+}
+
+#[test]
+fn a_full_queue_drains_by_one_frame_a_second() {
+    const MS: u64 = 1_000_000;
+    let spacing = clock::min_spacing_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
+    // As in the captured rut: presents take a refresh, frames commit 8 ms past their time.
+    let rut = || clock::Drain {
+        now: 5_008 * MS,
+        due: 5_000 * MS,
+        last_present: 16_600_000,
+        dropped_at: 0,
+    };
+    let drains = |drain: &clock::Drain| clock::drains(drain, CABINET_NS, spacing);
+    assert!(drains(&rut()));
+    assert!(
+        !drains(&clock::Drain {
+            last_present: 3 * MS,
+            ..rut()
+        }),
+        "presents that finish promptly"
+    );
+    assert!(
+        !drains(&clock::Drain {
+            now: 5_002 * MS,
+            ..rut()
+        }),
+        "a frame about on time"
+    );
+    assert!(
+        !drains(&clock::Drain {
+            dropped_at: 4_500 * MS,
+            ..rut()
+        }),
+        "one was dropped half a second ago"
+    );
+    assert!(drains(&clock::Drain {
+        dropped_at: 4_000 * MS,
+        ..rut()
+    }));
+}
+
 #[test]
 fn a_slot_at_another_geometry_is_replaced() {
     let slot = slot(0);

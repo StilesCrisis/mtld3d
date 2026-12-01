@@ -22,6 +22,11 @@
 //!   finished, older ones giving way. The queue between the game and the
 //!   display is then never deeper than the drawable pool
 //!   (`DRAWABLE_POOL_DEPTH`), so no frames pile up.
+//! * On a display slower than the host's clock a frame is also dropped when no
+//!   newer one is waiting, if the display has no refresh for it ([`surplus`])
+//!   or to empty a queue of presents that stays full ([`drains`]). A game held
+//!   to the display's rate never has two frames waiting, so nothing else would
+//!   ever drop one and the queue would stay full.
 //! * What the display did with each frame the host named a time for is
 //!   recorded for the host (`present_clock::note_shown`): when it was shown,
 //!   or, for any frame dropped on the way (`drop_packet`), that it was not.
@@ -32,7 +37,13 @@
 //! waiting takes the oldest waiting frame's slot: that frame would have given
 //! way to a newer one anyway.
 
-use std::sync::PoisonError;
+use std::{
+    sync::{
+        Arc, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
 use block2::RcBlock;
 use mtld3d_shared::{mtl_handle::MTLCommandQueueKind, perf::NanosSetTimer};
@@ -64,6 +75,9 @@ const NS_PER_S: u128 = NS_PER_SEC as u128;
 /// Nanoseconds in a second.
 const NS_PER_SEC: u64 = 1_000_000_000;
 
+/// At most one frame is dropped to empty the display's queue in this long.
+const DRAIN_INTERVAL_NS: u64 = NS_PER_SEC;
+
 /// Slots a present-bearing frame copies into, under the host's clock.
 pub const CLOCK_SLOTS: usize = 4;
 const _: () = assert!(
@@ -88,6 +102,50 @@ pub(super) fn free_slot(inner: &super::Inner) -> Option<usize> {
         .min_by_key(|&i| inner.slots[i].as_ref().map_or(0, |slot| slot.shown))
 }
 
+/// The shortest time between two presents' display times, on a display slower than the clock.
+///
+/// Three quarters of a refresh; `None` on a display that shows every frame of
+/// the clock (a clock period of at least that), or of an unknown rate.
+pub(super) const fn min_spacing_ns(period_ns: u64, refresh_ns: u64) -> Option<u64> {
+    let spacing = refresh_ns / 4 * 3;
+    if period_ns < spacing {
+        Some(spacing)
+    } else {
+        None
+    }
+}
+
+/// Whether the display has no refresh for the frame due at `due_ns`.
+///
+/// The last one presented was due less than `spacing_ns` before it (or no
+/// frame was presented: 0).
+pub(super) const fn surplus(due_ns: u64, last_due_ns: u64, spacing_ns: u64) -> bool {
+    last_due_ns != 0 && due_ns >= last_due_ns && due_ns - last_due_ns < spacing_ns
+}
+
+/// What the choice to drop a frame to empty the display's queue goes by, in nanoseconds.
+pub(super) struct Drain {
+    pub now: u64,
+    pub due: u64,
+    /// How long the last present to finish took, from its commit.
+    pub last_present: u64,
+    /// When a frame was last dropped for it (0: never).
+    pub dropped_at: u64,
+}
+
+/// Whether the frame is dropped so that the display's queue of presents empties by one.
+///
+/// Presents take about a refresh to finish only while one ahead of them waits
+/// for the display, and the frame is then late by more than half a clock
+/// period. A lone frame that is merely late, or a game drawing at the
+/// display's rate on time, does not count.
+pub(super) const fn drains(drain: &Drain, period_ns: u64, spacing_ns: u64) -> bool {
+    drain.last_present >= spacing_ns
+        && drain.now > drain.due.saturating_add(period_ns / 2)
+        && (drain.dropped_at == 0
+            || drain.now.saturating_sub(drain.dropped_at) >= DRAIN_INTERVAL_NS)
+}
+
 /// What a device presents with under the host's clock.
 ///
 /// The queue of its presents and the two events that order them against the
@@ -98,6 +156,14 @@ pub struct ClockPresent {
     copied: Retained<ProtocolObject<dyn MTLEvent>>,
     /// Signalled by a present once it has read its slot, with its sequence.
     shown: Retained<ProtocolObject<dyn MTLEvent>>,
+    /// The host's clock's period.
+    period_ns: u64,
+    /// When the last frame presented was due (0: none, or the host named no time).
+    last_due_ns: AtomicU64,
+    /// How long the last present to finish took, from its commit.
+    last_present_ns: Arc<AtomicU64>,
+    /// When a frame was last dropped to empty the display's queue (0: never).
+    last_drain_ns: AtomicU64,
 }
 
 // SAFETY: Apple documents command queues as thread-safe (any thread creates
@@ -146,6 +212,10 @@ impl ClockPresent {
             queue,
             copied,
             shown,
+            period_ns: clock.num / clock.den,
+            last_due_ns: AtomicU64::new(0),
+            last_present_ns: Arc::new(AtomicU64::new(0)),
+            last_drain_ns: AtomicU64::new(0),
         })
     }
 }
@@ -228,7 +298,7 @@ pub fn copy_for_present(
 /// A drawable, then the frame it shows: the oldest waiting one at the time the
 /// host gave it, or, for a frame without one, the newest finished. `false`
 /// once the state is stopped.
-pub fn present_frame(record: &std::sync::Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
+pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
     let state = record.present();
     let (layer, view) = {
         let inner = state.lock();
@@ -307,6 +377,11 @@ pub fn present_frame(record: &std::sync::Arc<DeviceRecord>, clock: &ClockPresent
     let number = attachment
         .as_deref()
         .map(attachment::Attachment::take_present);
+    if present_at_ns != 0 && unshowable(clock, present_at_ns, now_ns, attachment.as_deref()) {
+        mtld3d_shared::crumb!("clock:surplus", seq);
+        super::pop_and_drop(&mut inner, state);
+        return true;
+    }
     let Some(source) = front
         .slot
         .and_then(|index| inner.slots[index].as_ref())
@@ -352,7 +427,9 @@ pub fn present_frame(record: &std::sync::Arc<DeviceRecord>, clock: &ClockPresent
     }
     super::super::upscale::retire_evicted(&cb, record.upscale());
     let present_ptr = state.present_retired_ptr();
-    let owner = std::sync::Arc::clone(record);
+    let committed_ns = host_now_ns();
+    let last_present_ns = Arc::clone(&clock.last_present_ns);
+    let owner = Arc::clone(record);
     let handler = RcBlock::new(
         move |cb_ptr: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
             // SAFETY: Metal invokes the block with the buffer it ended; the
@@ -361,6 +438,10 @@ pub fn present_frame(record: &std::sync::Arc<DeviceRecord>, clock: &ClockPresent
             if !command::ended(cb) {
                 return;
             }
+            last_present_ns.store(
+                host_now_ns().saturating_sub(committed_ns),
+                Ordering::Relaxed,
+            );
             owner
                 .gpu_time()
                 .record(mtld3d_shared::perf::CommandBufferRole::Present, cb);
@@ -380,6 +461,7 @@ pub fn present_frame(record: &std::sync::Arc<DeviceRecord>, clock: &ClockPresent
     unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&handler)) };
     mtld3d_shared::crumb!("present:commit", seq);
     command::commit_registered(record.pending(), &cb, present_ptr, seq);
+    clock.last_due_ns.store(present_at_ns, Ordering::Relaxed);
     let packet = inner.pending.pop_front();
     inner.committed_present_seq = inner.committed_present_seq.max(seq);
     inner.presented_seq = seq;
@@ -387,6 +469,48 @@ pub fn present_frame(record: &std::sync::Arc<DeviceRecord>, clock: &ClockPresent
     drop(inner);
     state.submit_cv.notify_all();
     drop(packet);
+    true
+}
+
+/// The display's refresh period under the window, in nanoseconds (0: unknown).
+fn refresh_ns(attachment: &attachment::Attachment) -> u64 {
+    u64::try_from(
+        Duration::try_from_secs_f64(attachment.refresh_period_sec()).map_or(0, |d| d.as_nanos()),
+    )
+    .unwrap_or(0)
+}
+
+/// Whether a frame the host named a time for is dropped though no newer one is waiting.
+///
+/// Only on a display slower than the clock ([`min_spacing_ns`]): by
+/// [`surplus`] or by [`drains`], which it records.
+fn unshowable(
+    clock: &ClockPresent,
+    due_ns: u64,
+    now_ns: u64,
+    attachment: Option<&attachment::Attachment>,
+) -> bool {
+    let refresh_ns = attachment.map_or(0, refresh_ns);
+    let Some(spacing_ns) = min_spacing_ns(clock.period_ns, refresh_ns) else {
+        return false;
+    };
+    if surplus(
+        due_ns,
+        clock.last_due_ns.load(Ordering::Relaxed),
+        spacing_ns,
+    ) {
+        return true;
+    }
+    let drain = Drain {
+        now: now_ns,
+        due: due_ns,
+        last_present: clock.last_present_ns.load(Ordering::Relaxed),
+        dropped_at: clock.last_drain_ns.load(Ordering::Relaxed),
+    };
+    if !drains(&drain, clock.period_ns, spacing_ns) {
+        return false;
+    }
+    clock.last_drain_ns.store(now_ns, Ordering::Relaxed);
     true
 }
 
