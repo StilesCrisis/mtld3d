@@ -46,7 +46,7 @@ use mtld3d_shared::{
 
 use super::{
     AttachFlags, AttachLatches, Attachment, HEADROOM_REFRESH_PRESENTS, NewestSurface,
-    UNDISPLAYED_PACED_LIMIT, find, find_by_layer, live, next_unshown_release,
+    UNDISPLAYED_PACED_LIMIT, all_on_layer, find, find_by_layer, live, next_unshown_release,
     publish_backing_scale, publish_screen_sizes, publish_shown_present, refreshes_between,
     register, request_client_surface, request_cursor_kick_all, retain_newest_surface_on,
     test_address_block, undisplayed_run_edge, unregister,
@@ -204,6 +204,40 @@ fn lookup_by_layer_finds_its_own_record() {
     ));
 
     unregister(view_b);
+}
+
+#[test]
+fn lookup_by_a_shared_layer_finds_the_newest_record() {
+    // A native host's two devices on one window: two views, one layer.
+    let older_view = test_address_block();
+    let newer_view = older_view + 0x1000;
+    let layer = older_view + 0x100;
+
+    let older = register(older_view, layer, &latches(AttachFlags::empty(), 1, None));
+    // `attached_at` orders the records; make the two instants distinct.
+    std::thread::sleep(Duration::from_millis(2));
+    let newer = register(newer_view, layer, &latches(AttachFlags::empty(), 1, None));
+    assert!(is_same(&find_by_layer(layer).expect("newest"), &newer));
+    assert!(is_same(&find(older_view).expect("older by view"), &older));
+    let on_layer = all_on_layer(layer);
+    assert_eq!(on_layer.len(), 2, "both records share the layer");
+    assert!(on_layer.iter().any(|att| is_same(att, &older)));
+    assert!(on_layer.iter().any(|att| is_same(att, &newer)));
+    assert!(
+        all_on_layer(layer + 8).is_empty(),
+        "an unattached layer has none"
+    );
+
+    unregister(newer_view);
+    assert!(is_same(
+        &find_by_layer(layer).expect("the older record survives"),
+        &older
+    ));
+    unregister(older_view);
+    assert!(
+        find_by_layer(layer).is_none(),
+        "no record is left on the layer"
+    );
 }
 
 #[test]

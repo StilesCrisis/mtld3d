@@ -897,13 +897,34 @@ pub fn find(view: usize) -> Option<Arc<Attachment>> {
     lock().get(&view).cloned()
 }
 
-/// The live record whose layer is `layer`, if any.
+/// The newest live record whose layer is `layer`, if any.
 ///
-/// A linear scan over a handful of records at most; the callers are the
-/// Reset path, never a present.
+/// A Wine layer belongs to one view, so one record names it. A native
+/// host's layer is shared by every device on its window, and the newest one,
+/// which configured the layer last, is the one a layer-keyed call means. A
+/// linear scan over a handful of records at most; the callers are the Reset
+/// path and teardown, never a present.
 #[must_use]
 pub fn find_by_layer(layer: usize) -> Option<Arc<Attachment>> {
-    lock().values().find(|att| att.layer == layer).cloned()
+    lock()
+        .values()
+        .filter(|att| att.layer == layer)
+        .max_by_key(|att| att.attached_at)
+        .cloned()
+}
+
+/// Every live record whose layer is `layer`.
+///
+/// One in the Wine build; every device on the window on a native host. For
+/// state that belongs to the layer rather than to a device (the gamma ramp),
+/// which every record on it has to follow. A linear scan, off the present path.
+#[must_use]
+pub fn all_on_layer(layer: usize) -> Vec<Arc<Attachment>> {
+    lock()
+        .values()
+        .filter(|att| att.layer == layer)
+        .cloned()
+        .collect()
 }
 
 /// What [`retain_newest_surface_on`] found on a window.
