@@ -1046,11 +1046,15 @@ pub fn live() -> Vec<Arc<Attachment>> {
 /// The marker is the caller's proof that it is on the main thread, where it
 /// goes on to walk the view; the registry only answers whether the record is
 /// still live. This and [`retain_layer`] are the only places a view or a
-/// layer is resurrected from the address a record holds.
+/// layer is resurrected from the address a record holds. A host-table build
+/// has no view: its record's address is the attach's own box.
 pub fn retain_view(
     att: &Arc<Attachment>,
     _mtm: MainThreadMarker,
 ) -> Option<Retained<objc2_app_kit::NSView>> {
+    if cfg!(native_host) {
+        return None;
+    }
     let map = lock();
     if !is_live(&map, att) {
         return None;
