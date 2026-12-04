@@ -2293,7 +2293,7 @@ fmt-check:
 	cd windows && cargo +$(RUST_NIGHTLY) fmt --check
 	cd unix && cargo +$(RUST_NIGHTLY) fmt --check
 
-clippy: clippy-pe-i686 clippy-pe-arm64x clippy-host clippy-native-d3d
+clippy: clippy-pe-i686 clippy-pe-arm64x clippy-host clippy-native-d3d clippy-native-host
 
 # Four independent clippy legs, split by the target they lint for, so CI runs
 # each as a step that names the leg when it fails. No --all-targets on the
