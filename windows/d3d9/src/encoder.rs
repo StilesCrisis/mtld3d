@@ -133,9 +133,17 @@ impl EncoderThread {
         config: &Mtld3dConfig,
         vertex_float_rows: u32,
     ) -> Result<Self, i32> {
-        let cache_path = std::env::current_exe()
-            .ok()
-            .and_then(|exe| exe.parent().map(|parent| parent.join("mtld3d_shaders.bin")))
+        // A native host names the cache's directory (`NativeHost::cache_dir`).
+        let cache_dir = mtld3d_core::native_host::get()
+            .and_then(mtld3d_core::native_host::NativeHost::cache_dir)
+            .map(std::path::PathBuf::from)
+            .or_else(|| {
+                std::env::current_exe()
+                    .ok()
+                    .and_then(|exe| exe.parent().map(std::path::Path::to_path_buf))
+            });
+        let cache_path = cache_dir
+            .map(|dir| dir.join("mtld3d_shaders.bin"))
             .and_then(|path| crate::platform::unix_path(&path));
         if config.shader_cache_enable && cache_path.is_none() {
             mtld3d_shared::log_once_warn!(target: LOG_TARGET, "encoder: cannot translate game shader cache path");

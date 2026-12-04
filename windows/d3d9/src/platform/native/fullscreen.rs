@@ -30,8 +30,29 @@ impl SavedWindow {
     }
 }
 
+/// A native host's mode list (`NativeHost::display_modes`), its current mode first.
+fn host_modes() -> Option<Vec<DisplayModeInfo>> {
+    let host = mtld3d_core::native_host::get()?;
+    Some(
+        host.display_modes()
+            .into_iter()
+            .map(|(width, height, refresh_hz)| DisplayModeInfo {
+                width,
+                height,
+                refresh_hz,
+                bits_per_pel: BITS_PER_PEL,
+            })
+            .collect(),
+    )
+}
+
 /// The main display's current mode, or `None` when CoreGraphics reports none.
+///
+/// A native host's first mode instead, when it installed a table.
 pub fn current_display_mode() -> Option<DisplayModeInfo> {
+    if let Some(modes) = host_modes() {
+        return modes.into_iter().next();
+    }
     let Some(mode) = CGDisplayCopyDisplayMode(CGMainDisplayID()) else {
         mtld3d_shared::log_once_warn!(
             target: LOG_TARGET,
@@ -43,7 +64,12 @@ pub fn current_display_mode() -> Option<DisplayModeInfo> {
 }
 
 /// Every mode the main display lists, in CoreGraphics' order; the caller dedupes.
+///
+/// A native host's list instead, when it installed a table.
 pub fn enumerate_display_modes() -> Vec<DisplayModeInfo> {
+    if let Some(modes) = host_modes() {
+        return modes;
+    }
     // SAFETY: no options dictionary is passed, so there is no generic to get wrong.
     let Some(modes) = (unsafe { CGDisplayCopyAllDisplayModes(CGMainDisplayID(), None) }) else {
         mtld3d_shared::log_once_warn!(

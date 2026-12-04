@@ -82,6 +82,10 @@ pub fn unpack_pacing(bits: u64) -> PresentPacing {
 ///
 /// Bundled so the entry point stays inside clippy's `too_many_arguments`
 /// threshold, the same reason [`PresentPacing`] exists.
+#[cfg_attr(
+    native_host,
+    allow(dead_code, reason = "the host-table build has no Wine sinks to read")
+)]
 pub struct LayerAttachRequest {
     /// The guest window the layer is attached to.
     pub hwnd: u64,
@@ -200,6 +204,7 @@ pub fn backing_pixels(frame: Option<(u32, u32)>, scale: f64) -> Option<(u32, u32
 ///
 /// `(0, 0)` while the view has no frame yet, which the callers treat as "no
 /// answer" rather than a size.
+#[cfg_attr(native_host, allow(dead_code, reason = "only macdrv's attach reads it"))]
 pub fn natural_drawable_size(layer: &objc2_quartz_core::CAMetalLayer) -> (u32, u32) {
     let bounds = layer.bounds();
     points_to_pixels(bounds.size.width, bounds.size.height, layer.contentsScale())

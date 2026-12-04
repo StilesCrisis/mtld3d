@@ -15,7 +15,15 @@ mod frame_signal;
 mod gamma;
 mod gpu_time;
 pub mod handle;
+#[cfg(native_host)]
+mod host_layer;
 mod layer;
+// A host-table build attaches through `host_layer` and leaves `macdrv`'s own
+// attach path, and the request fields only it reads, unused.
+#[cfg_attr(
+    native_host,
+    allow(dead_code, unused_imports, reason = "the host-table build attaches through host_layer")
+)]
 mod macdrv;
 mod null_texture;
 mod pipeline;
@@ -41,11 +49,21 @@ pub use device::{create_command_queue, default_device_info, destroy_command_queu
 pub use frame_signal::{FrameSignal, FrameWait, PACED_PRESENT_CAP};
 pub use gamma::set_gamma_ramp;
 pub use layer::{LayerAttachRequest, PresentPacing};
+// A host-table build attaches, re-paces and retires through the host's layers;
+// the rest of `macdrv` serves it as it serves the native build.
+#[cfg(native_host)]
+pub use host_layer::{
+    INSTALLS_CRASH_HANDLER, attach_metal_layer, detach_metal_layer, present_client_surface,
+    retire_metal_view, set_cursor_overlay, set_display_sync_enabled,
+};
+#[cfg(not(native_host))]
 pub use macdrv::{
-    INSTALLS_CRASH_HANDLER, attach_metal_layer, declare_latency_critical_activity,
-    detach_metal_layer, main_display_panel_pixels, present_client_surface, retain_attached_view,
-    retire_metal_view, run_on_main_thread, run_on_main_thread_async, set_cursor_overlay,
-    set_display_sync_enabled, view_pixels,
+    INSTALLS_CRASH_HANDLER, attach_metal_layer, detach_metal_layer, present_client_surface,
+    retire_metal_view, set_cursor_overlay, set_display_sync_enabled,
+};
+pub use macdrv::{
+    declare_latency_critical_activity, main_display_panel_pixels, retain_attached_view,
+    run_on_main_thread, run_on_main_thread_async, view_pixels,
 };
 pub use mtld3d_shared::perf::init_tracking_enabled;
 pub use pipeline::{create_render_pipeline, destroy_render_pipeline};

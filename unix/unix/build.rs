@@ -12,6 +12,14 @@ fn main() {
     if native_d3d {
         println!("cargo:rustc-cfg=native_d3d");
     }
+    // The host-table build (`make native-host`): the native build presenting
+    // into the layers a host's table answers (`metal/host_layer.rs`).
+    println!("cargo::rustc-check-cfg=cfg(native_host)");
+    println!("cargo:rerun-if-env-changed=MTLD3D_NATIVE_HOST");
+    if native_d3d && std::env::var("MTLD3D_NATIVE_HOST").is_ok_and(|v| !v.is_empty() && v != "0")
+    {
+        println!("cargo:rustc-cfg=native_host");
+    }
 
     // The delegate forward is the Wine host's, so a native build skips it.
     let target = std::env::var("TARGET").unwrap();

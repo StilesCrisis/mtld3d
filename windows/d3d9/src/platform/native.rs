@@ -12,11 +12,12 @@ use std::{path::Path, sync::Once};
 
 use mtld3d_core::{
     address_space::FreeSpace,
+    native_host::{self, InstallError, NativeHost},
     page_box::PageSource,
     shared_texture::{RECORD_LEN, RecordReadError},
 };
 use mtld3d_lock_memory::{LockHeap, Reserve};
-use mtld3d_shared::identity;
+use mtld3d_shared::{Thunks, identity};
 use mtld3d_types::{D3D_OK, D3DERR_INVALIDCALL, STATUS_NOT_SUPPORTED};
 
 use crate::{LOG_TARGET, create9, create9_ex, surface::SurfaceDcSource};
@@ -82,6 +83,64 @@ pub unsafe extern "system" fn set_lock_memory_source(
     }
 }
 
+/// `d3d9metal_init` succeeded.
+const D3D9METAL_OK: i32 = 0;
+/// `d3d9metal_init` was handed a null table.
+const D3D9METAL_E_NULL: i32 = -1;
+/// The table is too short or misses a required callback.
+const D3D9METAL_E_INVALID: i32 = -2;
+/// A table is installed already.
+const D3D9METAL_E_ALREADY: i32 = -3;
+
+/// `d3d9metal_init`: install a host's table, for a host-table build (`include/d3d9metal.h`).
+///
+/// Before the first `Direct3DCreate9`. The table's `alloc_app` becomes the
+/// Lock memory source, as `mtld3d_set_lock_memory_source` would name it.
+///
+/// # Safety
+///
+/// `host` is null or points at a `D3D9MetalHost` whose `size` bytes are
+/// readable and whose callbacks and pointers keep the contract the header
+/// states for the rest of the process.
+#[unsafe(export_name = "d3d9metal_init")]
+pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
+    if host.is_null() {
+        return D3D9METAL_E_NULL;
+    }
+    // SAFETY: the caller's contract, which `install` restates.
+    match unsafe { native_host::install(host) } {
+        Ok(()) => {}
+        Err(InstallError::TooShort | InstallError::MissingCallback) => return D3D9METAL_E_INVALID,
+        Err(InstallError::AlreadyInstalled) => return D3D9METAL_E_ALREADY,
+    }
+    if let Some(host) = native_host::get()
+        && let Some(alloc_app) = host.alloc_app
+    {
+        // SAFETY: the header's contract for `alloc_app` is the source's:
+        // null or `len` bytes at `align` that nothing else uses, callable
+        // from any thread for the rest of the process.
+        let named = unsafe { mtld3d_lock_memory::set_source(alloc_app, host.user) };
+        if !named {
+            log::warn!(
+                target: LOG_TARGET,
+                "d3d9metal_init: the Lock memory source was named already; the host's alloc_app \
+                 is not used",
+            );
+        }
+    }
+    D3D9METAL_OK
+}
+
+/// `d3d9metal_Direct3DCreate9`: an `IDirect3D9`, or null before `d3d9metal_init`.
+#[must_use]
+#[unsafe(export_name = "d3d9metal_Direct3DCreate9")]
+pub extern "C" fn d3d9metal_direct3d_create9(sdk_version: u32) -> *mut c_void {
+    if native_host::get().is_none() {
+        return core::ptr::null_mut();
+    }
+    direct3d_create9(sdk_version)
+}
+
 /// Where Lock memory comes from: the host's source once named, else the global allocator.
 pub fn lock_pages() -> PageSource {
     if mtld3d_lock_memory::has_source() {
@@ -100,8 +159,22 @@ pub fn lock_pages() -> PageSource {
 pub unsafe fn dispatch_unix_call(code: u32, args: *mut c_void) -> i32 {
     let handler =
         mtld3d_unix::DISPATCH_TABLE[usize::try_from(code).expect("a u32 thunk code fits usize")];
+    // A host-table host is told around every thunk but the logger's: a thunk
+    // is where the API side waits (backpressure at `Present`, the frame
+    // latency bound, read-backs, `Reset`, teardown).
+    let logger = code == Thunks::WriteLog as u32
+        || code == Thunks::InitLogger as u32
+        || code == Thunks::OpenLog as u32;
+    let host = native_host::get().filter(|_| !logger);
+    if let Some(host) = host {
+        host.blocking_begin();
+    }
     // SAFETY: the caller's contract is the handler's.
-    unsafe { handler(args) }
+    let status = unsafe { handler(args) };
+    if let Some(host) = host {
+        host.blocking_end();
+    }
+    status
 }
 
 /// Nothing to pin: the host links the library and never unloads it under a device.

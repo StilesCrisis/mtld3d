@@ -585,7 +585,7 @@ TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 #
 # Every target here is phony: the recipes write into cargo's target dirs and the
 # Wine install, never into a file named after the target.
-.PHONY: all windows windows-i686 windows-arm64x unix unix-arm64 \
+.PHONY: native-host all windows windows-i686 windows-arm64x unix unix-arm64 \
 	install install-windows-i686 install-windows-arm64x install-unix-arm64 \
 	bundle version-check production-assert-gate stage stage-build stage-tests \
 	clean-isolated clean-isolated-orphans \
@@ -2420,6 +2420,21 @@ done ; \
 [ $$status = 0 ]
 endef
 
+# The host-table build: the native build for a host whose windows are handles
+# of its own (docs/NATIVE_HOST.md). `native-d3d` with `MTLD3D_NATIVE_HOST=1`,
+# which presents into the layers the host's table answers
+# (`unix/unix/src/metal/host_layer.rs`), into its own target dir, linked as
+# `libd3d9metal.dylib` with the host table's exports beside the native ones.
+NATIVE_HOST_EXPORTS := $(NATIVE_D3D_EXPORTS) _d3d9metal_init _d3d9metal_Direct3DCreate9
+NATIVE_HOST_OUT = $(CURDIR)/windows/target/native-host/$(UNIX_NATIVE_TARGET)/$(PROFILE)
+NATIVE_HOST_DYLIB = $(NATIVE_HOST_OUT)/libd3d9metal.dylib
+
+native-host:
+	$(MAKE) native-d3d \
+		NATIVE_D3D_ENV='env -u MTLD3D_PERF MTLD3D_NATIVE_D3D=1 MTLD3D_NATIVE_HOST=1 CARGO_TARGET_DIR=target/native-host' \
+		NATIVE_D3D_OUT='$(NATIVE_HOST_OUT)' NATIVE_D3D_DYLIB='$(NATIVE_HOST_DYLIB)' \
+		NATIVE_D3D_EXPORTS='$(NATIVE_HOST_EXPORTS)'
+
 clippy-native-d3d:
 	cd windows && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) clippy -p d3d9 --target $(UNIX_NATIVE_TARGET) $(DENY_WARNINGS)
 	cd unix && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) clippy -p mtld3d-unix --all-targets $(DENY_WARNINGS)
@@ -2461,7 +2476,7 @@ native-d3d:
 	[ "$$count" = 1 ] || { cat '$(NATIVE_D3D_BUILD_OUTPUT)' >&2 ; \
 		echo "native-d3d: the build's output above holds $$count different 'note: native-static-libs:' lines; the link needs exactly one" >&2 ; exit 1 ; } ; \
 	cc --target=$(UNIX_NATIVE_TARGET) -mmacosx-version-min=$(NATIVE_D3D_MACOS) -dynamiclib -nodefaultlibs -Wl,-dead_strip -Wl,-no_warn_duplicate_libraries \
-		-Wl,-install_name,@rpath/libd3d9.dylib $(foreach sym,$(NATIVE_D3D_EXPORTS),-Wl,-exported_symbol,$(sym) -Wl,-u,$(sym)) \
+		-Wl,-install_name,@rpath/$(notdir $(NATIVE_D3D_DYLIB)) $(foreach sym,$(NATIVE_D3D_EXPORTS),-Wl,-exported_symbol,$(sym) -Wl,-u,$(sym)) \
 		-o '$(NATIVE_D3D_DYLIB)' '$(NATIVE_D3D_OUT)/libd3d9.a' $$libs
 	$(call NATIVE_EXPORT_GATE,$(NATIVE_D3D_DYLIB))
 
