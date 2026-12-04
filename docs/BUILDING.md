@@ -201,6 +201,15 @@ The leg's known failures, and the rule for them, are in
 build does not cover. `make bundle-native-d3d` packs the native build's two
 release archives, described under [Release bundle](#release-bundle).
 
+`make native-host` builds the same sources a second way, into
+`libd3d9metal.dylib` in `windows/target/native-host`, for a host that presents
+into its own `CAMetalLayer` ([`include/d3d9metal.h`](../include/d3d9metal.h),
+[`ARCHITECTURE.md`](ARCHITECTURE.md#the-host-table-build)).
+`MTLD3D_NATIVE_HOST=1` beside `MTLD3D_NATIVE_D3D=1` sets the unix side's
+`cfg(native_host)`. Its export gate adds the `d3d9metal_*` entry points the
+header declares to the three above (`NATIVE_HOST_EXPORTS`), and its install
+name is `@rpath/libd3d9metal.dylib`. `make clippy-native-host` lints it.
+
 The test legs run with Apple's Metal validation layer on and the Metal HUD
 off; the Makefile says why beside `MTL_HUD_ENABLED`. Setting
 `MTL_HUD_ENABLED=1` on the command line or in the environment turns the HUD

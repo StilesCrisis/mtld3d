@@ -585,7 +585,7 @@ TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 #
 # Every target here is phony: the recipes write into cargo's target dirs and the
 # Wine install, never into a file named after the target.
-.PHONY: native-host all windows windows-i686 windows-arm64x unix unix-arm64 \
+.PHONY: native-host clippy-native-host all windows windows-i686 windows-arm64x unix unix-arm64 \
 	install install-windows-i686 install-windows-arm64x install-unix-arm64 \
 	bundle version-check production-assert-gate stage stage-build stage-tests \
 	clean-isolated clean-isolated-orphans \
@@ -2434,6 +2434,10 @@ native-host:
 		NATIVE_D3D_ENV='env -u MTLD3D_PERF MTLD3D_NATIVE_D3D=1 MTLD3D_NATIVE_HOST=1 CARGO_TARGET_DIR=target/native-host' \
 		NATIVE_D3D_OUT='$(NATIVE_HOST_OUT)' NATIVE_D3D_DYLIB='$(NATIVE_HOST_DYLIB)' \
 		NATIVE_D3D_EXPORTS='$(NATIVE_HOST_EXPORTS)'
+
+clippy-native-host:
+	$(MAKE) clippy-native-d3d \
+		NATIVE_D3D_ENV='env -u MTLD3D_PERF MTLD3D_NATIVE_D3D=1 MTLD3D_NATIVE_HOST=1 CARGO_TARGET_DIR=target/native-host'
 
 clippy-native-d3d:
 	cd windows && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) clippy -p d3d9 --target $(UNIX_NATIVE_TARGET) $(DENY_WARNINGS)
