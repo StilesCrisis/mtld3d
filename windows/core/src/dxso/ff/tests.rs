@@ -230,6 +230,9 @@ fn emits_one_directional_light() {
     );
     assert!(!msl.contains("n = normalize(n)"), "{msl}");
     assert!(msl.contains("ndotl"), "{msl}");
+    // A directional light with no direction lights fully: its direction
+    // row's .w floors N·L.
+    assert!(msl.contains("ndotl = max(ndotl, vs_c[16].w);"), "{msl}");
     assert!(msl.contains("saturate(float4(diffuseAccum.rgb, "), "{msl}");
     // Per-light ambient contribution must be modulated by material ambient —
     // without it, saturate clips highlight detail into flat softness.

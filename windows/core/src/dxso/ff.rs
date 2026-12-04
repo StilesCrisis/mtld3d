@@ -1030,7 +1030,7 @@ fn emit_vertex_blend(out: &mut String, vs: &FfVsKey, needs_normal: bool) {
 //   [14]      material.power in .x (.yzw unused)
 //   [15..62]  per-light × 8 slots, 6 float4s each (light i at base 15+i*6):
 //     +0  position.xyz, light_type (.w; 0 = disabled)
-//     +1  direction.xyz (eye space, normalized), spot falloff (.w)
+//     +1  direction.xyz (eye space, normalized), spot falloff (.w; for a directional light, 1 if it has no direction)
 //     +2  diffuse.rgb, specular alpha (.w)
 //     +3  ambient.rgb, spot_offset (.w)
 //     +4  attenuation0/1/2 (.xyz), range (.w)
@@ -1445,6 +1445,15 @@ fn emit_vs(out: &mut String, vs: &FfVsKey, entry: &str) {
                 // D3DRS_NORMALIZENORMALS), so a magnitude > 1 can push the dot
                 // past 1 — D3D9 clamps the diffuse N·L term.
                 out.push_str("        float ndotl = clamp(dot(n, L), 0.0, 1.0);\n");
+                if is_directional {
+                    // A directional light with no direction lights fully (its
+                    // direction row's .w is 1; see the light packing).
+                    let _ = writeln!(
+                        out,
+                        "        ndotl = max(ndotl, vs_c[{b}].w);",
+                        b = base + 1
+                    );
+                }
                 let _ = writeln!(
                     out,
                     "        diffuseAccum += atten * ndotl * (vs_c[{d}] * {mat_diffuse});",

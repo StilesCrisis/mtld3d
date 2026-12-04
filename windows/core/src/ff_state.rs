@@ -1885,7 +1885,25 @@ impl FfState {
             } else {
                 (0.0, 0.0)
             };
-            dst[base + 1].write([dir[0], dir[1], dir[2], light.falloff.max(1e-6)]);
+            // A directional light's falloff is unused, so its .w says instead
+            // whether the app gave it no direction at all. D3D9 leaves that
+            // undefined (the docs only say not to), and no layer defines it:
+            // the D3D8 runtime passes it through, its software vertex pipeline
+            // zeroes it, Nvidia's driver normalizes it to NaN. DISTORTED's
+            // menus set exactly such a light (white diffuse, direction 0) on
+            // their unshaded backgrounds, and footage of the shipped machine
+            // shows them fully lit, so the shader takes N·L as 1.
+            let dir_w = if active_light.ty == D3DLIGHT_DIRECTIONAL {
+                let d = &light.direction;
+                if d.x == 0.0 && d.y == 0.0 && d.z == 0.0 {
+                    1.0
+                } else {
+                    0.0
+                }
+            } else {
+                light.falloff.max(1e-6)
+            };
+            dst[base + 1].write([dir[0], dir[1], dir[2], dir_w]);
             // The diffuse and ambient alphas are dead in the lighting math
             // (the lit alpha is the material diffuse alpha), so the diffuse
             // row carries the specular alpha the specular sum reads, and the
