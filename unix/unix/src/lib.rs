@@ -15,6 +15,7 @@ mod main_thread_checker;
 mod metal;
 mod shader_prewarm;
 mod shader_programs;
+mod thread_qos;
 
 pub use metal::{
     f64_to_u32_saturating, retain_attached_view, run_on_main_thread, run_on_main_thread_async,
@@ -43,6 +44,16 @@ type UnixCallFn = unsafe extern "C" fn(*mut c_void) -> i32;
 /// Wine reaches it through the two tables above. A `native_d3d` build exports
 /// neither, and `d3d9` indexes it directly.
 pub const DISPATCH_TABLE: [UnixCallFn; Thunks::COUNT] = build_dispatch_table();
+
+/// Choose the frame threads' priority (encoder, submit, presenter).
+///
+/// `true` for high (the user-interactive class), `false` for normal. A
+/// native build's `d3d9metal_set_frame_thread_priority`; threads started
+/// afterwards take it.
+#[cfg(native_d3d)]
+pub fn set_frame_thread_priority(high: bool) {
+    thread_qos::set_frame_thread_priority(high);
+}
 
 /// Every native Rust allocation goes through snmalloc, the allocator the PE side uses.
 ///
