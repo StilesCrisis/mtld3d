@@ -49,8 +49,7 @@ pub const DISPATCH_TABLE: [UnixCallFn; Thunks::COUNT] = build_dispatch_table();
 ///
 /// `true` for high (the user-interactive class), `false` for normal. A
 /// native build's `d3d9metal_set_frame_thread_priority`; threads started
-/// afterwards take it.
-#[cfg(native_d3d)]
+/// afterwards take it. The Wine builds never call it, and run at normal.
 pub fn set_frame_thread_priority(high: bool) {
     thread_qos::set_frame_thread_priority(high);
 }

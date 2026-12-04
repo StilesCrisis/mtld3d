@@ -24,10 +24,6 @@ static HIGH: AtomicBool = AtomicBool::new(false);
 /// Choose the frame threads' priority: `true` for high, `false` for normal.
 ///
 /// Threads started afterwards take it.
-#[cfg_attr(
-    not(native_d3d),
-    allow(dead_code, reason = "only a native host chooses")
-)]
 pub fn set_frame_thread_priority(high: bool) {
     HIGH.store(high, Ordering::Release);
 }
