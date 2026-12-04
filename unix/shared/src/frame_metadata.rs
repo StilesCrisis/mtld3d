@@ -33,6 +33,10 @@ pub struct FrameMetadata {
     pub backbuffer_contents: u32,
     /// The texture a presenting frame shows, 0 for `backbuffer_handle`.
     pub present_texture: u64,
+    /// When the frame's present is shown, in host-clock nanoseconds (0: as soon as it is finished).
+    ///
+    /// Set only under a host's present clock (`present_clock`).
+    pub present_at_ns: u64,
 }
 
 const _: () = {
@@ -41,7 +45,7 @@ const _: () = {
     assert!(core::mem::offset_of!(ArrayRef, address) == 0);
     assert!(core::mem::offset_of!(ArrayRef, count) == 8);
     assert!(core::mem::offset_of!(ArrayRef, reserved) == 12);
-    assert!(size_of::<FrameMetadata>() == 128);
+    assert!(size_of::<FrameMetadata>() == 136);
     assert!(align_of::<FrameMetadata>() == 8);
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_handle) == 0);
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_srgb_handle) == 8);
@@ -60,4 +64,5 @@ const _: () = {
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_sample_count) == 112);
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_contents) == 116);
     assert!(core::mem::offset_of!(FrameMetadata, present_texture) == 120);
+    assert!(core::mem::offset_of!(FrameMetadata, present_at_ns) == 128);
 };

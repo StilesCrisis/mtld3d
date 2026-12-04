@@ -63,12 +63,6 @@ fn panel_hz() -> u32 {
         .unwrap_or(60)
 }
 
-/// How many drawables the layer keeps under the host's present clock (`mtld3d_shared::present_clock`).
-///
-/// The presenter shows the newest frame, and a third drawable would only add
-/// a refresh of latency.
-const CLOCK_DRAWABLES: usize = 2;
-
 /// Attach the host's layer behind `request.hwnd` to the device, and register its record.
 ///
 /// Returns the view handle (the attach's own box), the layer handle and the
@@ -306,11 +300,11 @@ fn configure_layer(
     layer.setPixelFormat(objc2_metal::MTLPixelFormat::BGRA8Unorm);
     apply_shared_settings(layer);
     set_layer_display_sync(layer, display_sync);
-    layer.setMaximumDrawableCount(if mtld3d_shared::present_clock::get().is_some() {
-        CLOCK_DRAWABLES
-    } else {
-        DRAWABLE_POOL_DEPTH
-    });
+    // Under the host's present clock too: there the host's present times set
+    // the latency, and a frame scheduled a refresh ahead needs a drawable
+    // while the one before it is still on screen and the one before that is
+    // being replaced.
+    layer.setMaximumDrawableCount(DRAWABLE_POOL_DEPTH);
     let _ = sync_drawable_size(layer, &ScreenPixels::UNKNOWN, None);
     crate::hud_state::show_row(layer);
     CATransaction::commit();
