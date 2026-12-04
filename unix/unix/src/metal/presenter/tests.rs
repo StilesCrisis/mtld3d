@@ -337,8 +337,9 @@ fn presented(due_us: impl Iterator<Item = u64>) -> Vec<bool> {
         .collect()
 }
 
-/// The frames a captured half-speed rut began with: after a stall three drawables were
-/// free, so none waited and all were presented.
+/// The frames a captured half-speed rut began with.
+///
+/// After a stall three drawables were free, so none waited and all were presented.
 #[test]
 fn a_burst_after_a_stall_presents_no_more_than_the_display_shows() {
     let shown = presented([0, 49_930, 56_920, 63_720, 71_170, 96_530].into_iter());

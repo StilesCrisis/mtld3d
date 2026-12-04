@@ -102,7 +102,7 @@ pub(super) fn free_slot(inner: &super::Inner) -> Option<usize> {
         .min_by_key(|&i| inner.slots[i].as_ref().map_or(0, |slot| slot.shown))
 }
 
-/// How long a present takes at least when it waits for the display, on a display slower than the clock.
+/// The least time a present takes when it waits for a display slower than the clock.
 ///
 /// Three quarters of a refresh; `None` on a display that shows every frame of
 /// the clock (a clock period of at least that), or of an unknown rate.
@@ -121,7 +121,7 @@ pub(super) const fn surplus(due_ns: u64, free_ns: u64, refresh_ns: u64) -> bool 
     due_ns + refresh_ns / 4 < free_ns && free_ns - due_ns <= 2 * refresh_ns
 }
 
-/// The first refresh free once the frame due at `due_ns` is presented, which took the one at `free_ns`.
+/// The first refresh free once the frame due at `due_ns` takes the one at `free_ns`.
 ///
 /// Counted on from the refresh, not from the frame, so a frame a little late
 /// for its refresh does not cost the next one its own; one more than half a
