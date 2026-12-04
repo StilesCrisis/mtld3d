@@ -7,11 +7,15 @@
 //!
 //! This file is reached through a `path` attribute, so its children need one too.
 
-use core::ffi::c_void;
+use core::{
+    ffi::c_void,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use std::{path::Path, sync::Once};
 
 use mtld3d_core::{
     address_space::FreeSpace,
+    capture_chord,
     native_host::{self, InstallError, NativeHost},
     page_box::PageSource,
     shared_texture::{RECORD_LEN, RecordReadError},
@@ -260,9 +264,24 @@ pub fn unix_path(path: &Path) -> Option<String> {
     path.to_str().map(str::to_owned)
 }
 
-/// The capture chord is not read in the native build, which the setup logs.
-pub const fn capture_hotkey_pressed() -> bool {
-    false
+/// Whether the capture chord was pressed since the previous poll, by any device.
+///
+/// Read through a host table's `key_down`; with no table, or no callback, every
+/// key is up and the chord never fires, which the setup logs.
+pub fn capture_hotkey_pressed() -> bool {
+    /// The capture key's state at the previous poll, by any device.
+    ///
+    /// The resource is process-wide: the host's keyboard is one for every
+    /// device, so one latch turns one press into one request.
+    static CAPTURE_KEY_DOWN_LAST: AtomicBool = AtomicBool::new(false);
+    let Some(host) = native_host::get().filter(|host| host.has_key_down()) else {
+        return false;
+    };
+    let down = host.key_down(capture_chord::CAPTURE_KEY);
+    let was_down = CAPTURE_KEY_DOWN_LAST.swap(down, Ordering::Relaxed);
+    capture_chord::chord_pressed(was_down, down, |modifier| {
+        host.key_down(modifier.virtual_key())
+    })
 }
 
 /// No display driver names the adapter: the LUID is zero.
@@ -384,10 +403,17 @@ fn init_once() {
             identity::BUILD,
             identity::ARCH,
         );
-        log::info!(
-            target: LOG_TARGET,
-            "capture: the hotkey chord is not read in the native build",
-        );
+        if native_host::get().is_some_and(NativeHost::has_key_down) {
+            log::info!(
+                target: LOG_TARGET,
+                "capture: the hotkey chord is read through the host's key_down",
+            );
+        } else {
+            log::info!(
+                target: LOG_TARGET,
+                "capture: the hotkey chord is not read in the native build without a host key_down",
+            );
+        }
         log::info!(
             target: LOG_TARGET,
             "Lock memory: {}",

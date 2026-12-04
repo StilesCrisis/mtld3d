@@ -221,6 +221,12 @@ impl NativeHost {
         Some(unsafe { call(self.user, media_time) })
     }
 
+    /// Whether the host installed a `key_down`, so its keyboard can be read.
+    #[must_use]
+    pub const fn has_key_down(&self) -> bool {
+        self.key_down.is_some()
+    }
+
     /// Whether the key with Windows virtual-key code `vkey` is held.
     ///
     /// Every key reads as up when the host installed no `key_down`.
