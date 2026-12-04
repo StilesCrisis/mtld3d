@@ -142,6 +142,7 @@ pub fn attach_metal_layer(
     );
     att.set_min_present_duration(min_duration);
     att.set_refresh_period(1.0 / f64::from(panel_hz));
+    att.set_display_synced(request.pacing.vsync_requested);
     attachment::publish_backing_scale(&att, 1);
     info!(
         target: LOG_TARGET,
@@ -229,6 +230,7 @@ pub fn set_display_sync_enabled(
         set_layer_display_sync(&layer, pacing.vsync_requested);
         CATransaction::commit();
     }
+    att.set_display_synced(pacing.vsync_requested);
     info!(
         target: LOG_TARGET,
         "present: layer {addr:#x} re-paced (vsync {}, maxFps {})",
@@ -243,9 +245,14 @@ pub fn set_display_sync_enabled(
 /// Have the host layer show each drawable on a display refresh when the guest asked for vsync.
 ///
 /// The host owns its window and nothing composites it behind the layer's
-/// back, so a vsync'd present goes out on a refresh, as on Windows. With
-/// vsync off (an `IMMEDIATE` interval) a drawable goes out as soon as it is
-/// ready. Call inside a transaction.
+/// back, so a vsync'd present goes out on a refresh, as on Windows: every
+/// frame is on screen for whole refreshes. With no frame cap such a present
+/// carries no minimum duration ([`Attachment::display_paces_presents`]): one
+/// of exactly a refresh period lost a refresh whenever a frame's earliest
+/// allowed time landed just past a refresh. With vsync off (an
+/// `IMMEDIATE` interval) a drawable goes out as soon as it is ready. The
+/// other builds keep display sync off and paces by the duration alone. Call
+/// inside a transaction.
 fn set_layer_display_sync(layer: &CAMetalLayer, display_sync: bool) {
     layer.setDisplaySyncEnabled(display_sync);
 }
