@@ -22,13 +22,6 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   EXP and EXP2; SM3 shaders own their fog.
 - Every draw call and primitive type, point sprites, user clip planes, all
   sixteen vertex streams, hardware instancing.
-- A directional light set with no direction, (0,0,0), lights every vertex
-  fully (N·L taken as 1). D3D9 leaves such a light undefined, and no layer
-  defines it: the D3D8 runtime passes it through, its software vertex
-  pipeline zeroes it, and Nvidia's 81.98 driver normalizes it to NaN. IIDX 13
-  DistorteD's menus draw their unshaded backgrounds with exactly that light,
-  and footage of the shipped machine shows them fully lit, so that is what
-  it does here.
 - State blocks, occlusion and event queries.
 - D3D's sub-texel precision: a 2D colour sample on a point-filtered stage
   has its coordinate moved up by half of D3D's 1/256-texel step of the

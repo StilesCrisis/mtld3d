@@ -1590,50 +1590,6 @@ fn contiguous_index0_light_packing_is_byte_identical() {
 }
 
 #[test]
-fn directional_light_with_no_direction_flags_full_lighting() {
-    // A directional light set with direction (0,0,0) is undefined in D3D9;
-    // DISTORTED's menu backgrounds use one and are fully lit on the shipped
-    // machine, so the direction row's .w says so.
-    // A real direction leaves .w at 0.
-    use mtld3d_types::{D3DLIGHT_DIRECTIONAL, D3DLIGHT9, D3DVECTOR};
-
-    let pack = |direction: D3DVECTOR| {
-        let mut state = FfState::new();
-        state.set_light(
-            0,
-            &D3DLIGHT9 {
-                type_: D3DLIGHT_DIRECTIONAL,
-                direction,
-                ..D3DLIGHT9::default()
-            },
-        );
-        state.set_light_enabled(0, true);
-        let key = lit_vs_key(&state);
-        let rows = FfState::lights_section_rows(&key);
-        let data = filled_rows(rows, |dst| state.fill_lights_section(&key, dst));
-        data[1]
-    };
-    assert_row_eq(
-        pack(D3DVECTOR {
-            x: 0.0,
-            y: 0.0,
-            z: 0.0,
-        }),
-        [0.0, 0.0, 0.0, 1.0],
-        "no direction lights fully",
-    );
-    assert_row_eq(
-        pack(D3DVECTOR {
-            x: 0.0,
-            y: 0.0,
-            z: 2.0,
-        }),
-        [0.0, 0.0, 1.0, 0.0],
-        "a direction is normalized and lights by N·L",
-    );
-}
-
-#[test]
 fn view_change_marks_lights_dirty() {
     use mtld3d_types::{D3DMATRIX, D3DTS_VIEW};
     let mut state = FfState::new();
