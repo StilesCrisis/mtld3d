@@ -2199,6 +2199,7 @@ pub fn attach_metal_layer(
         backing_width: 0,
         backing_height: 0,
         screen_sizes_ptr: sinks.screen_sizes_ptr(),
+        present_stats_ptr: sinks.present_stats_ptr(),
     };
     if hwnd != 0 {
         unix_call(&mut layer_params);

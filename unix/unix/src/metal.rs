@@ -22,7 +22,11 @@ mod layer;
 // attach path, and the request fields only it reads, unused.
 #[cfg_attr(
     native_host,
-    allow(dead_code, unused_imports, reason = "the host-table build attaches through host_layer")
+    allow(
+        dead_code,
+        unused_imports,
+        reason = "the host-table build attaches through host_layer"
+    )
 )]
 mod macdrv;
 mod null_texture;
@@ -48,7 +52,6 @@ pub use command::{BlitArgs, blit_texture_to_buffer, submit_frame, wait_for_gpu_r
 pub use device::{create_command_queue, default_device_info, destroy_command_queue};
 pub use frame_signal::{FrameSignal, FrameWait, PACED_PRESENT_CAP};
 pub use gamma::set_gamma_ramp;
-pub use layer::{LayerAttachRequest, PresentPacing};
 // A host-table build attaches, re-paces and retires through the host's layers;
 // the rest of `macdrv` serves it as it serves the native build.
 #[cfg(native_host)]
@@ -56,6 +59,7 @@ pub use host_layer::{
     INSTALLS_CRASH_HANDLER, attach_metal_layer, detach_metal_layer, present_client_surface,
     retire_metal_view, set_cursor_overlay, set_display_sync_enabled,
 };
+pub use layer::{LayerAttachRequest, PresentPacing};
 #[cfg(not(native_host))]
 pub use macdrv::{
     INSTALLS_CRASH_HANDLER, attach_metal_layer, detach_metal_layer, present_client_surface,

@@ -122,8 +122,7 @@ pub fn attach_metal_layer(
     // is the view handle and the record's key until `retire_metal_view`
     // gives the box, and the retain with it, back.
     let token = Box::into_raw(Box::new(layer)) as usize;
-    let sink =
-        |ptr: u64| usize::try_from(ptr).expect("PE wire pointer fits host address space");
+    let sink = |ptr: u64| usize::try_from(ptr).expect("PE wire pointer fits host address space");
     let att = attachment::register(
         token,
         layer_addr,
@@ -137,10 +136,12 @@ pub fn attach_metal_layer(
             cursor_kick_sink: 0,
             client_surface_request_sink: 0,
             screen_sizes_sink: 0,
+            present_stats_sink: sink(request.present_stats_sink_ptr),
             client_surface: 0,
         },
     );
     att.set_min_present_duration(min_duration);
+    att.set_refresh_period(1.0 / f64::from(panel_hz));
     attachment::publish_backing_scale(&att, 1);
     info!(
         target: LOG_TARGET,
@@ -273,7 +274,9 @@ fn refresh_attachment(att: &Arc<Attachment>) {
     att.set_headroom(1.0);
     att.set_backing_scale(1);
     let pacing = unpack_pacing(att.pacing_bits());
-    att.set_min_present_duration(min_present_duration(f64::from(panel_hz()), &pacing));
+    let panel_hz = panel_hz();
+    att.set_min_present_duration(min_present_duration(f64::from(panel_hz), &pacing));
+    att.set_refresh_period(1.0 / f64::from(panel_hz));
 }
 
 /// Configure a host layer for the device, in an explicit transaction on the calling thread.

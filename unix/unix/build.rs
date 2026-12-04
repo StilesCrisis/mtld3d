@@ -16,8 +16,7 @@ fn main() {
     // into the layers a host's table answers (`metal/host_layer.rs`).
     println!("cargo::rustc-check-cfg=cfg(native_host)");
     println!("cargo:rerun-if-env-changed=MTLD3D_NATIVE_HOST");
-    if native_d3d && std::env::var("MTLD3D_NATIVE_HOST").is_ok_and(|v| !v.is_empty() && v != "0")
-    {
+    if native_d3d && std::env::var("MTLD3D_NATIVE_HOST").is_ok_and(|v| !v.is_empty() && v != "0") {
         println!("cargo:rustc-cfg=native_host");
     }
 

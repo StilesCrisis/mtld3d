@@ -112,6 +112,8 @@ pub struct LayerAttachRequest {
     pub client_surface_request_sink_ptr: u64,
     /// Where the window's screen sizes are published on the PE side, `0` = nowhere.
     pub screen_sizes_sink_ptr: u64,
+    /// Where the present statistics of the shown drawables are published, `0` = nowhere.
+    pub present_stats_sink_ptr: u64,
     /// `cursor.software`, resolved by attach against the layer mode it picks.
     pub software_cursor: SoftwareCursorPolicy,
 }
@@ -204,7 +206,10 @@ pub fn backing_pixels(frame: Option<(u32, u32)>, scale: f64) -> Option<(u32, u32
 ///
 /// `(0, 0)` while the view has no frame yet, which the callers treat as "no
 /// answer" rather than a size.
-#[cfg_attr(native_host, allow(dead_code, reason = "only macdrv's attach reads it"))]
+#[cfg_attr(
+    native_host,
+    allow(dead_code, reason = "only macdrv's attach reads it")
+)]
 pub fn natural_drawable_size(layer: &objc2_quartz_core::CAMetalLayer) -> (u32, u32) {
     let bounds = layer.bounds();
     points_to_pixels(bounds.size.width, bounds.size.height, layer.contentsScale())
