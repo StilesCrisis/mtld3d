@@ -399,7 +399,11 @@ the host's own opaque pointer, which the library hands back to the table's
 `metal_layer` to find the layer. The table also names the display modes, the
 adapter's PCI ids, the shader cache directory, an optional Lock memory source,
 the application's performance counter and keyboard. That build also exports a
-present clock, a per-frame overlay callback and the frame threads' priority.
+present clock, a per-frame overlay callback, the frame threads' priority,
+`d3d9metal_set_present_params_hook`, a hook that may change the present
+parameters of every device and swap chain as it is made or reset, and for
+Direct3D 8 `d3d9metal_Direct3DCreate8` and `d3d9metal_d3d8_device9`, which
+hands the host the `IDirect3DDevice9` under a D3D8 device.
 `include/d3d9metal.h` in the source repository declares all of it and states
 the contract; [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#the-host-table-build)
 describes how it works. The rest of this file holds for that build too, except

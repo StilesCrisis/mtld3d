@@ -141,6 +141,53 @@ int d3d9metal_init(const D3D9MetalHost *host);
 void *d3d9metal_Direct3DCreate9(unsigned sdk_version);
 
 /*
+ * Direct3DCreate8: an IDirect3D8*, or NULL before d3d9metal_init. Direct3D 8
+ * runs on this library's Direct3D 9: each D3D8 object wraps a D3D9 one and
+ * converts each call into it (the D3D8 interfaces of d3d8.h, at native
+ * pointer size, as NATIVE.md lays out). Also exported as Direct3DCreate8.
+ */
+void *d3d9metal_Direct3DCreate8(unsigned sdk_version);
+
+/*
+ * The IDirect3DDevice9 a D3D8 device runs on, AddRef'd into *out: the device
+ * whose Present, overlay and pacing serve the D3D8 one. The two share one
+ * reference count. D3DERR_INVALIDCALL (0x8876086C) for a NULL out, and with
+ * *out NULL for a device8 that is no D3D8 device of this library.
+ */
+int32_t d3d9metal_d3d8_device9(void *device8, void **out);
+
+/* Which call a present-parameters hook runs around. */
+enum {
+    D3D9METAL_CREATE_DEVICE = 0,               /* CreateDevice, CreateDeviceEx */
+    D3D9METAL_RESET = 1,                       /* Reset, ResetEx */
+    D3D9METAL_CREATE_ADDITIONAL_SWAP_CHAIN = 2 /* CreateAdditionalSwapChain */
+};
+
+/*
+ * A hook on the present parameters of every device and swap chain made or
+ * reset, those the Direct3D 8 layer makes on Direct3D 9 included:
+ * hook(user, kind, device, pp, focus, mode, after) runs on the calling thread
+ * with after 0 just before the call, where the host may change *pp
+ * (a D3DPRESENT_PARAMETERS) and replace *mode, and with after 1 just after it
+ * returns, where the host puts back what it changed in *pp: what the call
+ * reports back to the game is read from *pp then.
+ *
+ * kind is one of the values above. device is the IDirect3DDevice9 the call is
+ * on (for a D3D8 game, the one under its D3D8 device), NULL for CreateDevice.
+ * focus is the focus window CreateDevice was given, and for the others the
+ * device's. mode is NULL for the calls without a display mode; for
+ * CreateDeviceEx and ResetEx it is the address of their D3DDISPLAYMODEEX
+ * pointer, which may itself be NULL, and the call goes on with whatever *mode
+ * holds after the after = 0 call (a windowed Ex call needs NULL). For the calls
+ * on a device the hook runs inside the device's lock, so it must not call into
+ * the device it is told about. Not called for NULL parameters. Process-wide;
+ * a NULL hook removes it.
+ */
+typedef void (*D3D9MetalPresentParamsHook)(void *user, int32_t kind, void *device, void *pp,
+                                           void *focus, void **mode, int32_t after);
+void d3d9metal_set_present_params_hook(D3D9MetalPresentParamsHook hook, void *user);
+
+/*
  * The priority of the threads that produce frames (the encoder, submit and
  * presenter threads): non-zero for high, the user-interactive QoS class, the
  * last to be held off a core (macOS still picks the cores); 0 for normal, the

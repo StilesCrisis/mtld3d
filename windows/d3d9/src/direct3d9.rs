@@ -18,6 +18,7 @@ use mtld3d_core::{
     },
     format_probe::FormatProbeKey,
     multisample,
+    native_host::{PresentParamsCall, PresentParamsSite, around_present_params},
     passes::BackbufferContents,
     present::LayerPacing,
 };
@@ -1640,6 +1641,39 @@ extern "system" fn d3d9_create_device(
     present_params: *mut c_void,
     device: *mut *mut c_void,
 ) -> i32 {
+    let site = PresentParamsSite {
+        kind: PresentParamsCall::CreateDevice,
+        device: core::ptr::null_mut(),
+        pp9: present_params,
+        mode: None,
+    };
+    around_present_params(
+        site,
+        || focus_window,
+        |_| {
+            create_device_body(
+                this,
+                adapter,
+                dev_type,
+                focus_window,
+                behavior_flags,
+                present_params,
+                device,
+            )
+        },
+    )
+}
+
+/// `CreateDevice` past the host's present-parameters hook.
+fn create_device_body(
+    this: *mut c_void,
+    adapter: u32,
+    dev_type: u32,
+    focus_window: *mut c_void,
+    behavior_flags: u32,
+    present_params: *mut c_void,
+    device: *mut *mut c_void,
+) -> i32 {
     create_device_impl(&CreateDeviceArgs {
         this,
         adapter,
@@ -1657,6 +1691,41 @@ extern "system" fn d3d9_create_device(
 /// names, so the two only disagree for a malformed request, which is logged
 /// once and created from the present parameters as `CreateDevice` would.
 extern "system" fn d3d9_create_device_ex(
+    this: *mut c_void,
+    adapter: u32,
+    dev_type: u32,
+    focus_window: *mut c_void,
+    behavior_flags: u32,
+    present_params: *mut c_void,
+    mode: *mut D3DDISPLAYMODEEX,
+    device: *mut *mut c_void,
+) -> i32 {
+    let site = PresentParamsSite {
+        kind: PresentParamsCall::CreateDevice,
+        device: core::ptr::null_mut(),
+        pp9: present_params,
+        mode: Some(mode.cast::<c_void>()),
+    };
+    around_present_params(
+        site,
+        || focus_window,
+        |mode| {
+            create_device_ex_body(
+                this,
+                adapter,
+                dev_type,
+                focus_window,
+                behavior_flags,
+                present_params,
+                mode.cast::<D3DDISPLAYMODEEX>(),
+                device,
+            )
+        },
+    )
+}
+
+/// `CreateDeviceEx` past the host's present-parameters hook, on the mode it left.
+extern "system" fn create_device_ex_body(
     this: *mut c_void,
     adapter: u32,
     dev_type: u32,

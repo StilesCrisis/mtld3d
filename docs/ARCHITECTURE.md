@@ -172,6 +172,19 @@ Beside the table, the library exports:
 
 - `d3d9metal_set_frame_thread_priority`: normal or user-interactive QoS for
   the encoder, submit and presenter threads, taken when each starts.
+- `d3d9metal_set_present_params_hook`
+  (`mtld3d_core::native_host::around_present_params`): a hook around every
+  `CreateDevice`, `CreateDeviceEx`, `Reset`, `ResetEx` and
+  `CreateAdditionalSwapChain`, at the vtable entry (inside the API lock for
+  the calls on a device), told the call, the device, the parameters, the focus window and, for the Ex
+  calls, the address of the display-mode pointer. The host changes the
+  parameters (and may null the mode) before the call and puts them back
+  after, so one place keeps a game windowed and sets its pacing, whether it
+  speaks Direct3D 9 or 8: the D3D8 frontend's calls are D3D9 calls.
+- Direct3D 8: `d3d9metal_Direct3DCreate8`, the D3D8 frontend over this
+  library's D3D9, and `d3d9metal_d3d8_device9`, the `IDirect3DDevice9` under a
+  D3D8 device, so a host that paces and overlays the D3D9 device's `Present`
+  reaches it.
 - `d3d9metal_set_overlay` (`mtld3d_shared::host_overlay`): a callback the
   presenter runs for every frame it presents, in `encode_present` after the
   frame is scaled onto the drawable (or the drawable cleared) and before

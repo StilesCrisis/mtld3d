@@ -442,6 +442,26 @@ extern "system" fn device_show_cursor(this: *mut c_void, show: i32) -> i32 {
     dev!(this, show_cursor, show)
 }
 
+/// The `IDirect3DDevice9` under the D3D8 device `device8`, with a reference for the caller.
+///
+/// `None` when `device8` is null or not a D3D8 device this crate made. The
+/// D3D8 device shares the D3D9 device's count, so the reference is one on
+/// both.
+pub fn device9_of(device8: *mut c_void) -> Option<*mut c_void> {
+    if device8.is_null() {
+        return None;
+    }
+    // SAFETY: a COM object's first field is its vtable pointer; the caller
+    // passes a live object.
+    let vtbl = unsafe { device8.cast::<*const IDirect3DDevice8Vtbl>().read() };
+    if !core::ptr::eq(vtbl, &raw const VTBL) {
+        return None;
+    }
+    let device9 = inner(device8);
+    add_ref9(device9);
+    Some(device9)
+}
+
 /// Run a D3D9 call that takes present parameters on D3D8's, then write back what it chose.
 fn with_present_parameters(
     params: *mut D3DPRESENT_PARAMETERS8,

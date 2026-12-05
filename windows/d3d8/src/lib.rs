@@ -15,6 +15,7 @@ mod swapchain;
 
 use core::ffi::c_void;
 
+pub use device::device9_of;
 use mtld3d_core::d3d8::{
     TokenStep, caps_run, declaration_token_step, shader_token_step, token_count, validates,
 };
