@@ -2390,8 +2390,8 @@ clippy-perf:
 test-unit-perf:
 	MTLD3D_PERF=1 CARGO_TARGET_DIR=target/perf $(MAKE) PERF= test-unit
 
-# The native build: `d3d9` and the unix side linked into one `libd3d9.dylib`
-# for a macOS host, without Wine. No other leg compiles what
+# The native build: `d3d9`, the `d3d8` frontend and the unix side linked into
+# one `libd3d9.dylib` for a macOS host, without Wine. No other leg compiles what
 # `clippy-native-d3d` lints and `doc-native-d3d` documents, and
 # `test-e2e-native-d3d` runs the e2e suite's macOS binary against it. The legs
 # get their own target dir for the reason `target/perf` does. Every leg unsets

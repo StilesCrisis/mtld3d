@@ -8,7 +8,10 @@ use core::ffi::c_void;
 
 use mtld3d_shared::{LogLineKind, Thunk, WriteLogParams};
 
-use crate::{Direct3D9Backend, LOG_TARGET, create8, validate_pixel_shader, validate_vertex_shader};
+use crate::{
+    Direct3D9Backend, LOG_TARGET, create8,
+    validate::{validate_pixel_shader, validate_vertex_shader},
+};
 
 #[macro_use]
 #[path = "../../../d3d9/src/platform/win32/hookable.rs"]
@@ -48,12 +51,6 @@ unsafe extern "C" {
 unsafe extern "system" {
     fn Direct3DCreate9(sdk_version: u32) -> *mut c_void;
 }
-
-/// mtld3d's `d3d9.dll`, as every `IDirect3D8` of this image runs over it.
-static BACKEND: Direct3D9Backend = Direct3D9Backend {
-    create9: direct3d_create9,
-    reset_was_blocked,
-};
 
 /// An `IDirect3D9` from mtld3d's own `d3d9.dll`, or null if it made none.
 fn direct3d_create9() -> *mut c_void {
@@ -190,6 +187,8 @@ hookable_export! {
 
 /// `Direct3DCreate8`'s body over mtld3d's `d3d9.dll`.
 extern "system" fn create8_over_d3d9_dll(sdk_version: u32) -> *mut c_void {
+    /// mtld3d's `d3d9.dll`, as every `IDirect3D8` of this image runs over it.
+    static BACKEND: Direct3D9Backend = Direct3D9Backend::new(direct3d_create9, reset_was_blocked);
     create8(sdk_version, &BACKEND)
 }
 

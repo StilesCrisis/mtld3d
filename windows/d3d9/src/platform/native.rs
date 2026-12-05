@@ -1,6 +1,7 @@
 //! The native side of the platform: `d3d9` linked with the unix side into one host library.
 //!
-//! The first `Direct3DCreate9` or `Direct3DCreate9Ex` does what `DllMain` does
+//! The first `Direct3DCreate9`, `Direct3DCreate9Ex` or `Direct3DCreate8` (which
+//! makes its `IDirect3D9` through `Direct3DCreate9`) does what `DllMain` does
 //! under Wine, once. The host owns the process's signals, so no crash handler
 //! is installed here. Where the native build does less, the items below answer
 //! as the shared code's neutral case.
@@ -64,23 +65,22 @@ pub extern "system" fn direct3d_create9_ex(sdk_version: u32, out: *mut *mut c_vo
 #[must_use]
 #[unsafe(export_name = "Direct3DCreate8")]
 pub extern "system" fn direct3d_create8(sdk_version: u32) -> *mut c_void {
-    d3d8::create8(sdk_version, &D3D8_BACKEND)
+    /// This library's D3D9, as the `d3d8` crate's objects run over it.
+    ///
+    /// `d3d8.dll` asks `d3d9.dll` the same through its imports and exports.
+    static BACKEND: d3d8::Direct3D9Backend = d3d8::Direct3D9Backend::new(
+        || direct3d_create9(mtld3d_types::D3DSDK_VERSION),
+        |device9| crate::device::reset_was_blocked(device9) != 0,
+    );
+    d3d8::create8(sdk_version, &BACKEND)
 }
-
-/// This library's D3D9, as the `d3d8` crate's objects run over it.
-///
-/// `d3d8.dll` asks `d3d9.dll` the same through its imports and exports.
-static D3D8_BACKEND: d3d8::Direct3D9Backend = d3d8::Direct3D9Backend {
-    create9: || direct3d_create9(mtld3d_types::D3DSDK_VERSION),
-    reset_was_blocked: |device9| crate::device::reset_was_blocked(device9) != 0,
-};
 
 /// `mtld3d_set_lock_memory_source`: serve the memory `Lock` returns from the host's `reserve`.
 ///
 /// `D3D_OK` once. `D3DERR_INVALIDCALL`, leaving Lock memory where it was,
 /// for a null `reserve`, for a second call, and for a call after the first
-/// `Direct3DCreate9` or `Direct3DCreate9Ex`, since page boxes may exist by
-/// then. NATIVE.md gives the host the contract below.
+/// `Direct3DCreate9`, `Direct3DCreate9Ex` or `Direct3DCreate8`, since page
+/// boxes may exist by then. NATIVE.md gives the host the contract below.
 ///
 /// # Safety
 ///
@@ -242,7 +242,7 @@ pub extern "C" fn d3d9metal_direct3d_create8(sdk_version: u32) -> *mut c_void {
     if native_host::get().is_none() {
         return core::ptr::null_mut();
     }
-    d3d8::create8(sdk_version, &D3D8_BACKEND)
+    direct3d_create8(sdk_version)
 }
 
 /// `d3d9metal_d3d8_device9`: the `IDirect3DDevice9` under a D3D8 device, with a reference.

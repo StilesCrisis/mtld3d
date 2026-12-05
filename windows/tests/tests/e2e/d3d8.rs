@@ -5,9 +5,10 @@
 //! The PE build's `d3d8.dll` is built for i686 alone, and the native build
 //! exports `Direct3DCreate8` from `libd3d9.dylib`, so `main.rs` declares this
 //! module for those two. Each test makes an `IDirect3D8` through the
-//! harness's `direct3d_create8`, which checks it is the layer's, and a device
-//! on a window of its own, and checks what it draws by reading the back buffer
-//! back through `CopyRects` into an image surface, as a D3D8 program would.
+//! harness's `direct3d_create8` (on Win32 it also checks the `d3d8.dll` that
+//! answered is the layer's) and a device on a window of its own, and checks
+//! what it draws by reading the back buffer back through `CopyRects` into an
+//! image surface, as a D3D8 program would.
 
 use core::ffi::c_void;
 
@@ -30,7 +31,7 @@ macro_rules! call {
     ($vtbl:ty, $obj:expr, $method:ident $(, $arg:expr)* $(,)?) => {{
         let obj: *mut c_void = $obj;
         // SAFETY: `obj` is a live object of interface `$vtbl`, handed out by
-        // `d3d8.dll` in this test, and the arguments are the method's.
+        // the layer's D3D8 in this test, and the arguments are the method's.
         let vtbl = unsafe { deref_vtbl::<$vtbl>(obj) };
         // SAFETY: as above.
         unsafe { (vtbl.$method)(obj $(, $arg)*) }

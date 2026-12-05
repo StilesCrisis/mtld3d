@@ -252,10 +252,8 @@ pub fn direct3d_create8(sdk_version: u32) -> *mut c_void {
     };
     // SAFETY: the export takes any version.
     let d3d = unsafe { create(sdk_version) };
-    // SAFETY: kernel32 export with a NUL-terminated module name.
-    let bridge = unsafe { GetModuleHandleA(c"mtld3d.dll".as_ptr()) };
     assert!(
-        bridge != 0,
+        module_loaded(c"mtld3d.dll"),
         "Direct3DCreate8 answered, but no mtld3d.dll is loaded: this is not the layer's d3d8.dll"
     );
     d3d

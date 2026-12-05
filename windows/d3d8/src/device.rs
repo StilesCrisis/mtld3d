@@ -521,7 +521,7 @@ extern "system" fn device_reset(this: *mut c_void, params: *mut D3DPRESENT_PARAM
     // implicit surface with `D3DERR_INVALIDCALL`, as it refuses a malformed
     // one; D3D8 answers that refusal alone with `D3DERR_DEVICELOST`.
     if hr == D3DERR_INVALIDCALL
-        && (Direct3D8::backend(device(this).parent).reset_was_blocked)(inner(this))
+        && Direct3D8::backend(device(this).parent).reset_was_blocked(inner(this))
     {
         return D3DERR_DEVICELOST;
     }

@@ -75,8 +75,8 @@ Keep the library loaded until the process exits; do not `dlclose` it. The
 AppKit notification observers it installs stay registered for the life of the
 process.
 
-The first call to `Direct3DCreate9` or `Direct3DCreate9Ex` sets up the
-process, once:
+The first call to `Direct3DCreate9`, `Direct3DCreate9Ex` or `Direct3DCreate8`
+sets up the process, once:
 
 - It makes the Lock memory source final: the host's, if
   `mtld3d_set_lock_memory_source` named one before, else the library's own
@@ -188,12 +188,12 @@ By default the memory behind `Lock` pointers comes from the library's own
 allocator, anywhere in the process. A host that needs those pointers inside a
 range of its own, such as the address window of a 32-bit guest, calls
 `mtld3d_set_lock_memory_source(reserve, user)` before the first
-`Direct3DCreate9` or `Direct3DCreate9Ex`:
+`Direct3DCreate9`, `Direct3DCreate9Ex` or `Direct3DCreate8`:
 
 - It returns `D3D_OK` the first time.
 - It returns `D3DERR_INVALIDCALL` and changes nothing for a null `reserve`,
-  for a second call, and for a call after the first `Direct3DCreate9` or
-  `Direct3DCreate9Ex`.
+  for a second call, and for a call after the first `Direct3DCreate9`,
+  `Direct3DCreate9Ex` or `Direct3DCreate8`.
 
 From then on, the system-memory copy of every texture, surface, vertex buffer
 and index buffer, which `Lock` points into, comes from `reserve`, and so do
@@ -261,12 +261,11 @@ gets a 1600x1200 back buffer.
 
 The library implements the interfaces of the Windows SDK's `d3d9.h`, and
 through `Direct3DCreate8` those of `d3d8.h`, with each interface's methods in
-that header's order. A COM object's first word points
-at its table of function pointers, and `this` is each method's first
-argument. Every function and method uses the Apple arm64 C calling
-convention: `WINAPI` and `STDMETHODCALLTYPE` stand for nothing. A C++ host
-that calls through its own class declarations has to make sure they compile to
-this layout.
+that header's order. A COM object's first word points at its table of
+function pointers, and `this` is each method's first argument. Every
+function and method uses the Apple arm64 C calling convention: `WINAPI` and
+`STDMETHODCALLTYPE` stand for nothing. A C++ host that calls through its own
+class declarations has to make sure they compile to this layout.
 
 The method counts, `IUnknown`'s three included, are a check for a host's
 declarations:
