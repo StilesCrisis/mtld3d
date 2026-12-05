@@ -24,15 +24,30 @@ use mtld3d_types::{D3D_OK, D3DCAPS8, E_FAIL};
 /// The `log` target of every line `d3d8.dll` writes; `RUST_LOG=mtld3d::d3d8=...` scopes to it.
 const LOG_TARGET: &str = "mtld3d::d3d8";
 
-/// `Direct3DCreate8`'s body: an `IDirect3D8` over a new `IDirect3D9`.
-extern "system" fn create8(sdk_version: u32) -> *mut c_void {
-    let d3d9 = platform::direct3d_create9();
+/// What the D3D8 frontend needs from the D3D9 it runs over.
+///
+/// `d3d8.dll` fills it from mtld3d's `d3d9.dll`, which it imports; the
+/// native build fills it from `libd3d9.dylib`'s own functions, which link
+/// this crate. Every `IDirect3D8` keeps the one it was made with.
+pub struct Direct3D9Backend {
+    /// A new `IDirect3D9` at one reference, or null if the D3D9 side made none.
+    pub create9: fn() -> *mut c_void,
+    /// Whether the last `Reset` of a D3D9 device was refused for the resources still held.
+    ///
+    /// The argument is a live device that `create9`'s interface made.
+    pub reset_was_blocked: fn(device9: *mut c_void) -> bool,
+}
+
+/// `Direct3DCreate8`'s body: an `IDirect3D8` over a new `IDirect3D9` of `backend`.
+#[must_use]
+pub fn create8(sdk_version: u32, backend: &'static Direct3D9Backend) -> *mut c_void {
+    let d3d9 = (backend.create9)();
     if d3d9.is_null() {
-        log::error!(target: LOG_TARGET, "Direct3DCreate8({sdk_version}): d3d9.dll made no IDirect3D9 → null");
+        log::error!(target: LOG_TARGET, "Direct3DCreate8({sdk_version}): the D3D9 side made no IDirect3D9 → null");
         return core::ptr::null_mut();
     }
     log::info!(target: LOG_TARGET, "Direct3DCreate8({sdk_version}): interface created");
-    direct3d8::Direct3D8::create(d3d9).cast::<c_void>()
+    direct3d8::Direct3D8::create(d3d9, backend).cast::<c_void>()
 }
 
 /// The first token of every vertex shader program.
@@ -45,7 +60,7 @@ const PS_VERSION_BASE: u32 = 0xFFFF_0000;
 /// The declaration is not checked. A non-null `errors` gets a string from
 /// the process heap, which the caller frees: empty unless the program failed
 /// and `return_errors` is set, and written for a null program too.
-extern "system" fn validate_vertex_shader(
+pub extern "system" fn validate_vertex_shader(
     shader: *const u32,
     _declaration: *const u32,
     caps: *const D3DCAPS8,
@@ -61,7 +76,7 @@ extern "system" fn validate_vertex_shader(
 ///
 /// `errors` is as [`validate_vertex_shader`]'s, except that a null program
 /// fails without touching it.
-extern "system" fn validate_pixel_shader(
+pub extern "system" fn validate_pixel_shader(
     shader: *const u32,
     caps: *const D3DCAPS8,
     return_errors: i32,

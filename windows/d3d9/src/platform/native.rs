@@ -57,16 +57,23 @@ pub extern "system" fn direct3d_create9_ex(sdk_version: u32, out: *mut *mut c_vo
     create9_ex(sdk_version, out)
 }
 
-/// `mtld3d_reset_blocked`: whether a device's last `Reset` was refused for the resources held.
+/// `Direct3DCreate8`: an `IDirect3D8` over a new `IDirect3D9` of this library.
 ///
-/// The export `d3d8.dll` reads on the PE build
-/// ([`crate::device::reset_was_blocked`]), kept here so a D3D8 frontend over
-/// this library finds it under the same name.
+/// The D3D8 frontend is the `d3d8` crate, linked into this library; its
+/// objects wrap this library's D3D9 objects as `d3d8.dll`'s wrap `d3d9.dll`'s.
 #[must_use]
-#[unsafe(export_name = "mtld3d_reset_blocked")]
-pub extern "system" fn reset_blocked(device: *mut c_void) -> i32 {
-    crate::device::reset_was_blocked(device)
+#[unsafe(export_name = "Direct3DCreate8")]
+pub extern "system" fn direct3d_create8(sdk_version: u32) -> *mut c_void {
+    d3d8::create8(sdk_version, &D3D8_BACKEND)
 }
+
+/// This library's D3D9, as the `d3d8` crate's objects run over it.
+///
+/// `d3d8.dll` asks `d3d9.dll` the same through its imports and exports.
+static D3D8_BACKEND: d3d8::Direct3D9Backend = d3d8::Direct3D9Backend {
+    create9: || direct3d_create9(mtld3d_types::D3DSDK_VERSION),
+    reset_was_blocked: |device9| crate::device::reset_was_blocked(device9) != 0,
+};
 
 /// `mtld3d_set_lock_memory_source`: serve the memory `Lock` returns from the host's `reserve`.
 ///

@@ -2417,7 +2417,7 @@ NATIVE_D3D_DYLIB_REL = windows/target/native/$(UNIX_NATIVE_TARGET)/$(PROFILE)/li
 NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
 # The symbols `libd3d9.dylib` exports, and the only ones it may: the link
 # exports these and NATIVE_EXPORT_GATE fails a dylib that exports another.
-NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _mtld3d_set_lock_memory_source
+NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source
 # Writes the `.dSYM` of a staged or bundled dylib; a variable so the
 # Makefile's own tests can stage a file that is no Mach-O image.
 DSYMUTIL := dsymutil
@@ -2466,7 +2466,7 @@ clippy-native-host:
 		NATIVE_D3D_ENV='env -u MTLD3D_PERF MTLD3D_NATIVE_D3D=1 MTLD3D_NATIVE_HOST=1 CARGO_TARGET_DIR=target/native-host'
 
 clippy-native-d3d:
-	cd windows && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) clippy -p d3d9 --target $(UNIX_NATIVE_TARGET) $(DENY_WARNINGS)
+	cd windows && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) clippy -p d3d9 -p d3d8 --target $(UNIX_NATIVE_TARGET) $(DENY_WARNINGS)
 	cd unix && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) clippy -p mtld3d-unix --all-targets $(DENY_WARNINGS)
 	# The macOS arm of the end-to-end harness and the one test binary built
 	# for macOS; the binaries of their own and the examples are Win32 programs.
@@ -2584,7 +2584,7 @@ doc-unix:
 # environment and target dir: `d3d9` for this machine's arch, and `mtld3d-unix`
 # with `cfg(native_d3d)`, which selects its native host.
 doc-native-d3d:
-	cd windows && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) doc --no-deps --document-private-items -p d3d9 --target $(UNIX_NATIVE_TARGET) $(DENY_WARNINGS)
+	cd windows && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) doc --no-deps --document-private-items -p d3d9 -p d3d8 --target $(UNIX_NATIVE_TARGET) $(DENY_WARNINGS)
 	cd unix && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) doc --no-deps --document-private-items -p mtld3d-unix $(DENY_WARNINGS)
 	cd windows && $(NATIVE_D3D_ENV) cargo +$(RUST_STABLE) doc --no-deps --document-private-items -p mtld3d-tests --target $(UNIX_NATIVE_TARGET) $(DENY_WARNINGS)
 

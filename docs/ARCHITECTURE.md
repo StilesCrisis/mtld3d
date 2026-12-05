@@ -17,8 +17,12 @@ An x64 game loads `d3d9.dll` and `mtld3d.dll` as ARM64X images, the form an arm6
 - `d3d9.dll`: D3D9 API implementation. COM vtables, caps, state management
   and application-facing memory. Calls the native runtime through its internal
   `unix_call` caller stub (`windows/d3d9/src/unix_call.rs`).
-- `d3d8.dll`: the D3D8 frontend, i686 only. Each D3D8 object wraps an
-  object of mtld3d's `d3d9.dll`, reached through its ordinary exports and
+- `d3d8.dll`: the D3D8 frontend, i686 only on the PE side; the native build
+  links the same crate into `libd3d9.dylib`, which exports `Direct3DCreate8`.
+  The crate reaches D3D9 through a `Direct3D9Backend` table that its caller
+  passes to `create8`: `d3d8.dll` fills it from its import of `d3d9.dll` and
+  the lookup below, `libd3d9.dylib` with its own functions. Each D3D8 object
+  wraps an object of mtld3d's `d3d9.dll`, reached through its ordinary exports and
   vtables, and keeps its wrapper in the D3D9 object's private data so a
   D3D9 getter maps back to the same D3D8 interface. What D3D8 keeps that
   D3D9 does not (the vertex-shader handles, the base vertex index of
@@ -88,7 +92,7 @@ Two Cargo workspaces, one per target platform: `windows/` builds the PE side as 
 |---------------------|------------|--------------------------------------------------------|
 | `d3d9`              | `windows/` | `d3d9.dll`, or the native `libd3d9.dylib`              |
 | `mtld3d`            | `windows/` | `mtld3d.dll`, the shim                                 |
-| `d3d8`              | `windows/` | `d3d8.dll`, the D3D8 frontend, i686 only               |
+| `d3d8`              | `windows/` | the D3D8 frontend: i686 `d3d8.dll`, and in `libd3d9.dylib` |
 | `mtld3d-core`       | `windows/` | rlib linked into `d3d9.dll` and `mtld3d.so`            |
 | `mtld3d-types`      | `windows/` | rlib, D3D9 type definitions shared with the tests      |
 | `mtld3d-tests`      | `windows/` | the end-to-end suite, PE and native                    |
