@@ -14507,7 +14507,7 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
 
     // VARIANT: depends on RS + ff_vs_layout.has_rhw + depth_sampler_mask
     // (current live stage bindings).
-    let variant_changed = if dirty.contains(SnapshotDirty::VARIANT) {
+    let variant_value = if dirty.contains(SnapshotDirty::VARIANT) {
         let _section = CycleAddTimer::start(draw_snapshot_section_ptr(
             section_perf_ptr,
             SnapshotSection::Variant,
@@ -14535,12 +14535,9 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
                 variant.depth_sampler_mask
             );
         }
-        // Stored before the delta is built: the alpha and fog bytes below
-        // read the current key from here, and the delta borrows a copy.
-        dev.snapshot_cache.variant = variant;
-        true
+        Some(variant)
     } else {
-        false
+        None
     };
 
     let bound_vertex_shader = dev.shader_bindings().vertex_shader();
@@ -14844,13 +14841,17 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
 
     // ALPHA_REF + FOG_COLOR bytes (variant must be current).
     let alpha_ref_buf = if dirty.contains(SnapshotDirty::ALPHA_REF) {
-        let variant = dev.snapshot_cache.variant;
+        let variant = variant_value
+            .or(dev.snapshot_cache.variant)
+            .unwrap_or_default();
         Some(build_alpha_ref_bytes(variant, dev.ff_state().alpha_ref(rs)))
     } else {
         None
     };
     let fog_color_buf = if dirty.contains(SnapshotDirty::FOG_COLOR) {
-        let variant = dev.snapshot_cache.variant;
+        let variant = variant_value
+            .or(dev.snapshot_cache.variant)
+            .unwrap_or_default();
         Some(mtld3d_core::ff_state::build_fog_color_bytes(rs, variant))
     } else {
         None
@@ -14998,7 +14999,6 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
         };
         (*mask, prefix)
     });
-    let variant_key = dev.snapshot_cache.variant;
     let delta = SnapshotDelta {
         render_state: render_state_value.as_ref(),
         stages,
@@ -15012,7 +15012,7 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
             }),
         vs: vs_value.as_ref().map(VsSource::as_view),
         ps: ps_value.as_ref().map(PsSource::as_view),
-        variant: variant_changed.then_some(&variant_key),
+        variant: variant_value,
         bytes,
         depth_stencil: depth_stencil_value,
     };
@@ -15023,6 +15023,9 @@ fn emit_snapshot_deltas(obj: &Direct3DDevice9) {
     }
     if let Some(value) = ps_value {
         dev.snapshot_cache.ps = Some(value);
+    }
+    if let Some(value) = variant_value {
+        dev.snapshot_cache.variant = Some(value);
     }
     if let Some(value) = depth_stencil_value {
         dev.snapshot_cache.depth_stencil = value;
