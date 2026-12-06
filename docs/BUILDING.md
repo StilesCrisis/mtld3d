@@ -53,10 +53,11 @@ command line.
 The versions CI pins (the stable Rust toolchain, nextest and llvm-mingw) are
 in the `env` block of [`ci.yml`](../.github/workflows/ci.yml). The nightly
 that runs rustfmt (`RUST_NIGHTLY`) and the Mach9 release whose arm64 Wine
-macos-26 runs and whose tests every conformance leg runs (`WINE_RELEASE`) are
-pinned in the Makefile for local runs and CI alike, and the macOS deployment
-target, 26.0, is in [`unix/.cargo/config.toml`](../unix/.cargo/config.toml).
-Users need macOS 26.4 or later, the arm64 Wine's own floor. The native
+xcode-27 runs and whose tests every conformance leg runs (`WINE_RELEASE`,
+v0.6.0, which needs macOS 27) are pinned in the Makefile for local runs and
+CI alike, and the macOS deployment target, 26.0, is in
+[`unix/.cargo/config.toml`](../unix/.cargo/config.toml). Users need macOS
+26.4 or later, the floor of Mach9 v0.4.0 and CrossOver Preview. The native
 `libd3d9.dylib` takes the same 26.0 from
 [`windows/.cargo/config.toml`](../windows/.cargo/config.toml), its compile
 and its link alike.
@@ -154,6 +155,13 @@ clippy legs `clippy-pe-i686`, `clippy-pe-arm64x`, `clippy-host` (this
 machine's arch: `mtld3d-core`'s tests and the unix workspace) and
 `clippy-native-d3d`, and the doc legs `doc-windows`, `doc-unix` and
 `doc-native-d3d`.
+
+The unit tests run under nextest, each test in a process of its own and
+several at once. `unix/.config/nextest.toml` runs the shared-texture tests
+(`metal::shared_texture`) one at a time: on the paravirtual Metal device of
+the hosted runners, a texture opened over a shared texture's Mach port can
+come back over other, zeroed storage while another process opens and
+releases shared textures.
 
 `make test` runs the end-to-end suite four times: once against the native
 build, without Wine (`test-e2e-native-d3d`, below), and three times under
@@ -391,6 +399,10 @@ the i686 pair in `wine/i386-windows`, the ARM64X pair in
 `wine/aarch64-windows`, the arm64 `mtld3d.so` in `wine/aarch64-unix`, the
 unmarked `d3d9.dll` of both PE builds under `native/`, and the 32-bit and
 hybrid prefix markers; [`INSTALL.md`](../INSTALL.md) says which goes where.
+After it, `make -o windows-i686 -o unix-arm64 test-e2e-i686 PROD=1` runs
+the i686 leg against the binaries it packed. The `-o` options keep make from
+building the i686 pair and `mtld3d.so` again, so the leg tests the files the
+bundle holds rather than a second build of them.
 
 `make bundle-native-d3d` builds the production `libd3d9.dylib` and packs the
 native build's pair into `windows/target/`, `mtld3d-native-d3d.tar.xz` and
@@ -404,9 +416,10 @@ dylib again from the same static library, which gives the same bytes (the
 Makefile's `native-d3d` says why), and runs the end-to-end suite against it,
 cloned beside the test binary.
 
-CI's release job, on macos-26, builds the native pair and runs that native
-leg first, then builds the Wine bundle against the arm64 Wine, and drafts the
-release with the four archives only when the leg is green.
+CI's release jobs, on xcode-27, build the native pair and run that native
+leg in one job, and build the Wine bundle against the arm64 Wine and run the
+i686 leg against its binaries in another, in parallel. A last job drafts the
+release with the four archives only when both legs are green.
 
 `make version-check TAG=vX.Y.Z` checks that a tag agrees with the version
 both workspaces carry. The release procedure is in

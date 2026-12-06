@@ -40,6 +40,7 @@ use crate::{
     metal::{
         depth_transfer::PlanePool,
         handle::{BorrowRetained, IntoRetained},
+        letterbox::{self, PictureRect, PresentTarget},
         macdrv::attachment,
         null_texture,
         record::DeviceRecord,
@@ -904,9 +905,15 @@ pub fn encode_present(
     // resolves them here — nothing downstream can, since the
     // compositor sees only a finished drawable.
     let device = cmd_buf.device();
+    // A letterboxed fullscreen view covers the screen, bars and all, and
+    // the frame fills the rect between the bars.
+    let target = PresentTarget {
+        texture: &drawable_texture,
+        picture: attachment.and_then(|att| picture_in(att, &drawable_texture)),
+    };
     let geometry = PresentGeometry {
         src: (args.source.width(), args.source.height()),
-        dst: (drawable_texture.width(), drawable_texture.height()),
+        dst: target.extent(),
     };
     // An enlargement the geometry has not settled on yet takes the
     // shader rather than building a scaler for a size that is about
@@ -953,20 +960,16 @@ pub fn encode_present(
                 cmd_buf,
                 args.record.upscale(),
                 args.source,
-                &drawable_texture,
+                &target,
                 current,
                 gamma_layer,
             ),
             // The tone-map pass samples through `filter::linear`, so
             // one encode covers both an exact present and a
             // minification.
-            PresentRoute::Shader => encode_hdr_present(
-                cmd_buf,
-                args.source,
-                &drawable_texture,
-                current,
-                gamma_layer,
-            ),
+            PresentRoute::Shader => {
+                encode_hdr_present(cmd_buf, args.source, &target, current, gamma_layer)
+            }
         }
     } else {
         match route {
@@ -985,14 +988,12 @@ pub fn encode_present(
                     cmd_buf,
                     args.record.upscale(),
                     args.source,
-                    &drawable_texture,
+                    &target,
                     gamma_layer,
-                ) || encode_present_copy(cmd_buf, args.source, &drawable_texture, gamma_layer)
+                ) || encode_present_copy(cmd_buf, args.source, &target, gamma_layer)
             }
             // Exact at matching extents, a filtered stretch otherwise.
-            PresentRoute::Shader => {
-                encode_present_copy(cmd_buf, args.source, &drawable_texture, gamma_layer)
-            }
+            PresentRoute::Shader => encode_present_copy(cmd_buf, args.source, &target, gamma_layer),
         }
     };
     if !presented {
@@ -1062,6 +1063,21 @@ pub fn encode_present(
         register_presented_probe(drawable, args.record, args.seq, args.drawable_wait_ns);
     }
     min_duration > 0.0
+}
+
+/// The rect of `drawable` the frame fills between `att`'s letterbox bars, `None` for all of it.
+///
+/// The bars are shares of each axis, so they place the picture in a
+/// drawable of the layer's own size and in one capped below it alike.
+fn picture_in(
+    att: &attachment::Attachment,
+    drawable: &ProtocolObject<dyn MTLTexture>,
+) -> Option<PictureRect> {
+    let pixels = |value: usize| u32::try_from(value).unwrap_or(u32::MAX);
+    letterbox::picture_rect(
+        &att.picture_margins(),
+        (pixels(drawable.width()), pixels(drawable.height())),
+    )
 }
 
 /// Register `cb` for the retirement waits under `counter`, then commit it.
@@ -1487,7 +1503,7 @@ fn encode_hdr_present_upscaled(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     upscale: &UpscaleCache,
     src: &ProtocolObject<dyn MTLTexture>,
-    drawable: &ProtocolObject<dyn MTLTexture>,
+    drawable: &PresentTarget<'_>,
     peak: f32,
     gamma_layer: usize,
 ) -> bool {
@@ -1520,7 +1536,7 @@ fn encode_sdr_upscaled(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     upscale: &UpscaleCache,
     src: &ProtocolObject<dyn MTLTexture>,
-    drawable: &ProtocolObject<dyn MTLTexture>,
+    drawable: &PresentTarget<'_>,
     gamma_layer: usize,
 ) -> bool {
     let device = cmd_buf.device();
@@ -1544,7 +1560,8 @@ fn encode_sdr_upscaled(
     else {
         return false;
     };
-    encode_present_copy(cmd_buf, src, &scratch, gamma_layer) && scale(&scratch)
+    encode_present_copy(cmd_buf, src, &PresentTarget::whole(&scratch), gamma_layer)
+        && scale(&scratch)
 }
 
 /// [`encode_hdr_present_upscaled`] with `tone_map` as the pass from the scaler's output.
@@ -1556,13 +1573,13 @@ fn encode_hdr_present_upscaled_with(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     upscale: &UpscaleCache,
     src: &ProtocolObject<dyn MTLTexture>,
-    drawable: &ProtocolObject<dyn MTLTexture>,
+    drawable: &PresentTarget<'_>,
     peak: f32,
     gamma_layer: usize,
     tone_map: impl FnOnce(
         &ProtocolObject<dyn MTLCommandBuffer>,
         &ProtocolObject<dyn MTLTexture>,
-        &ProtocolObject<dyn MTLTexture>,
+        &PresentTarget<'_>,
     ) -> bool,
 ) -> bool {
     if super::upscale::encode_then(
@@ -1580,7 +1597,7 @@ fn encode_hdr_present_upscaled_with(
         target: LOG_TARGET,
         "present: no MetalFX HDR upscale for {}x{} -> {}x{}; the present shader stretches the \
          frame instead and it will look softer",
-        src.width(), src.height(), drawable.width(), drawable.height()
+        src.width(), src.height(), drawable.extent().0, drawable.extent().1
     );
     encode_hdr_present(cmd_buf, src, drawable, peak, gamma_layer)
 }
@@ -1593,7 +1610,7 @@ fn encode_hdr_present_upscaled_with(
 ///
 /// `dst` is the `RGBA16Float` drawable, which is what the present pipelines
 /// are built against. `src` is the back buffer, or the enlarged copy of it
-/// that [`encode_hdr_present_upscaled`] has `MetalFX` write at the drawable's
+/// that [`encode_hdr_present_upscaled`] has `MetalFX` write at the picture's
 /// extent.
 ///
 /// Returns `false` if the pipeline or render encoder is unavailable; the
@@ -1601,7 +1618,7 @@ fn encode_hdr_present_upscaled_with(
 fn encode_hdr_present(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     src: &ProtocolObject<dyn MTLTexture>,
-    dst: &ProtocolObject<dyn MTLTexture>,
+    dst: &PresentTarget<'_>,
     peak: f32,
     gamma_layer: usize,
 ) -> bool {
@@ -1665,7 +1682,7 @@ fn encode_hdr_present(
 fn encode_present_copy(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     src: &ProtocolObject<dyn MTLTexture>,
-    dst: &ProtocolObject<dyn MTLTexture>,
+    dst: &PresentTarget<'_>,
     gamma_layer: usize,
 ) -> bool {
     let device = cmd_buf.device();
@@ -1702,7 +1719,7 @@ struct PresentStage {
     gamma_layer: usize,
 }
 
-/// Encode one present pass: a fullscreen triangle sampling `src` across `dst`.
+/// Encode one present pass: a fullscreen triangle sampling `src` across `dst`'s picture.
 ///
 /// Shared by every shader-driven route. A ramp pass that cannot be encoded
 /// (its table went away, or no encoder) is encoded again without the ramp,
@@ -1710,28 +1727,32 @@ struct PresentStage {
 fn encode_present_pass(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     src: &ProtocolObject<dyn MTLTexture>,
-    dst: &ProtocolObject<dyn MTLTexture>,
+    dst: &PresentTarget<'_>,
     stage: &PresentStage,
 ) -> bool {
-    // The fullscreen triangle covers every pixel, so nothing is loaded.
+    // The fullscreen triangle covers every pixel of the picture, so nothing
+    // is loaded; bars around it are cleared.
     let pass = |pipeline_handle, gamma_layer| {
         encode_fullscreen_pass(
             cmd_buf,
             src,
-            dst,
+            dst.texture,
             &FullscreenPass {
                 pipeline_handle,
                 uniforms: stage.uniforms,
                 load_action: MTLLoadAction::DontCare,
                 label: "mtld3d-present-pass",
                 gamma_layer,
+                picture: dst.picture,
             },
         )
     };
     stage.ramp.is_some_and(|ramp| pass(ramp, stage.gamma_layer)) || pass(stage.plain, 0)
 }
 
-/// Copy `src` onto `dst` of the same extent and format, texel for texel, through a render pass.
+/// Copy `src` onto `dst`'s picture of the same extent and format, texel for texel.
+///
+/// The copy is a render pass.
 ///
 /// For a destination no blit can write, such as a framebuffer-only drawable.
 /// The nearest-texel readback pipeline built for `dst`'s format samples each
@@ -1741,9 +1762,9 @@ fn encode_present_pass(
 pub fn encode_exact_copy(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     src: &ProtocolObject<dyn MTLTexture>,
-    dst: &ProtocolObject<dyn MTLTexture>,
+    dst: &PresentTarget<'_>,
 ) -> bool {
-    let mtl_format = dst.pixelFormat();
+    let mtl_format = dst.texture.pixelFormat();
     let Some(format) = super::texture::wire_pixel_format(mtl_format) else {
         mtld3d_shared::log_once_warn!(
             target: LOG_TARGET,
@@ -1762,13 +1783,14 @@ pub fn encode_exact_copy(
     encode_fullscreen_pass(
         cmd_buf,
         src,
-        dst,
+        dst.texture,
         &FullscreenPass {
             pipeline_handle: pipeline,
             uniforms: None,
             load_action: MTLLoadAction::DontCare,
             label: "mtld3d-exact-copy",
             gamma_layer: 0,
+            picture: dst.picture,
         },
     )
 }
@@ -1797,6 +1819,7 @@ pub fn encode_cursor_pass(
             load_action: MTLLoadAction::Clear,
             label: "mtld3d-cursor-pass",
             gamma_layer,
+            picture: None,
         },
     )
 }
@@ -1813,11 +1836,20 @@ struct FullscreenPass<'a> {
     /// Set only for a gamma pipeline, which indexes the table
     /// unconditionally, so the two travel together.
     gamma_layer: usize,
+    /// The rect of `dst` the triangle covers, `None` for all of it.
+    ///
+    /// With a rect the pass clears `dst` to opaque black, whatever
+    /// `load_action` says, and draws inside the rect alone.
+    picture: Option<PictureRect>,
 }
 
 /// One fullscreen-triangle pass sampling `src` across `dst` with `pass.pipeline_handle`.
 ///
-/// `MTLLoadAction::Clear` clears to transparent black.
+/// `MTLLoadAction::Clear` clears to transparent black. A pass with a picture
+/// rect clears to opaque black and draws `src` across the rect alone: the
+/// viewport maps the triangle onto it, so a fragment lands on a texel centre
+/// at matching extents as it does across a whole target, and the scissor
+/// keeps the triangle's clipped edges inside it.
 fn encode_fullscreen_pass(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     src: &ProtocolObject<dyn MTLTexture>,
@@ -1830,6 +1862,7 @@ fn encode_fullscreen_pass(
         load_action,
         label,
         gamma_layer,
+        picture,
     } = *pass;
     // SAFETY: pipeline_handle is a previously-retained MTLRenderPipelineState address.
     let Some(pipeline) =
@@ -1849,12 +1882,16 @@ fn encode_fullscreen_pass(
     // subscript 0 is always valid.
     let color0 = unsafe { pass_desc.colorAttachments().objectAtIndexedSubscript(0) };
     color0.setTexture(Some(dst));
-    color0.setLoadAction(load_action);
+    color0.setLoadAction(if picture.is_some() {
+        MTLLoadAction::Clear
+    } else {
+        load_action
+    });
     color0.setClearColor(MTLClearColor {
         red: 0.0,
         green: 0.0,
         blue: 0.0,
-        alpha: 0.0,
+        alpha: if picture.is_some() { 1.0 } else { 0.0 },
     });
     color0.setStoreAction(MTLStoreAction::Store);
 
@@ -1869,6 +1906,23 @@ fn encode_fullscreen_pass(
     let label = objc2_foundation::NSString::from_str(label);
     enc.setLabel(Some(&label));
     enc.setRenderPipelineState(&pipeline);
+    if let Some(rect) = picture {
+        enc.setViewport(MTLViewport {
+            originX: f64::from(rect.x),
+            originY: f64::from(rect.y),
+            width: f64::from(rect.width),
+            height: f64::from(rect.height),
+            znear: 0.0,
+            zfar: 1.0,
+        });
+        let pixels = |value: u32| usize::try_from(value).expect("a 64-bit host holds every u32");
+        enc.setScissorRect(MTLScissorRect {
+            x: pixels(rect.x),
+            y: pixels(rect.y),
+            width: pixels(rect.width),
+            height: pixels(rect.height),
+        });
+    }
     // SAFETY: objc2 typed binding; `src` is a retained `MTLTexture` live
     // for the call.
     unsafe {
@@ -4023,26 +4077,16 @@ fn encode_readback_resolve(
     let source = if level == 0 && slice == 0 {
         src
     } else {
-        let create = || {
-            // SAFETY: objc2 typed binding; `src` is retained for the call, the
-            // format is its own, and the ranges name one level and one slice it
-            // holds (the caller's `level` / `slice` were validated on the PE side
-            // against the resource they came from).
-            unsafe {
-                src.newTextureViewWithPixelFormat_textureType_levels_slices(
-                    mtl_format,
-                    MTLTextureType::Type2D,
-                    NSRange::new(level as usize, 1),
-                    NSRange::new(slice as usize, 1),
-                )
-            }
-        };
-        let Some(level_view) = create().or_else(|| {
-            super::texture::retry_refused_create(
-                &src.device(),
-                "mtld3d-readback-resolve",
-                "level view",
-                create,
+        // SAFETY: objc2 typed binding; `src` is retained for the call, the
+        // format is its own, and the ranges name one level and one slice it
+        // holds (the caller's `level` / `slice` were validated on the PE side
+        // against the resource they came from).
+        let Some(level_view) = (unsafe {
+            src.newTextureViewWithPixelFormat_textureType_levels_slices(
+                mtl_format,
+                MTLTextureType::Type2D,
+                NSRange::new(level as usize, 1),
+                NSRange::new(slice as usize, 1),
             )
         }) else {
             mtld3d_shared::log_once_warn!(
@@ -4068,6 +4112,7 @@ fn encode_readback_resolve(
             // display's transfer function, so it belongs to the presented
             // frame alone and never to what `GetRenderTargetData` hands back.
             gamma_layer: 0,
+            picture: None,
         },
     )
     .then_some(target)

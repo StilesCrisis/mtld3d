@@ -188,15 +188,6 @@ typedef void (*D3D9MetalPresentParamsHook)(void *user, int32_t kind, void *devic
 void d3d9metal_set_present_params_hook(D3D9MetalPresentParamsHook hook, void *user);
 
 /*
- * The priority of the threads that produce frames (the encoder, submit and
- * presenter threads): non-zero for high, the user-interactive QoS class, the
- * last to be held off a core (macOS still picks the cores); 0 for normal, the
- * default class. Call it before creating a device: each of those threads
- * takes the choice when it starts.
- */
-void d3d9metal_set_frame_thread_priority(unsigned high);
-
-/*
  * The host's present clock: the host returns each Present on a clock of its
  * own, at num / den nanoseconds a tick (den 0: none, the default), and the
  * library presents for it: presents on a queue of their own reading a copy of

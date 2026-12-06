@@ -96,10 +96,13 @@ use super::{
     LOG_TARGET,
     draw::{self, PsKey, ScratchSlice, ShaderRef},
 };
-use crate::metal::{
-    capture_layer_loaded,
-    handle::IntoRetained,
-    submission::{FrameSubmission, RetirementCounter, SubmissionOutcome, SubmitDescription},
+use crate::{
+    metal::{
+        capture_layer_loaded,
+        handle::IntoRetained,
+        submission::{FrameSubmission, RetirementCounter, SubmissionOutcome, SubmitDescription},
+    },
+    scheduling::ThreadClass,
 };
 
 /// Sub-target for the per-draw breadcrumb emitted by `FrameEncoder::maybe_emit_draw_trace`.
@@ -235,6 +238,7 @@ fn decline_texture_upload(job: &UploadView<'_>, reason: &str) {
         face: job.destination_slice(),
         level: job.level(),
         rect: job.redirty_rect(),
+        generation: job.upload_generation(),
     };
     if job.redirty().decline(entry) {
         return;
@@ -507,6 +511,30 @@ fn staging_wrapped_bytes(texture_cache: &FxHashMap<TextureId, TextureGpuState>) 
 pub struct TextureGpuState {
     pub views: TextureViews,
     pub mip_staging_buffers: Vec<MipStagingBuffer>,
+    /// Half of D3D's 1/256-texel step in the Metal texture's level 0, `(1/512) / size`.
+    ///
+    /// A point-filtered 2D sample of this texture adds it to its coordinate
+    /// (`mtld3d_shared::mtl::PS_SUBTEXEL_SLOT`). A coarser level gets a
+    /// proportionally smaller step, which still settles an on-edge sample,
+    /// since the interpolation error it covers shrinks the same way.
+    pub subtexel: [f32; 2],
+}
+
+impl TextureGpuState {
+    /// The sRGB twin view, or the linear one for a format without an sRGB encoding.
+    fn srgb_sample_view(&self, texture_id: mtld3d_core::ids::TextureId) -> u64 {
+        if !self.views.sample_srgb.is_null() {
+            return self.views.sample_srgb.raw();
+        }
+        mtld3d_shared::log_once_info_by!(
+            target: LOG_TARGET,
+            key: texture_id.raw(),
+            "encoder: texture {:#x} sampled with D3DSAMP_SRGBTEXTURE=1 but its format has \
+             no sRGB twin: sampled linear (matches hardware D3D9)",
+            texture_id.raw()
+        );
+        self.views.sample_linear.raw()
+    }
 }
 
 /// Inputs every slice of one texture upload's passes shares.
@@ -6180,25 +6208,48 @@ impl FrameEncoder {
     /// once-per-texture info line so the fallback is observable.
     pub fn get_texture_handle_by_id_srgb(&self, texture_id: mtld3d_core::ids::TextureId) -> u64 {
         if let Some(state) = self.texture_cache.get(&texture_id) {
-            if !state.views.sample_srgb.is_null() {
-                return state.views.sample_srgb.raw();
-            }
-            mtld3d_shared::log_once_info_by!(
-                target: LOG_TARGET,
-                key: texture_id.raw(),
-                "encoder: texture {:#x} sampled with D3DSAMP_SRGBTEXTURE=1 but its format has \
-                 no sRGB twin — sampled linear (matches hardware D3D9)",
-                texture_id.raw()
-            );
-            return state.views.sample_linear.raw();
+            return state.srgb_sample_view(texture_id);
         }
         mtld3d_shared::log_once_warn_by!(
             target: LOG_TARGET,
             key: texture_id.raw(),
-            "encoder: texture {:#x} bound but missing from cache — warmup ordering bug",
+            "encoder: texture {:#x} bound but missing from cache: warmup ordering bug",
             texture_id.raw()
         );
         0
+    }
+
+    /// A warmed texture's sampling view and its [`TextureGpuState::subtexel`], from one lookup.
+    ///
+    /// For a stage whose 2D samples the draw's shader moves onto D3D's
+    /// sub-texel grid. The view is the one [`Self::get_texture_handle_by_id_srgb`]
+    /// returns when `srgb` is set and [`Self::get_texture_sample_handle_by_id`]
+    /// returns otherwise.
+    ///
+    /// Kept out of line like those two: its only caller is the draw's
+    /// texture loop, and inlined there, its probe and warning take registers
+    /// and loop set-up from every draw, point-filtered or not.
+    #[inline(never)]
+    pub fn get_texture_sample_handle_and_subtexel_by_id(
+        &self,
+        texture_id: mtld3d_core::ids::TextureId,
+        srgb: bool,
+    ) -> (u64, [f32; 2]) {
+        if let Some(state) = self.texture_cache.get(&texture_id) {
+            let handle = if srgb {
+                state.srgb_sample_view(texture_id)
+            } else {
+                state.views.sample_linear.raw()
+            };
+            return (handle, state.subtexel);
+        }
+        mtld3d_shared::log_once_warn_by!(
+            target: LOG_TARGET,
+            key: texture_id.raw(),
+            "encoder: texture {:#x} bound but missing from cache: warmup ordering bug",
+            texture_id.raw()
+        );
+        (0, [0.0; 2])
     }
 
     /// Look up or create an `MTLTexture` for the given texture ID (deferred creation).
@@ -6251,6 +6302,7 @@ impl FrameEncoder {
             TextureGpuState {
                 views,
                 mip_staging_buffers: vec![MipStagingBuffer::default(); staging_slots],
+                subtexel: sampler_state::subtexel_offset(info.width(), info.height()),
             },
         );
         handle.raw()
@@ -9272,25 +9324,6 @@ impl FrameEncoder {
             error!(target: LOG_TARGET, "encoder: WaitForGpuRetire(target_seq={target_seq}) failed, no device record; the work it waited for may not have retired");
         }
     }
-
-    /// Hold a copy out of a resolve target until the resolving command buffer has completed.
-    ///
-    /// A no-op unless the device answered `RESOLVE_NEEDS_RETIRE`. There, a
-    /// copy that reads a multisample resolve target from a later command
-    /// buffer can see the content the target held before the resolve, so
-    /// the copy waits for every command buffer submitted so far. The ops of
-    /// a frame run before that frame is submitted, so the last submitted
-    /// command buffer is the one before `current_submit_seq`; the submit
-    /// thread is drained first so that buffer is committed and registered
-    /// for the wait. A resolve recorded in the frame being built is ordered
-    /// by the pass list itself, through `note_msaa_read`.
-    pub fn wait_for_resolve_retire(&mut self) {
-        if !self.gpu_caps.resolve_needs_retire() {
-            return;
-        }
-        self.drain_submit_thread();
-        self.wait_for_gpu_retire(self.current_submit_seq.saturating_sub(1));
-    }
 }
 
 // ── FrameData — bundle sent from API thread to encoder thread ──
@@ -9341,12 +9374,7 @@ impl SubmitSpawner for NativeSubmitSpawner {
         self,
         work: impl FnOnce() + Send + 'static,
     ) -> std::io::Result<thread::JoinHandle<()>> {
-        thread::Builder::new()
-            .name("mtld3d-submit".into())
-            .spawn(move || {
-                crate::thread_qos::frame_thread_start();
-                work();
-            })
+        crate::scheduling::spawn("mtld3d-submit", ThreadClass::Frame, work)
     }
 }
 
@@ -9410,21 +9438,18 @@ impl EncoderThread {
     ) -> std::io::Result<Self> {
         let (sender, receiver) = mpsc::sync_channel::<EncoderMessage>(API_FRAME_CHANNEL_CAP);
         let (ready_tx, ready_rx) = mpsc::sync_channel(1);
-        let handle = thread::Builder::new()
-            .name("mtld3d-encoder".into())
-            .spawn(move || {
-                crate::thread_qos::frame_thread_start();
-                encoder_thread_main(&receiver, &prewarm_rx, ready_tx, &startup, move |startup| {
-                    FrameEncoder::new(
-                        gpu_caps,
-                        config,
-                        cache_path,
-                        Arc::clone(&startup.clocks.native),
-                        &startup.context,
-                        submit,
-                    )
-                });
-            })?;
+        let handle = crate::scheduling::spawn("mtld3d-encoder", ThreadClass::Frame, move || {
+            encoder_thread_main(&receiver, &prewarm_rx, ready_tx, &startup, move |startup| {
+                FrameEncoder::new(
+                    gpu_caps,
+                    config,
+                    cache_path,
+                    Arc::clone(&startup.clocks.native),
+                    &startup.context,
+                    submit,
+                )
+            });
+        })?;
         match ready_rx.recv() {
             Ok(Ok(())) => Ok(Self {
                 sender,

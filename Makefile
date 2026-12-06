@@ -463,9 +463,9 @@ I686_LEG := i686-arm64
 # asset `wine-<tag>-macos-arm64.tar.xz` unpacks to `wine/`: the runtime, the
 # link archives of every PE architecture, and Wine's test binaries under
 # `lib/wine/tests` with a VERSION file naming the Wine they were built from.
-# It needs macOS 26.4 or later, and has to be arm64-11.19-2 or later, the
-# first whose winebuild writes hybrid placeholders, which the install
-# requires. v0.4.0 carries wine-11.21-54-g501796b0ed.
+# It has to be arm64-11.19-2 or later, the first whose winebuild writes
+# hybrid placeholders, which the install requires. v0.6.0 needs macOS 27 and
+# carries wine-12.0-rc1-67-g3fa2e261af.
 #
 # The tag names the release and the baseline's `# Wine:` header the
 # `wine --version` of the Wine its tests came from, the first line of their
@@ -474,7 +474,7 @@ I686_LEG := i686-arm64
 # tag, `make conformance-baseline`, which fetches the new release's tests and
 # writes their version into the header, and the `Sites:` tokens of
 # unix/conformance/CONFORMANCE.md renumbered to match.
-WINE_RELEASE := v0.4.0
+WINE_RELEASE := v0.6.0
 WINE_RELEASE_ASSET = https://github.com/athei/mach9/releases/download/$(WINE_RELEASE)/wine-$(WINE_RELEASE)-macos-arm64.tar.xz
 
 # Where `wine-tests` keeps the `lib/wine/tests` of each release it fetched,
@@ -578,10 +578,10 @@ BUILD_ID     := $(shell git describe --tags --always 2>/dev/null || \
                         sed -n 's/^version = "\(.*\)"/v\1/p' windows/Cargo.toml)
 
 # The tag a release is cut at. Defaults to the one on HEAD, so a checkout of a
-# tag needs no argument; the release job passes the ref it was triggered by, and
-# a maintainer about to cut a release passes the tag they are about to create
-# (`make version-check TAG=v0.9.0`), which is the only way to check a bump
-# before the tag exists.
+# tag needs no argument; the release jobs pass the ref they were triggered by,
+# and a maintainer about to cut a release passes the tag they are about to
+# create (`make version-check TAG=v0.9.0`), which is the only way to check a
+# bump before the tag exists.
 TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 
 # Target naming, two vocabularies with one rule each:
@@ -675,8 +675,15 @@ I686_SYSLIBS  := mingw32 mingwex ucrt gdi32 advapi32 user32 kernel32 mincore ws2
 # $(1) = crate and DLL name, $(2) = its `.def` under `windows/`. The compiler
 # runtime's path is asked of the install's clang when the link runs, after
 # LLVM_MINGW_REQUIRE has checked the install.
+#
+# Both PE links pass `/Brepro`, so linking the same objects again gives the
+# same bytes: LLD writes a hash of the image where the COFF header and the
+# debug directory would carry the link time. Nothing reads the field as a
+# time: the image identity each DLL logs is its PDB GUID
+# (`unix/shared/src/identity.rs`), and Wine's loader compares it only as a
+# first filter before it checks that two mappings are the same file.
 define i686_link
-lld-link -lldmingw /dll /machine:x86 /nodefaultlib /opt:ref,icf /largeaddressaware \
+lld-link -lldmingw /dll /machine:x86 /nodefaultlib /opt:ref,icf /largeaddressaware /Brepro \
 	/entry:DllMainCRTStartup /def:windows/$(2) \
 	/debug /pdb:$(OUT_i386)/$(1).pdb /pdbaltpath:%_PDB% /out:$(OUT_i386)/$(1).dll \
 	$(I686_CRT)/dllcrt2.o $(OUT_i386)/$(1).lib \
@@ -814,9 +821,10 @@ for lib in $(1); do \
 done
 endef
 
-# $(1) = crate and DLL name, $(2) = its `.def` under `windows/`.
+# $(1) = crate and DLL name, $(2) = its `.def` under `windows/`. `/Brepro` as
+# for the i686 link (see `i686_link`).
 define arm64x_link
-$(ARM64X_LLD) -lldmingw /dll /machine:arm64x /nodefaultlib /opt:ref,icf \
+$(ARM64X_LLD) -lldmingw /dll /machine:arm64x /nodefaultlib /opt:ref,icf /Brepro \
 	/entry:DllMainCRTStartup /def:windows/$(2) /defarm64native:windows/$(2) \
 	/debug /pdb:$(OUT_arm64x)/$(1).pdb /out:$(OUT_arm64x)/$(1).dll \
 	$(ARM64X_CRT)/dllcrt2.o $(OUT_arm64)/$(1).lib $(OUT_arm64ec)/$(1).lib \
@@ -1530,9 +1538,7 @@ test-unit:
 # moves or destroys its own deadlocks the process. The report is still
 # right there, because the watchdog charges the hang and runs the rest one
 # at a time, but the suite takes ~130 s instead of ~10 s and JOBS=1 avoids
-# it outright. CI passes JOBS=1 for a reason of its own, that device
-# creation cannot overlap on a paravirtual GPU, so its value says nothing
-# about this default.
+# it outright.
 #
 # TIMEOUT=<secs> is how long a process may go without reporting a result
 # before the runner kills it and charges the hang to the test that was
@@ -2464,7 +2470,7 @@ endef
 # which presents into the layers the host's table answers
 # (`unix/unix/src/metal/host_layer.rs`), into its own target dir, linked as
 # `libd3d9metal.dylib` with the host table's exports beside the native ones.
-NATIVE_HOST_EXPORTS := $(NATIVE_D3D_EXPORTS) _d3d9metal_init _d3d9metal_Direct3DCreate9 _d3d9metal_Direct3DCreate8 _d3d9metal_d3d8_device9 _d3d9metal_set_present_params_hook _d3d9metal_set_frame_thread_priority _d3d9metal_set_present_clock _d3d9metal_present_at _d3d9metal_take_presented _d3d9metal_set_overlay
+NATIVE_HOST_EXPORTS := $(NATIVE_D3D_EXPORTS) _d3d9metal_init _d3d9metal_Direct3DCreate9 _d3d9metal_Direct3DCreate8 _d3d9metal_d3d8_device9 _d3d9metal_set_present_params_hook _d3d9metal_set_present_clock _d3d9metal_present_at _d3d9metal_take_presented _d3d9metal_set_overlay
 NATIVE_HOST_OUT = $(CURDIR)/windows/target/native-host/$(UNIX_NATIVE_TARGET)/$(PROFILE)
 NATIVE_HOST_DYLIB = $(NATIVE_HOST_OUT)/libd3d9metal.dylib
 
@@ -2502,8 +2508,8 @@ clippy-native-d3d:
 # `ZERO_AR_DATE` is not set, and `SDKROOT` is not asked of `xcrun`: rustc
 # writes its archive members with a zero date, which the debug map's object
 # entries then carry, and `cc` finds the SDK itself. So one archive links to
-# one file, byte for byte, which is what lets the release job test the
-# file it packed (`bundle-native-d3d`). The install name is
+# one file, byte for byte, which is what lets the `release-native-d3d` job
+# test the file it packed (`bundle-native-d3d`). The install name is
 # `@rpath/libd3d9.dylib`, as `unix-arm64` gives the `.so` one, rather than
 # the path of the file in the build directory. Every native dylib comes from
 # here: the native leg's, the stage's and the bundle's. A build that passes
@@ -2533,8 +2539,8 @@ native-d3d:
 # `unix-arm64` does, and writes the `.dSYM` into the debug archive's
 # directory. `make test-e2e-native-d3d PROD=1` links the file again from the
 # same static library, byte for byte the same (`native-d3d` says why), and
-# runs the suite against it, which the release job does before it drafts the
-# release and then compares the two files.
+# runs the suite against it, which the `release-native-d3d` job does before
+# it compares the two files and hands the archives to the draft.
 NATIVE_D3D_BUNDLE_OUT   := $(CURDIR)/windows/target/mtld3d-native-d3d.tar.xz
 NATIVE_D3D_BUNDLE_STAGE := $(CURDIR)/windows/target/bundle-native-d3d
 NATIVE_D3D_DEBUG_OUT    := $(CURDIR)/windows/target/mtld3d-native-d3d-debug.tar.xz

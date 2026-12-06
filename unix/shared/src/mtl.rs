@@ -665,8 +665,9 @@ pub const PRESENT_PIPELINE_DEPTH: usize = 5;
 /// Fragment-stage buffer slot of the runtime integer constant table (`ps_i`).
 ///
 /// The fragment uniforms count down from 15 (`ps_c`, alpha ref, fog, bump
-/// env at 15..12); the two constant files sit below them. Bound only for a
-/// PS that reads an integer constant no `defi` defines.
+/// env at 15..12); the two constant files sit below them, then the LOD-bias
+/// table, the `PsDraw` uniform and the sub-texel table at 9..7. Bound only
+/// for a PS that reads an integer constant no `defi` defines.
 pub const PS_INT_CONST_SLOT: u32 = 11;
 
 /// Fragment-stage buffer slot of the runtime boolean constant bitmask (`ps_b`).
@@ -692,6 +693,17 @@ pub const PS_LOD_BIAS_SLOT: u32 = 9;
 /// `render.scale`. Bound only for a draw whose pixel shader declares `vPos`
 /// into a target rasterized below the reported resolution.
 pub const PS_DRAW_SLOT: u32 = 8;
+
+/// Fragment-stage buffer slot of the per-sampler sub-texel offset table (`subtexel`).
+///
+/// One `float2` per fragment sampler slot: half of D3D's 1/256-texel step of
+/// the texture bound there, `(1/512) / size` of the Metal texture's level 0.
+/// A coarser level gets a proportionally smaller step, which still settles an
+/// on-edge sample, since the interpolation error it covers shrinks the same
+/// way. A point-filtered 2D colour sample adds its row to the coordinate
+/// (`VariantKey::point_filter_mask`). Bound only for a draw whose shader
+/// samples a point-filtered stage.
+pub const PS_SUBTEXEL_SLOT: u32 = 7;
 
 // The uniform slots must clear every stream slot and stay inside Metal's
 // 31-entry vertex buffer table.
@@ -768,8 +780,8 @@ bitflags! {
     /// One flags word carries every per-device yes/no the PE side needs for
     /// caps advertisement, so a single `GetDeviceInfo` call (cached process-
     /// wide on the PE side) serves all consumers. New device-dependent caps
-    /// bits belong here, not in new thunks or new param fields. Bit 2 is
-    /// unassigned.
+    /// bits belong here, not in new thunks or new param fields. Bits 2 and 6
+    /// are unassigned.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct DeviceCapsFlags: u32 {
         /// Border-colour samplers are creatable (Mac2 family, not paravirtual).
@@ -788,17 +800,6 @@ bitflags! {
         const SAMPLE_COUNT_4 = 1 << 4;
         /// `supportsTextureSampleCount:8` answered yes.
         const SAMPLE_COUNT_8 = 1 << 5;
-        /// A copy out of a resolve target must wait for the resolving command buffer to complete.
-        ///
-        /// Metal orders one queue's command buffers, so a copy that follows
-        /// a multisample resolve reads the resolved content. The
-        /// paravirtualized device a CI runner exposes does not honour that
-        /// across a command-buffer boundary: the copy can read what the
-        /// target held before the resolve. Metal has no query for it, so
-        /// the unix side answers from the device's name, and the encoder
-        /// waits for the last submitted command buffer before it copies
-        /// out of a resolve target when this is set.
-        const RESOLVE_NEEDS_RETIRE = 1 << 6;
         /// The device takes a visibility query offset up to 256 KB.
         ///
         /// Apple's Metal feature set tables give that maximum for the Apple7

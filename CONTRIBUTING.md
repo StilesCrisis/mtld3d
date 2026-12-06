@@ -198,19 +198,14 @@ test after test while its sibling legs are green, re-run the failed jobs
 first (`gh run rerun <run-id> --failed`, which lands on a fresh machine) and
 read the command buffer errors in the artifact's log, since a hosted runner's
 GPU can fail that way with no hang line in the job log and nothing else
-tells it from a regression. A hosted runner's paravirtual GPU has refused a
-texture or a view now and then while several threads create and release
-them, with its kernel logging `addObject: Object already exists` in the
-system log, so on a paravirtual device (one whose name contains
-`Paravirtual`, as macos-26's `Apple Paravirtual device` does) the layer asks
-again for up to a quarter of a second and logs each create it recovers that
-way. A `CreateBackbuffer` failure on CI is therefore read from two lines.
-The unix line names the request and the device; a sane request (the
-window's size, `BGRA8Unorm`, a sample count the device answered for)
-together with the layer's `still refused after` line for it is that runner
-fault outlasting the retries, so re-run the failed jobs and add the leg to
-the issue that tracks the fault. A line naming a zero dimension or a null
-handle is the layer's own bug.
+tells it from a regression. A `CreateBackbuffer` failure on CI is read from
+the unix line, which names the request and the device. A sane request (the
+window's size, `BGRA8Unorm`, a sample count the device answered for) that
+Metal refused is a runner fault: re-run the failed jobs and check the
+system log for the kernel's `addObject: Object already exists`, the refusal
+the probe workflow's `Paravirtual: texture create and release churn` rows
+look for. A line naming a zero dimension or a null handle is the layer's own
+bug.
 
 Two things are worth knowing when a test process looks wrong. Once a device
 has existed, `d3d9.dll` terminates the process from the
@@ -685,11 +680,12 @@ The description is what survives, and for anything non-trivial it carries:
 5. Verification: the commands you ran and what a reviewer should look for.
 
 CI runs one Wine, the arm64 Wine of the Mach9 release the Makefile pins
-(`WINE_RELEASE`), and runs on one image, macos-26. Each test leg is named
-after the Makefile target it runs: the e2e legs `i686`, `arm64x`, the
-native ARM64 `arm64` and `native-d3d`, the macOS build against the native
-dylib, the conformance legs `i686` and `arm64x`, and one scaled leg of each
-suite, `i686-scale`. Every conformance leg runs that release's
+(`WINE_RELEASE`), and its macOS jobs run on one image, xcode-27 (the release
+draft job runs on `ubuntu-latest`). Each test leg is named after the
+Makefile target it runs: the e2e legs `i686`, `arm64x`, the native ARM64
+`arm64` and `native-d3d`, the macOS build against the native dylib, the
+conformance legs `i686` and `arm64x`, and one scaled leg of each suite,
+`i686-scale`. Every conformance leg runs that release's
 `d3d9_test.exe`; the `native-d3d` leg runs no Wine and skips its download.
 
 Four jobs compile, and the test machines replay what two of them packed.
@@ -706,16 +702,16 @@ directory of their own. Only `build` saves caches, and only those whose key
 missed, so a pull request's run saves only what main's caches lack, and
 `cache-cleanup.yml` deletes a pull request's caches when it closes.
 
-Production bundles are built by the release job only, also on macos-26, so
-they carry the ARM64X pair beside the i686 build. The same job builds the
-native build's two archives and runs the native end-to-end leg against the
-production dylib they carry before it drafts the release (see "Cutting a
-release"). Every run on `main` has its own concurrency group so pending runs
-survive later pushes and every commit keeps its CI result. PR updates cancel
-the superseded run. The test machines carry no toolchain: they install the
-stage (`STAGE=<dir>`) and run the end-to-end and conformance suites, and
-every leg a pull request runs gates it. The scaled end-to-end and
-conformance legs run their suite at `render.scale = 0.75`, the evidence that
+Production bundles are built by the release jobs only, also on xcode-27, so
+they carry the ARM64X pair beside the i686 build. Each of the two bundle jobs
+runs one end-to-end leg against the production binaries its archives carry
+before the last job drafts the release (see "Cutting a release"). Every run
+on `main` has its own concurrency group so pending runs survive later pushes
+and every commit keeps its CI result. PR updates cancel the superseded run.
+The test machines carry no toolchain: they install the stage
+(`STAGE=<dir>`) and run the end-to-end and conformance suites, and every
+leg a pull request runs gates it. The scaled end-to-end and conformance
+legs run their suite at `render.scale = 0.75`, the evidence that
 the coordinates the tests assert on stay in the space D3D9 reports when the
 frame is rasterized smaller; a test that needs single-pixel resolution asks
 `render_scale_is_identity()` and pins its exact shape at the identity rather
@@ -733,9 +729,11 @@ touches the render or shader-emission path.
 image exposes to Metal and whether the pinned Wine boots a prefix there; run
 it on an image before moving the legs to it.
 
-The end-to-end legs run one test at a time in CI on purpose (`JOBS=1`, against
-a local default of four), because parallel device creation aborts on a runner.
-A flake there is not fixed by re-enabling parallelism.
+The end-to-end legs run the Makefile's four tests at a time in CI, as they do
+locally. The probe workflow's `Paravirtual: concurrent device creation` rows
+are the evidence that the runner's GPU creates devices concurrently; when a
+leg fails only under parallelism, read those rows on the image before blaming
+the layer.
 
 A leg a GPU hang cut short (the runner's exit code 3, under "Reading a test
 run") has no verdict, and a hosted machine whose GPU hung stays hung, so the
@@ -818,17 +816,32 @@ and the report there. A regression it reports is fixed before the tag or named
 in the notes.
 
 Land that commit and wait for its run on `main` to go green. Then push the
-tag. The release job refuses a tag whose version disagrees with either
-workspace, and refuses one whose commit has no green run on `main`; a tag
-pushed while that run is still going is waited on rather than rejected. It
-builds the bundles itself, after the tag exists, because every binary stamps
-`git describe` and one built before the tag names the previous release. The
-native archives come first, then the native end-to-end leg against the
-production `libd3d9.dylib` they hold (`make test-e2e-native-d3d PROD=1`, one
-test at a time as the e2e legs run; it links the dylib again, byte for byte
-the same, and the job compares the two), then the Wine bundle; a red leg
-drafts nothing. Main's run tested the `release` profile; this leg is the
-only test of the file that ships.
+tag. The tag runs three jobs. The bundle jobs build the bundles, after the
+tag exists, because every binary stamps `git describe` and one built before
+the tag names the previous release, and each first refuses a tag whose
+version disagrees with either workspace. They run in parallel, each with one
+end-to-end leg against what it packs, four tests at a time as the e2e legs
+run:
+
+- `release-native-d3d`: `make bundle-native-d3d`, then `make
+  test-e2e-native-d3d PROD=1`, which links the dylib again, byte for byte
+  the same, and the job compares the two.
+- `release-wine`: `make bundle`, then the i686 leg (`make -o windows-i686 -o
+  unix-arm64 test-e2e-i686 PROD=1`), which installs the bundle's binaries
+  without linking them again, and the job compares the installed files with
+  the bundle's `wine/` ones.
+
+Each hands its two archives on as an artifact. The last job, `release`,
+needs both: it refuses a commit with no green run on `main`, waiting for a
+run still going rather than rejecting it, and drafts the release with the
+four archives; it builds nothing. A red leg drafts nothing. Main's run tested
+the `release` profile; these legs are the only test of the files that ship.
+The ARM64X pair ships tested in the `release` profile only.
+
+A change to these jobs is run before it lands by dispatching `ci.yml` on its
+branch with `release_dry_run`: `gh workflow run ci.yml --ref <branch> -f
+release_dry_run=true`. That runs the three jobs and none of the matrix, and
+skips the version check, the wait for `main` and the draft.
 
 What is left is the notes and the publish. Group the points into sections rather
 than one flat list, give the two or three headline items a section each, and end

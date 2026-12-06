@@ -11,7 +11,6 @@ use mtld3d_shared::{
 use objc2::{
     MainThreadMarker,
     rc::{Retained, autoreleasepool},
-    runtime::{NSObjectProtocol, ProtocolObject},
 };
 use objc2_app_kit::{NSView, NSWindow};
 use objc2_core_graphics::CGColorSpace;
@@ -136,43 +135,6 @@ pub fn present_client_surface(view_handle: MetalHandle<NSViewKind>, reasons: Cli
     }
 }
 
-/// Tell macOS this process is doing continuous, latency-critical, user-interactive work.
-///
-/// A game, rather than idle UI work — so it stays out of App Nap and the
-/// timer/display-update throttling that can let the compositor stop cycling
-/// an otherwise-visible `CAMetalLayer`, i.e. the "the window is visible but
-/// nothing reaches the screen" stall.
-///
-/// `UserInteractive` = `UserInitiated | LatencyCritical`: the strongest
-/// "real-time foreground app" declaration. `IdleDisplaySleepDisabled`
-/// keeps the panel awake during play so the screen never dims mid-scene.
-/// The `NSProcessInfo` activity must outlive every present, so the token
-/// is intentionally leaked (dropping it calls `endActivity` and throttling
-/// resumes; the OS reclaims it at process exit). Called from the library
-/// init thunk, which is *not* guaranteed to fire exactly once (its sibling
-/// `init_logger` relies on `env_logger`'s idempotent `try_init` for the same
-/// reason); the function-scoped `Once` latches the begin so repeat init
-/// calls don't each leak another activity.
-pub fn declare_latency_critical_activity() {
-    use std::sync::Once;
-
-    use objc2_foundation::{NSActivityOptions, NSProcessInfo, NSString};
-
-    static STARTED: Once = Once::new();
-    STARTED.call_once(|| {
-        let options =
-            NSActivityOptions::UserInteractive | NSActivityOptions::IdleDisplaySleepDisabled;
-        let reason = NSString::from_str("mtld3d: continuous latency-critical game rendering");
-        let token: Retained<ProtocolObject<dyn NSObjectProtocol>> =
-            NSProcessInfo::processInfo().beginActivityWithOptions_reason(options, &reason);
-        core::mem::forget(token);
-        info!(
-            target: LOG_TARGET,
-            "present: declared NSActivityUserInteractive (latency-critical; no App Nap / idle throttling / display sleep) for continuous rendering",
-        );
-    });
-}
-
 /// Begin tracking the record's window occlusion and its view.
 ///
 /// `submit_frame` skips the present while the window is fully
@@ -183,7 +145,9 @@ pub fn declare_latency_critical_activity() {
 /// on `att` and seeds its occlusion from the current state
 /// ([`follow_view_window`], which every reconciliation runs again), and
 /// installs the (process-lifetime) observers once. The host watches the view
-/// for a change its device has to answer (`watch_view`).
+/// for a change its device has to answer (`watch_view`), and frames a view
+/// in a letterboxed fullscreen window to cover the screen (`fit_letterbox`,
+/// followed on every frame change by `observe_view_frames`).
 /// Runs the `AppKit` work on the main thread: `NSView`/`NSWindow` access and
 /// the notification center are main-thread affairs, mirroring
 /// [`configure_metal_layer`]'s posture. The record is registered before this
@@ -195,11 +159,13 @@ fn install_window_tracking(att: &Arc<Attachment>) {
         if let Some(view) = attachment::retain_view(&att, mtm) {
             host::watch_view(&att, &view, mtm);
             follow_view_window(&att, &view);
+            host::fit_letterbox(&att, &view, mtm);
         }
         // Installed whether or not the view has a window yet: a reconciliation
         // points the record at the window the view gets later, and the
         // observer has to be there to match it from then on.
         install_occlusion_observer_once();
+        host::observe_view_frames(mtm);
         host::observe_screen_parameters(mtm);
         cursor_overlay::install_pointer_watch(mtm);
     });
@@ -479,7 +445,7 @@ fn screen_configuration_changed(mtm: objc2::MainThreadMarker) -> bool {
 /// survives device and window churn, and two views on one `NSWindow` both
 /// follow it. The token is intentionally leaked for the process lifetime,
 /// the same posture as the `NSProcessInfo` activity in
-/// [`declare_latency_critical_activity`].
+/// [`crate::scheduling::declare_latency_critical_activity`].
 fn install_occlusion_observer_once() {
     use core::ptr::NonNull;
     use std::sync::Once;
@@ -1110,8 +1076,10 @@ fn refresh_all_on_main() {
 /// the drawable ([`follow_screen_pixels`]), the layer's own
 /// configuration ([`follow_screen_layer_mode`]), the present throttle
 /// ([`follow_screen_present_throttle`]), the backing scale the PE side
-/// consumes ([`follow_layer_backing_scale`]) and the window layers a covering
-/// metal view hides (the host's `clear_covered_window_layers`). A record that
+/// consumes ([`follow_layer_backing_scale`]), the frame of a view in a
+/// letterboxed fullscreen window (the host's `fit_letterbox`) and the window
+/// layers a covering metal view hides (the host's
+/// `clear_covered_window_layers`). A record that
 /// was retired between the queueing and the run finds no view and does
 /// nothing.
 fn refresh_attachment_on_main(att: &Arc<Attachment>) {
@@ -1165,6 +1133,9 @@ fn refresh_attachment_on_main(att: &Arc<Attachment>) {
             );
             debug!(target: LOG_TARGET, "present: rescaled; asked the device to follow={asked}");
         }
+        // The frame first, so the cover test below sees the view a
+        // letterboxed window gets.
+        host::fit_letterbox(att, &view_obj, mtm);
         host::clear_covered_window_layers(&view_obj, mtm);
     }
     log_headroom_change_if_any(att, headroom, &view_obj, mtm);

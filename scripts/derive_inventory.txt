@@ -69,6 +69,7 @@ unix/unix/src/metal/command.rs BlitSite Clone,Copy
 unix/unix/src/metal/command.rs CopyRejectReason Clone,Copy,PartialEq,Eq,Debug
 unix/unix/src/metal/command.rs PresentGeometry Clone,Copy,PartialEq,Eq
 unix/unix/src/metal/command.rs PresentRoute Clone,Copy,PartialEq,Eq,Debug
+unix/unix/src/metal/letterbox.rs PictureRect Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/metal/macdrv.rs ColorspaceFlags Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/metal/macdrv.rs LayerColorRefs Clone,Copy
 unix/unix/src/metal/macdrv.rs LayerMode Clone,Copy,Debug,PartialEq,Eq
@@ -118,7 +119,7 @@ windows/core/src/draw_data/shader_source.rs VsSourcePtr Clone,Copy
 windows/core/src/draw_data/shader_source.rs VsSourceView Clone,Copy
 windows/core/src/dxso/emit.rs EmitContextFlags Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dxso/emit.rs VariantFlags Clone,Copy,Debug,Default,PartialEq,Eq,Hash
-windows/core/src/dxso/emit.rs VariantKey Clone,Copy,Debug,Default,PartialEq,Eq
+windows/core/src/dxso/emit.rs VariantKey Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dxso/emit.rs VsSamplerKinds Clone,Copy,Debug,Default,PartialEq,Eq,Hash
 windows/core/src/dxso/ff.rs FfPsKey Clone,Debug,PartialEq,Eq,Hash
 windows/core/src/dxso/ff.rs FfStage Clone,Copy,Debug,Default,PartialEq,Eq,Hash

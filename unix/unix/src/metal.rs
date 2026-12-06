@@ -18,6 +18,7 @@ pub mod handle;
 #[cfg(native_host)]
 mod host_layer;
 mod layer;
+mod letterbox;
 // A host-table build attaches through `host_layer` and leaves `macdrv`'s own
 // attach path, and the request fields only it reads, unused.
 #[cfg_attr(
@@ -66,8 +67,8 @@ pub use macdrv::{
     retire_metal_view, set_cursor_overlay, set_display_sync_enabled,
 };
 pub use macdrv::{
-    declare_latency_critical_activity, main_display_panel_pixels, retain_attached_view,
-    run_on_main_thread, run_on_main_thread_async, view_pixels,
+    main_display_panel_pixels, retain_attached_view, run_on_main_thread, run_on_main_thread_async,
+    view_pixels,
 };
 pub use mtld3d_shared::perf::init_tracking_enabled;
 pub use pipeline::{create_render_pipeline, destroy_render_pipeline};
@@ -75,7 +76,7 @@ pub use presenter::{set_wait_policy, wait_for_present_idle};
 pub use record::DeviceRecord;
 pub use sampler::{create_sampler_state, destroy_sampler_state};
 pub use shader::{compile_shader_library, destroy_function, destroy_library};
-pub use shared_texture::open_shared_texture;
+pub use shared_texture::{create_shared_texture, open_shared_texture};
 pub use texture::{
     OPAQUE_BLACK, TRANSPARENT_BLACK, TextureClearBatch, clear_new_color_textures,
     create_backbuffer, create_color_target, create_depth_stencil_state, create_depth_texture,

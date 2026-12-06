@@ -87,6 +87,8 @@ sets up the process, once:
 - It begins an `NSProcessInfo` activity with `NSActivityUserInteractive` and
   `NSActivityIdleDisplaySleepDisabled` that lasts until the process exits:
   the process stays out of App Nap and the display does not idle to sleep.
+  The activity changes no thread's scheduling class, the host's threads
+  included.
 - It installs no signal or crash handler. The process's signals stay the
   host's.
 - It installs no panic hook. A panic inside the library prints Rust's
@@ -180,7 +182,11 @@ of its run loop.
 
 A device used from more than one thread needs `D3DCREATE_MULTITHREADED`, as
 on Windows. Each device starts threads of its own in the host's process, for
-encoding, submission, presentation and shader compilation.
+encoding, submission, presentation and shader compilation. The ones a frame
+waits on (the encoder, submit and presenter threads and the shader compile
+workers) run at the `QOS_CLASS_USER_INTERACTIVE` scheduling class, which each
+sets for itself as it starts; the others keep the default class. The library
+changes the class of no thread it did not start, the host's threads included.
 
 ## Lock memory
 
@@ -339,9 +345,10 @@ default. In a native host:
 - A host whose own files in the log directory are named
   `<stem>-<number>.log` has them counted in the library's log retention (the
   comment on `log.dir`), so it gives the library a directory of its own.
-- Of the built-in game profiles only `csgo` can match, since the others need
-  a Windows version resource: it matches an executable named `csgo.exe` whose
-  `SteamAppId` environment variable is `4465480` or `730`.
+- Of the built-in game profiles only `csgo` and `left4dead` can match, since
+  the others need a Windows version resource: `csgo` matches an executable
+  named `csgo.exe` whose `SteamAppId` environment variable is `4465480` or
+  `730`, and `left4dead` one named `left4dead.exe` under `500`.
 
 ## Differences from Direct3D 9 on Windows
 

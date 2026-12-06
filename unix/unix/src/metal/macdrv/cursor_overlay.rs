@@ -113,7 +113,7 @@ use super::{
     attachment::{self, Attachment},
     run_on_main_thread_async,
 };
-use crate::metal::{command, present, texture};
+use crate::metal::{command, present};
 
 /// Log sub-target of the software cursor.
 ///
@@ -649,7 +649,12 @@ fn pointer_hit(mtm: MainThreadMarker, wanted: &WantedSnapshot, active: bool) -> 
     let view = attachment::retain_view(wanted.owner.as_ref()?, mtm)?;
     let window = view.window()?;
     let mouse = NSEvent::mouseLocation();
-    let client = window.convertRectToScreen(view.convertRect_toView(view.bounds(), None));
+    // The view's superview is the client area: a view in a letterboxed
+    // fullscreen window reaches past it over the bars.
+    // SAFETY: objc2 typed binding; read on the main thread, where the view
+    // hierarchy changes.
+    let area = unsafe { view.superview() }.unwrap_or_else(|| view.clone());
+    let client = window.convertRectToScreen(area.convertRect_toView(area.bounds(), None));
     let inside = rect_contains(client, mouse);
     let hit = window_under_pointer(mouse, mtm);
     let hit_is_game = hit == window.windowNumber();
@@ -1126,10 +1131,7 @@ impl Overlay {
         unsafe { descriptor.setHeight(sprite.height as usize) };
         descriptor.setUsage(MTLTextureUsage::RenderTarget);
         descriptor.setStorageMode(MTLStorageMode::Shared);
-        // On the main thread: a refused create there waits for up to a quarter
-        // of a second, on the paravirtual device alone
-        // (`texture::retry_refused_create`).
-        let Some(output) = texture::new_texture(&device, &descriptor, "mtld3d-cursor-image") else {
+        let Some(output) = device.newTextureWithDescriptor(&descriptor) else {
             mtld3d_shared::log_once_warn!(target: LOG_TARGET, "cursor: offscreen output allocation failed");
             return None;
         };
@@ -1514,9 +1516,7 @@ fn upload_sprite_texture(
     unsafe { desc.setHeight(sprite.height as usize) };
     desc.setUsage(MTLTextureUsage::ShaderRead);
     desc.setStorageMode(MTLStorageMode::Shared);
-    // On the main thread: a refused create there waits for up to a quarter of
-    // a second, on the paravirtual device alone (`texture::retry_refused_create`).
-    let Some(texture) = texture::new_texture(device, &desc, "mtld3d-cursor-sprite") else {
+    let Some(texture) = device.newTextureWithDescriptor(&desc) else {
         mtld3d_shared::log_once_warn!(target: LOG_TARGET, "cursor: sprite texture allocation failed");
         return None;
     };
