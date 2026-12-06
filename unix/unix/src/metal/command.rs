@@ -1688,8 +1688,24 @@ fn encode_hdr_present(
             ramp: ramp_pipeline(&device, stage, gamma_layer, sharp),
             uniforms,
             gamma_layer,
+            sharp_block: sharp.then(|| sharp_block(src, dst)),
         },
     )
+}
+
+/// The sharp stages' texel block per axis: the whole part of the picture-to-source ratio, or 1.
+///
+/// Worked out here from the two sizes, exact for every whole ratio; the
+/// fragment's own derivatives carry enough float rounding at a whole ratio to
+/// floor some quads to the one below.
+fn sharp_block(src: &ProtocolObject<dyn MTLTexture>, dst: &PresentTarget<'_>) -> [f32; 2] {
+    let (width, height) = dst.extent();
+    let block = |to: usize, from: usize| {
+        let whole = to.checked_div(from).unwrap_or(1).max(1);
+        // A texture is at most 16384 wide, so the ratio fits a u16, whose f32 is exact.
+        f32::from(u16::try_from(whole).unwrap_or(u16::MAX))
+    };
+    [block(width, src.width()), block(height, src.height())]
 }
 
 /// The stage's pipeline, or its sharp twin when `sharp` and that one builds.
@@ -1764,6 +1780,7 @@ fn encode_present_copy(
             ramp: ramp_pipeline(&device, stage, gamma_layer, sharp),
             uniforms: None,
             gamma_layer,
+            sharp_block: sharp.then(|| sharp_block(src, dst)),
         },
     )
 }
@@ -1778,6 +1795,8 @@ struct PresentStage {
     uniforms: Option<[f32; 4]>,
     /// Layer whose gamma table `ramp` reads.
     gamma_layer: usize,
+    /// The sharp stages' texel block at fragment slot 2 ([`sharp_block`]); `None` for the others.
+    sharp_block: Option<[f32; 2]>,
 }
 
 /// Encode one present pass: a fullscreen triangle sampling `src` across `dst`'s picture.
@@ -1801,6 +1820,7 @@ fn encode_present_pass(
             &FullscreenPass {
                 pipeline_handle,
                 uniforms: stage.uniforms,
+                sharp_block: stage.sharp_block,
                 load_action: MTLLoadAction::DontCare,
                 label: "mtld3d-present-pass",
                 gamma_layer,
@@ -1848,6 +1868,7 @@ pub fn encode_exact_copy(
         &FullscreenPass {
             pipeline_handle: pipeline,
             uniforms: None,
+            sharp_block: None,
             load_action: MTLLoadAction::DontCare,
             label: "mtld3d-exact-copy",
             gamma_layer: 0,
@@ -1877,6 +1898,7 @@ pub fn encode_cursor_pass(
         &FullscreenPass {
             pipeline_handle,
             uniforms,
+            sharp_block: None,
             load_action: MTLLoadAction::Clear,
             label: "mtld3d-cursor-pass",
             gamma_layer,
@@ -1890,6 +1912,8 @@ struct FullscreenPass<'a> {
     pipeline_handle: u64,
     /// The `BT.2446` block at fragment slot 0; `None` for the stages with none.
     uniforms: Option<[f32; 4]>,
+    /// The sharp stages' texel block at fragment slot 2; `None` for the others.
+    sharp_block: Option<[f32; 2]>,
     load_action: MTLLoadAction,
     label: &'a str,
     /// Layer whose gamma table the fragment stage reads, `0` for none.
@@ -1920,6 +1944,7 @@ fn encode_fullscreen_pass(
     let FullscreenPass {
         pipeline_handle,
         uniforms,
+        sharp_block,
         load_action,
         label,
         gamma_layer,
@@ -2002,6 +2027,20 @@ fn encode_fullscreen_pass(
         // returning.
         unsafe {
             enc.setFragmentBytes_length_atIndex(uniforms_ptr, core::mem::size_of_val(&uniforms), 0);
+        }
+    }
+    if let Some(block) = sharp_block {
+        // SAFETY: `&block` is a fresh stack reference; the raw pointer is
+        // non-null by construction.
+        let block_ptr = unsafe {
+            core::ptr::NonNull::new_unchecked(
+                core::ptr::from_ref(&block).cast::<c_void>().cast_mut(),
+            )
+        };
+        // SAFETY: objc2 typed binding; `block_ptr` borrows the stack slot for
+        // the duration of this call, and the encoder copies before returning.
+        unsafe {
+            enc.setFragmentBytes_length_atIndex(block_ptr, core::mem::size_of_val(&block), 2);
         }
     }
     // A gamma pipeline indexes the layer's table unconditionally, so a table
@@ -4167,6 +4206,7 @@ fn encode_readback_resolve(
         &FullscreenPass {
             pipeline_handle: pipeline,
             uniforms: None,
+            sharp_block: None,
             load_action: MTLLoadAction::DontCare,
             label: "mtld3d-readback-resolve",
             // A readback reads the game's own pixels. The gamma ramp is the

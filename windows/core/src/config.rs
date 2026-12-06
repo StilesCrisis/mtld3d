@@ -275,7 +275,8 @@ pub struct Mtld3dConfig {
     /// `100` (the default) renders at the size the game sees, which is an
     /// exact identity: every derived rect is unscaled and present stays a 1:1
     /// copy. Below 100 the scene rasterizes on a smaller grid and `MetalFX`
-    /// upscales it on present, trading pixels for frame rate. Stored as a
+    /// upscales it on present (the sharp pass under `present.upscale =
+    /// sharp`), trading pixels for frame rate. Stored as a
     /// percentage rather than a float so the arithmetic is integer-only and
     /// the struct keeps its `Eq`; the file key is written as a float. File
     /// key: `render.scale` (e.g. `0.75`), accepted range `(0, 1.0]`.

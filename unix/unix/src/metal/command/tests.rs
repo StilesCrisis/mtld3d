@@ -1808,6 +1808,52 @@ fn the_sharp_present_pass_blends_only_at_texel_edges() {
     }
 }
 
+/// The sharp pass at a whole ratio draws every texel as a block of pixels with nothing blended.
+///
+/// 1280 texels onto 3840 pixels (720p onto 4K across), out to the far edge,
+/// where the texel coordinates are largest.
+#[test]
+fn the_sharp_present_pass_at_a_whole_ratio_is_nearest_neighbour() {
+    const TEXELS: usize = 1280;
+    const RATIO: usize = 3;
+    let queue = test_queue();
+    let shade = |texel: usize| if texel.is_multiple_of(2) { 0_u8 } else { 255 };
+    let bytes: Vec<u8> = (0..TEXELS)
+        .flat_map(|texel| {
+            let value = shade(texel);
+            [value, value, value, 255]
+        })
+        .collect();
+    let src = uploaded(&queue, MTLPixelFormat::BGRA8Unorm, (TEXELS, 1), &bytes);
+    let dst = drawable_shaped(&queue, MTLPixelFormat::BGRA8Unorm, TEXELS * RATIO, 1);
+    let cmd = queue.commandBuffer().expect("command buffer");
+    cmd.setLabel(Some(&NSString::from_str("mtld3d-test-present-sharp-whole")));
+    assert!(super::encode_present_copy(
+        &cmd,
+        &src,
+        &PresentTarget::whole(&dst),
+        0,
+        true
+    ));
+    cmd.commit();
+    cmd.waitUntilCompleted();
+    assert_eq!(
+        cmd.status(),
+        MTLCommandBufferStatus::Completed,
+        "{:?}",
+        cmd.error()
+    );
+    let out = texture_bytes(&queue, &dst);
+    for (pixel, texel) in out.as_chunks::<4>().0.iter().enumerate() {
+        let wanted = shade(pixel / RATIO);
+        assert!(
+            texel[0].abs_diff(wanted) <= 1,
+            "pixel {pixel} is {}, expected {wanted}: a blended pixel inside a texel's block",
+            texel[0]
+        );
+    }
+}
+
 /// The copy that carries a `MetalFX` output onto the drawable reproduces it in both formats.
 ///
 /// The SDR drawable is `BGRA8Unorm` and the HDR one `RGBA16Float`, whose
@@ -1924,6 +1970,7 @@ fn a_ramp_pass_that_fails_falls_back_to_the_plain_copy() {
             ramp: Some(0),
             uniforms: None,
             gamma_layer: 1,
+            sharp_block: None,
         },
     ));
     cmd.commit();
@@ -2079,6 +2126,7 @@ fn the_hdr_tone_map_at_a_headroom_of_one_is_the_sdr_picture() {
                 ramp: None,
                 uniforms: Some(crate::metal::present::hdr_uniforms(1.0)),
                 gamma_layer: 0,
+                sharp_block: None,
             },
         )
     });
