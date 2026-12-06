@@ -20,7 +20,7 @@ use std::{
 };
 
 use mtld3d_shared::{
-    mtl::PresentDebugFlags,
+    mtl::{PresentDebugFlags, PresentUpscale},
     mtl_handle::{MTLCommandQueueKind, MetalHandle},
     record_handle::DeviceRecordHandle,
 };
@@ -48,6 +48,8 @@ pub struct DeviceRecord {
     present: PresentState,
     presented: Presented,
     upscale: UpscaleCache,
+    /// `present.upscale`: which enlargement the presents take.
+    present_upscale: PresentUpscale,
     pending: PendingCmdBufs,
     /// The chunks inline indices and oversized inline vertices ride to the GPU.
     ///
@@ -82,12 +84,14 @@ impl DeviceRecord {
         queue: MetalHandle<MTLCommandQueueKind>,
         gate: Option<PathBuf>,
         present_debug: PresentDebugFlags,
+        present_upscale: PresentUpscale,
     ) -> Arc<Self> {
         Arc::new(Self {
             queue,
             present: PresentState::new(gate, present_debug, queue),
             presented: Presented::new(),
             upscale: UpscaleCache::new(),
+            present_upscale,
             pending: PendingCmdBufs::new(),
             upload_ring: Mutex::new(UploadRing::default()),
             depth_planes: Mutex::new(PlanePool::default()),
@@ -109,6 +113,11 @@ impl DeviceRecord {
     /// The device's presented-cadence probe.
     pub const fn presented(&self) -> &Presented {
         &self.presented
+    }
+
+    /// How the device's presents enlarge a smaller back buffer (`present.upscale`).
+    pub const fn present_upscale(&self) -> PresentUpscale {
+        self.present_upscale
     }
 
     /// The device's `MetalFX` scalers and scratch targets.

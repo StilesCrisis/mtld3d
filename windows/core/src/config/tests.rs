@@ -9,7 +9,7 @@
 //! Every case here passes no app profile; the profile layer and its precedence against these
 //! two live in `app_profile/tests.rs`, where a profile can be built.
 
-use mtld3d_shared::mtl::{ColorSpacePolicy, SoftwareCursorPolicy};
+use mtld3d_shared::mtl::{ColorSpacePolicy, PresentUpscale, SoftwareCursorPolicy};
 
 use super::{AdapterSpoof, CursorScale, Mtld3dConfig, parse};
 
@@ -43,6 +43,7 @@ fn defaults_match_documented_values() {
     assert_eq!(d.pagebox_pool_cap_bytes, 128 * 1024 * 1024);
     assert_eq!(d.present_max_fps, 0);
     assert_eq!(d.present_max_frame_latency, 0, "auto");
+    assert_eq!(d.present_upscale, PresentUpscale::MetalFx);
     assert_eq!(d.render_scale_percent, 100);
 }
 
@@ -167,6 +168,33 @@ fn present_max_frame_latency_out_of_range_or_garbage_keeps_the_value() {
             "{invalid} is refused"
         );
     }
+}
+
+#[test]
+fn present_upscale_takes_metalfx_or_sharp_and_keeps_the_value_otherwise() {
+    assert_eq!(
+        parse(None, "present.upscale = sharp\n", None).present_upscale,
+        PresentUpscale::Sharp
+    );
+    assert_eq!(
+        parse(
+            None,
+            "present.upscale = sharp\n",
+            Some("present.upscale=MetalFX")
+        )
+        .present_upscale,
+        PresentUpscale::MetalFx
+    );
+    assert_eq!(
+        parse(
+            None,
+            "present.upscale = sharp\npresent.upscale = lanczos\n",
+            None
+        )
+        .present_upscale,
+        PresentUpscale::Sharp,
+        "an unknown filter is refused"
+    );
 }
 
 #[test]

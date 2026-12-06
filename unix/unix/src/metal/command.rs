@@ -13,8 +13,8 @@ use mtld3d_shared::{
     BlitCommand, BlitCommandType, Command, CommandType, ExtraColorDesc, MetalHandle,
     NullTextureKind, PassDescriptor,
     mtl::{
-        BlockLayout, CullMode, IndexType, LoadAction, PixelFormat, PrimitiveType, SET_BYTES_MAX,
-        StoreAction, TriangleFillMode, VisibilityResultMode,
+        BlockLayout, CullMode, IndexType, LoadAction, PixelFormat, PresentUpscale, PrimitiveType,
+        SET_BYTES_MAX, StoreAction, TriangleFillMode, VisibilityResultMode,
     },
     mtl_handle::{
         MTLBufferKind, MTLDepthStencilStateKind, MTLDeviceKind, MTLRenderPipelineStateKind,
@@ -924,6 +924,7 @@ pub fn encode_present(
         geometry.src,
         geometry.dst,
         super::upscale::is_available(&device),
+        args.record.present_upscale(),
     ) {
         PresentRoute::Upscale if !settled => PresentRoute::Shader,
         route => route,
@@ -967,9 +968,14 @@ pub fn encode_present(
             // The tone-map pass samples through `filter::linear`, so
             // one encode covers both an exact present and a
             // minification.
-            PresentRoute::Shader => {
-                encode_hdr_present(cmd_buf, args.source, &target, current, gamma_layer)
-            }
+            route => encode_hdr_present(
+                cmd_buf,
+                args.source,
+                &target,
+                current,
+                gamma_layer,
+                route == PresentRoute::Sharp,
+            ),
         }
     } else {
         match route {
@@ -990,10 +996,17 @@ pub fn encode_present(
                     args.source,
                     &target,
                     gamma_layer,
-                ) || encode_present_copy(cmd_buf, args.source, &target, gamma_layer)
+                ) || encode_present_copy(cmd_buf, args.source, &target, gamma_layer, false)
             }
-            // Exact at matching extents, a filtered stretch otherwise.
-            PresentRoute::Shader => encode_present_copy(cmd_buf, args.source, &target, gamma_layer),
+            // Exact at matching extents, a filtered stretch otherwise; the
+            // sharp twin for an enlargement under `present.upscale = sharp`.
+            route => encode_present_copy(
+                cmd_buf,
+                args.source,
+                &target,
+                gamma_layer,
+                route == PresentRoute::Sharp,
+            ),
         }
     };
     if !presented {
@@ -1293,6 +1306,11 @@ enum PresentRoute {
     ///
     /// An edge-aware upscale, materially sharper than a bilinear magnify.
     Upscale,
+    /// The drawable is larger in both axes and `present.upscale = sharp`.
+    ///
+    /// The present shader's sharp twin: each texel blown up by the whole part
+    /// of the ratio, then bilinear.
+    Sharp,
     /// Any other geometry, matching extents included.
     ///
     /// The present shader: a bit-exact copy at matching extents and a
@@ -1388,18 +1406,22 @@ fn geometry_settled(seen: &mut Option<(PresentGeometry, u32)>, geometry: Present
 /// larger in one axis and smaller in the other is a stretch, not an upscale:
 /// the scaler rejects that pair.
 ///
+/// Under `present.upscale = sharp` an enlargement takes the sharp shader
+/// instead, on any GPU.
+///
 /// Whether an enlargement is *worth* a scaler is a separate question, and
 /// deliberately not asked here: see [`SETTLED_PRESENTS`].
 const fn present_route(
     src: (usize, usize),
     dst: (usize, usize),
     metalfx_available: bool,
+    upscale: PresentUpscale,
 ) -> PresentRoute {
     let enlarges = src.0 <= dst.0 && src.1 <= dst.1 && (src.0 < dst.0 || src.1 < dst.1);
-    if metalfx_available && enlarges {
-        PresentRoute::Upscale
-    } else {
-        PresentRoute::Shader
+    match upscale {
+        PresentUpscale::Sharp if enlarges => PresentRoute::Sharp,
+        PresentUpscale::MetalFx if metalfx_available && enlarges => PresentRoute::Upscale,
+        _ => PresentRoute::Shader,
     }
 }
 
@@ -1515,7 +1537,7 @@ fn encode_hdr_present_upscaled(
         peak,
         gamma_layer,
         |cmd_buf, enlarged, drawable| {
-            encode_hdr_present(cmd_buf, enlarged, drawable, peak, gamma_layer)
+            encode_hdr_present(cmd_buf, enlarged, drawable, peak, gamma_layer, false)
         },
     )
 }
@@ -1560,8 +1582,13 @@ fn encode_sdr_upscaled(
     else {
         return false;
     };
-    encode_present_copy(cmd_buf, src, &PresentTarget::whole(&scratch), gamma_layer)
-        && scale(&scratch)
+    encode_present_copy(
+        cmd_buf,
+        src,
+        &PresentTarget::whole(&scratch),
+        gamma_layer,
+        false,
+    ) && scale(&scratch)
 }
 
 /// [`encode_hdr_present_upscaled`] with `tone_map` as the pass from the scaler's output.
@@ -1599,7 +1626,7 @@ fn encode_hdr_present_upscaled_with(
          frame instead and it will look softer",
         src.width(), src.height(), drawable.extent().0, drawable.extent().1
     );
-    encode_hdr_present(cmd_buf, src, drawable, peak, gamma_layer)
+    encode_hdr_present(cmd_buf, src, drawable, peak, gamma_layer, false)
 }
 
 /// HDR present pass: the game's `BGRA8` backbuffer onto an `RGBA16Float` surface.
@@ -1621,6 +1648,7 @@ fn encode_hdr_present(
     dst: &PresentTarget<'_>,
     peak: f32,
     gamma_layer: usize,
+    sharp: bool,
 ) -> bool {
     let device = cmd_buf.device();
     let Some(resources) = super::present::ensure_resources(&device) else {
@@ -1642,11 +1670,6 @@ fn encode_hdr_present(
     } else {
         super::present::GammaStage::Bt2446
     };
-    let ramp = if gamma_layer == 0 {
-        None
-    } else {
-        super::present::ensure_gamma_pipeline(&device, stage)
-    };
     let (plain, uniforms) = if peak <= 1.0 {
         (resources.passthrough, None)
     } else {
@@ -1661,12 +1684,53 @@ fn encode_hdr_present(
         src,
         dst,
         &PresentStage {
-            plain,
-            ramp,
+            plain: plain_or_sharp(&device, plain, stage, sharp),
+            ramp: ramp_pipeline(&device, stage, gamma_layer, sharp),
             uniforms,
             gamma_layer,
         },
     )
+}
+
+/// The stage's pipeline, or its sharp twin when `sharp` and that one builds.
+fn plain_or_sharp(
+    device: &ProtocolObject<dyn MTLDevice>,
+    plain: u64,
+    stage: super::present::GammaStage,
+    sharp: bool,
+) -> u64 {
+    if !sharp {
+        return plain;
+    }
+    super::present::ensure_sharp_pipeline(
+        device,
+        super::present::SharpStage {
+            stage,
+            gamma: false,
+        },
+    )
+    .unwrap_or(plain)
+}
+
+/// The stage's gamma twin for a set ramp, sharp when `sharp` and that one builds.
+fn ramp_pipeline(
+    device: &ProtocolObject<dyn MTLDevice>,
+    stage: super::present::GammaStage,
+    gamma_layer: usize,
+    sharp: bool,
+) -> Option<u64> {
+    if gamma_layer == 0 {
+        return None;
+    }
+    let sharp_ramp = sharp
+        .then(|| {
+            super::present::ensure_sharp_pipeline(
+                device,
+                super::present::SharpStage { stage, gamma: true },
+            )
+        })
+        .flatten();
+    sharp_ramp.or_else(|| super::present::ensure_gamma_pipeline(device, stage))
 }
 
 /// SDR present pass: the game's back buffer onto a same-format drawable.
@@ -1684,23 +1748,20 @@ fn encode_present_copy(
     src: &ProtocolObject<dyn MTLTexture>,
     dst: &PresentTarget<'_>,
     gamma_layer: usize,
+    sharp: bool,
 ) -> bool {
     let device = cmd_buf.device();
     let Some(resources) = super::present::ensure_resources(&device) else {
         return false;
     };
-    let ramp = if gamma_layer == 0 {
-        None
-    } else {
-        super::present::ensure_gamma_pipeline(&device, super::present::GammaStage::Copy)
-    };
+    let stage = super::present::GammaStage::Copy;
     encode_present_pass(
         cmd_buf,
         src,
         dst,
         &PresentStage {
-            plain: resources.copy,
-            ramp,
+            plain: plain_or_sharp(&device, resources.copy, stage, sharp),
+            ramp: ramp_pipeline(&device, stage, gamma_layer, sharp),
             uniforms: None,
             gamma_layer,
         },

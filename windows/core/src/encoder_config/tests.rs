@@ -2,7 +2,7 @@ use mtld3d_shared::encoder_wire::{FrameSlab, WireError, WireReader};
 
 use super::{
     AdapterSpoof, ColorSpacePolicy, CursorScale, DeviceCapsFlags, GpuCaps, Mtld3dConfig,
-    SoftwareCursorPolicy, WireValue,
+    PresentUpscale, SoftwareCursorPolicy, WireValue,
 };
 
 fn round_trip<T: WireValue>(value: &T) -> T {
@@ -43,6 +43,7 @@ fn resolved_configuration_preserves_nondefaults() {
     value.pagebox_pool_cap_bytes = u64::MAX - 123;
     value.present_max_fps = 123;
     value.present_max_frame_latency = 17;
+    value.present_upscale = PresentUpscale::Sharp;
     value.render_scale_percent = 123;
     value.render_lod_bias = !value.render_lod_bias;
     value.render_panel_fit = !value.render_panel_fit;

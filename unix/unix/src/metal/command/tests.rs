@@ -44,7 +44,7 @@ use std::{
 
 use mtld3d_shared::{
     ExtraColorDesc, MetalHandle, PassDescriptor,
-    mtl::{BlockLayout, LoadAction, PixelFormat, PresentDebugFlags, StoreAction},
+    mtl::{BlockLayout, LoadAction, PixelFormat, PresentDebugFlags, PresentUpscale, StoreAction},
 };
 use objc2::{
     Message as _,
@@ -137,11 +137,11 @@ fn another_devices_entries_never_answer_a_wait() {
 #[test]
 fn equal_extents_route_to_the_shader() {
     assert_eq!(
-        present_route((1920, 1080), (1920, 1080), true),
+        present_route((1920, 1080), (1920, 1080), true, PresentUpscale::MetalFx),
         PresentRoute::Shader
     );
     assert_eq!(
-        present_route((1920, 1080), (1920, 1080), false),
+        present_route((1920, 1080), (1920, 1080), false, PresentUpscale::MetalFx),
         PresentRoute::Shader
     );
 }
@@ -150,11 +150,11 @@ fn equal_extents_route_to_the_shader() {
 #[test]
 fn enlargement_routes_to_metalfx_when_present() {
     assert_eq!(
-        present_route((1280, 720), (1920, 1080), true),
+        present_route((1280, 720), (1920, 1080), true, PresentUpscale::MetalFx),
         PresentRoute::Upscale
     );
     assert_eq!(
-        present_route((1280, 720), (1920, 1080), false),
+        present_route((1280, 720), (1920, 1080), false, PresentUpscale::MetalFx),
         PresentRoute::Shader
     );
 }
@@ -163,7 +163,7 @@ fn enlargement_routes_to_metalfx_when_present() {
 #[test]
 fn minification_routes_to_the_shader() {
     assert_eq!(
-        present_route((1920, 1080), (1280, 720), true),
+        present_route((1920, 1080), (1280, 720), true, PresentUpscale::MetalFx),
         PresentRoute::Shader
     );
 }
@@ -175,11 +175,11 @@ fn minification_routes_to_the_shader() {
 #[test]
 fn mixed_axis_change_routes_to_the_shader() {
     assert_eq!(
-        present_route((1920, 720), (1280, 1080), true),
+        present_route((1920, 720), (1280, 1080), true, PresentUpscale::MetalFx),
         PresentRoute::Shader
     );
     assert_eq!(
-        present_route((1280, 1080), (1920, 720), true),
+        present_route((1280, 1080), (1920, 720), true, PresentUpscale::MetalFx),
         PresentRoute::Shader
     );
 }
@@ -188,9 +188,40 @@ fn mixed_axis_change_routes_to_the_shader() {
 #[test]
 fn single_axis_enlargement_routes_to_metalfx() {
     assert_eq!(
-        present_route((1920, 1080), (1920, 1200), true),
+        present_route((1920, 1080), (1920, 1200), true, PresentUpscale::MetalFx),
         PresentRoute::Upscale
     );
+}
+
+/// Under `present.upscale = sharp` an enlargement takes the sharp shader, `MetalFX` or not.
+///
+/// Matching extents and a minification stay the shader's exact copy and
+/// bilinear stretch, which the sharp twin would only reproduce at extra cost.
+#[test]
+fn sharp_upscale_takes_enlargements_only() {
+    let sharp = PresentUpscale::Sharp;
+    for metalfx in [true, false] {
+        assert_eq!(
+            present_route((1280, 720), (1920, 1080), metalfx, sharp),
+            PresentRoute::Sharp
+        );
+        assert_eq!(
+            present_route((640, 480), (1920, 1080), metalfx, sharp),
+            PresentRoute::Sharp
+        );
+        assert_eq!(
+            present_route((1920, 1080), (1920, 1080), metalfx, sharp),
+            PresentRoute::Shader
+        );
+        assert_eq!(
+            present_route((1920, 1080), (1280, 720), metalfx, sharp),
+            PresentRoute::Shader
+        );
+        assert_eq!(
+            present_route((1920, 720), (1280, 1080), metalfx, sharp),
+            PresentRoute::Shader
+        );
+    }
 }
 
 /// Every `render.scale` the config accepts reaches the quality path.
@@ -207,7 +238,7 @@ fn every_render_scale_setting_routes_to_metalfx() {
     for percent in 1..100 {
         let src = (dimension(2560, percent), dimension(1600, percent));
         assert_eq!(
-            present_route(src, (2560, 1600), true),
+            present_route(src, (2560, 1600), true, PresentUpscale::MetalFx),
             PresentRoute::Upscale,
             "render.scale = {percent}% must reach MetalFX"
         );
@@ -228,7 +259,10 @@ fn a_resize_drag_is_filtered_by_settling_not_by_geometry() {
     ];
     let mut seen = None;
     for (src, dst) in drag {
-        assert_eq!(present_route(src, dst, true), PresentRoute::Upscale);
+        assert_eq!(
+            present_route(src, dst, true, PresentUpscale::MetalFx),
+            PresentRoute::Upscale
+        );
         assert!(
             !geometry_settled(&mut seen, PresentGeometry { src, dst }),
             "{src:?} → {dst:?} lasted one present and must not build a scaler"
@@ -916,7 +950,12 @@ fn test_record(queue: &ProtocolObject<dyn MTLCommandQueue>) -> Arc<DeviceRecord>
     // SAFETY: `Retained::into_raw` transfers this test's extra retain into the
     // handle, which the record's `Drop` releases.
     let handle = unsafe { MetalHandle::new(Retained::into_raw(retained) as u64) };
-    DeviceRecord::new(handle, None, PresentDebugFlags::empty())
+    DeviceRecord::new(
+        handle,
+        None,
+        PresentDebugFlags::empty(),
+        PresentUpscale::MetalFx,
+    )
 }
 
 fn test_submit_params(
@@ -1278,7 +1317,8 @@ fn hdr_upscale_failure_reencodes_the_original_source() {
         &src,
         &PresentTarget::whole(&dst),
         2.0,
-        0
+        0,
+        false
     ));
     cmd.commit();
     cmd.waitUntilCompleted();
@@ -1700,7 +1740,8 @@ fn the_sdr_present_pass_copies_matching_extents_exactly() {
             &cmd,
             &src,
             &PresentTarget::whole(&dst),
-            0
+            0,
+            false
         ));
         cmd.commit();
         cmd.waitUntilCompleted();
@@ -1711,6 +1752,59 @@ fn the_sdr_present_pass_copies_matching_extents_exactly() {
             cmd.error()
         );
         assert_texels_equal(&texture_bytes(&queue, &dst), &expected, 4, width);
+    }
+}
+
+/// The sharp twin keeps each texel flat and blends only where two meet.
+///
+/// Two texels, black and white, enlarged 2.5 times across: the whole part of
+/// the ratio is 2, so each texel's own quarter towards its neighbour is the
+/// only part that blends, and the one drawable pixel centred on the boundary
+/// is the even mix. The plain stage blends three of the five.
+#[test]
+fn the_sharp_present_pass_blends_only_at_texel_edges() {
+    let queue = test_queue();
+    let src = uploaded(
+        &queue,
+        MTLPixelFormat::BGRA8Unorm,
+        (2, 1),
+        &[0, 0, 0, 255, 255, 255, 255, 255],
+    );
+    for (sharp, expected) in [
+        (true, [0, 0, 128, 255, 255]),
+        (false, [0, 26, 128, 230, 255]),
+    ] {
+        let dst = drawable_shaped(&queue, MTLPixelFormat::BGRA8Unorm, 5, 1);
+        let cmd = queue.commandBuffer().expect("command buffer");
+        cmd.setLabel(Some(&NSString::from_str("mtld3d-test-present-sharp")));
+        assert!(super::encode_present_copy(
+            &cmd,
+            &src,
+            &PresentTarget::whole(&dst),
+            0,
+            sharp
+        ));
+        cmd.commit();
+        cmd.waitUntilCompleted();
+        assert_eq!(
+            cmd.status(),
+            MTLCommandBufferStatus::Completed,
+            "{:?}",
+            cmd.error()
+        );
+        let bytes = texture_bytes(&queue, &dst);
+        let got: Vec<u8> = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|texel| texel[0])
+            .collect();
+        for (pixel, (&g, &e)) in got.iter().zip(expected.iter()).enumerate() {
+            assert!(
+                g.abs_diff(e) <= 1,
+                "sharp = {sharp}: pixel {pixel} is {g}, expected {e} (all: {got:?})"
+            );
+        }
     }
 }
 
@@ -1783,7 +1877,7 @@ fn a_picture_rect_takes_the_frame_and_clears_the_bars_to_opaque_black() {
         texture: &dst,
         picture: Some(picture),
     };
-    assert!(super::encode_present_copy(&cmd, &src, &target, 0));
+    assert!(super::encode_present_copy(&cmd, &src, &target, 0, false));
     cmd.commit();
     cmd.waitUntilCompleted();
     assert_eq!(
@@ -1868,7 +1962,8 @@ fn the_hdr_passthrough_writes_linear_values_onto_a_float_destination() {
         &src,
         &PresentTarget::whole(&dst),
         1.0,
-        0
+        0,
+        false
     ));
     cmd.commit();
     cmd.waitUntilCompleted();
@@ -1943,7 +2038,7 @@ fn the_hdr_tone_map_matches_its_reference_values() {
             &bytes.repeat(16),
         );
         let values = hdr_values(&queue, &src, |cmd, dst| {
-            super::encode_hdr_present(cmd, &src, dst, headroom, 0)
+            super::encode_hdr_present(cmd, &src, dst, headroom, 0, false)
         });
         for (channel, wanted) in expected.into_iter().enumerate() {
             let read = values[0][channel];
@@ -1972,7 +2067,7 @@ fn the_hdr_tone_map_at_a_headroom_of_one_is_the_sdr_picture() {
     let src = uploaded(&queue, MTLPixelFormat::BGRA8Unorm, (256, 2), &bytes);
     let resources = crate::metal::present::ensure_resources(&queue.device()).expect("pipelines");
     let passthrough = hdr_values(&queue, &src, |cmd, dst| {
-        super::encode_hdr_present(cmd, &src, dst, 1.0, 0)
+        super::encode_hdr_present(cmd, &src, dst, 1.0, 0, false)
     });
     let tone_mapped = hdr_values(&queue, &src, |cmd, dst| {
         super::encode_present_pass(
@@ -2019,7 +2114,7 @@ fn the_hdr_tone_map_never_darkens_and_rises_with_code_and_headroom() {
     let mut previous: Option<(f32, Vec<f32>)> = None;
     for headroom in headrooms {
         let values: Vec<f32> = hdr_values(&queue, &src, |cmd, dst| {
-            super::encode_hdr_present(cmd, &src, dst, headroom, 0)
+            super::encode_hdr_present(cmd, &src, dst, headroom, 0, false)
         })
         .iter()
         .map(|texel| texel[0])
@@ -2105,7 +2200,7 @@ fn an_upscaled_hdr_present_keeps_white_and_the_gradient_steps() {
     for headroom in [4.0_f32, 15.0] {
         let (white_wanted, gradient_wanted) =
             white_and_gradient(&queue, &white, &gradient, drawable, |cmd, src, dst| {
-                super::encode_hdr_present(cmd, src, dst, headroom, 0)
+                super::encode_hdr_present(cmd, src, dst, headroom, 0, false)
             });
         let wanted = white_wanted[0][0];
         let (white_read, gradient_read) =
@@ -2236,7 +2331,7 @@ fn the_upscaled_hdr_present_tone_maps_the_perceptual_scale_texel_for_texel() {
                 super::encode_hdr_present_upscaled(cmd, &cache, &src, dst, headroom, gamma_layer)
             });
             let wanted = hdr_values_at(&queue, drawable, |cmd, dst| {
-                super::encode_hdr_present(cmd, &scaled, dst, headroom, gamma_layer)
+                super::encode_hdr_present(cmd, &scaled, dst, headroom, gamma_layer, false)
             });
             if let Some(index) = presented
                 .iter()
@@ -2380,7 +2475,7 @@ fn present_upscaled(
         0,
         |cmd, enlarged, drawable| {
             scaled.set(true);
-            super::encode_hdr_present(cmd, enlarged, drawable, peak, 0)
+            super::encode_hdr_present(cmd, enlarged, drawable, peak, 0, false)
         },
     );
     assert!(
@@ -2404,7 +2499,7 @@ fn tone_mapped_then_scaled(
         (src.width(), src.height()),
         MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead,
     );
-    super::encode_hdr_present(cmd, src, &PresentTarget::whole(&scratch), peak, 0)
+    super::encode_hdr_present(cmd, src, &PresentTarget::whole(&scratch), peak, 0, false)
         && crate::metal::upscale::encode(
             cmd,
             &cmd.device(),
