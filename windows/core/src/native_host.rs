@@ -8,9 +8,6 @@
 //! (`docs/NATIVE_HOST.md`):
 //!
 //! - the `CAMetalLayer` behind a window handle, and the window's size;
-//! - the memory `Lock` hands out pointers into: `alloc_app` becomes the Lock
-//!   memory source (`mtld3d_set_lock_memory_source`), and `free_app` is
-//!   never called, since that source never gives memory back;
 //! - a notification around every wait the layer makes on the caller's thread;
 //! - the adapter identity, the shader cache directory and the display modes;
 //! - the application's `QueryPerformanceCounter` at a display time, for the
@@ -40,11 +37,6 @@ pub type MetalLayerFn = unsafe extern "C" fn(
     w: *mut u32,
     h: *mut u32,
 ) -> *mut c_void;
-/// `D3D9MetalHost::alloc_app`: memory the application may dereference.
-pub type AllocAppFn =
-    unsafe extern "C" fn(user: *mut c_void, size: usize, align: usize) -> *mut c_void;
-/// `D3D9MetalHost::free_app`: the release of an `alloc_app` block.
-pub type FreeAppFn = unsafe extern "C" fn(user: *mut c_void, ptr: *mut c_void, size: usize);
 /// `D3D9MetalHost::blocking_begin` and `blocking_end`.
 pub type BlockingFn = unsafe extern "C" fn(user: *mut c_void);
 
@@ -72,8 +64,6 @@ pub struct NativeHost {
     pub size: u32,
     pub user: *mut c_void,
     pub metal_layer: Option<MetalLayerFn>,
-    pub alloc_app: Option<AllocAppFn>,
-    pub free_app: Option<FreeAppFn>,
     pub blocking_begin: Option<BlockingFn>,
     pub blocking_end: Option<BlockingFn>,
     pub vendor_id: u16,
@@ -93,15 +83,15 @@ pub struct NativeHost {
 const _: () = {
     assert!(core::mem::offset_of!(NativeHost, user) == 8);
     assert!(core::mem::offset_of!(NativeHost, metal_layer) == 16);
-    assert!(core::mem::offset_of!(NativeHost, blocking_end) == 48);
-    assert!(core::mem::offset_of!(NativeHost, vendor_id) == 56);
-    assert!(core::mem::offset_of!(NativeHost, device_id) == 58);
-    assert!(core::mem::offset_of!(NativeHost, cache_dir) == 64);
-    assert!(core::mem::offset_of!(NativeHost, modes) == 72);
-    assert!(core::mem::offset_of!(NativeHost, mode_count) == 80);
-    assert!(core::mem::offset_of!(NativeHost, performance_counter) == 88);
-    assert!(core::mem::offset_of!(NativeHost, key_down) == 96);
-    assert!(size_of::<NativeHost>() == 104);
+    assert!(core::mem::offset_of!(NativeHost, blocking_end) == 32);
+    assert!(core::mem::offset_of!(NativeHost, vendor_id) == 40);
+    assert!(core::mem::offset_of!(NativeHost, device_id) == 42);
+    assert!(core::mem::offset_of!(NativeHost, cache_dir) == 48);
+    assert!(core::mem::offset_of!(NativeHost, modes) == 56);
+    assert!(core::mem::offset_of!(NativeHost, mode_count) == 64);
+    assert!(core::mem::offset_of!(NativeHost, performance_counter) == 72);
+    assert!(core::mem::offset_of!(NativeHost, key_down) == 80);
+    assert!(size_of::<NativeHost>() == 88);
 };
 
 /// The display mode a host that names none reports, in pixels and Hz.
@@ -130,26 +120,6 @@ impl NativeHost {
         // process and accepts any window handle; both out-params are locals.
         let layer = unsafe { call(self.user, hwnd, &raw mut width, &raw mut height) };
         NonNull::new(layer).map(|layer| (layer, width, height))
-    }
-
-    /// Allocate `size` bytes at `align` from the application's memory.
-    #[must_use]
-    pub fn alloc_app(&self, size: usize, align: usize) -> Option<NonNull<u8>> {
-        let call = self.alloc_app?;
-        // SAFETY: `install`'s contract; the host answers null for a refusal.
-        NonNull::new(unsafe { call(self.user, size, align) }.cast::<u8>())
-    }
-
-    /// Give back a block [`Self::alloc_app`] returned for `size` bytes.
-    ///
-    /// # Safety
-    ///
-    /// `ptr` came from `alloc_app` with this `size` and is not used afterwards.
-    pub unsafe fn free_app(&self, ptr: NonNull<u8>, size: usize) {
-        if let Some(call) = self.free_app {
-            // SAFETY: the caller hands back an `alloc_app` block it owns.
-            unsafe { call(self.user, ptr.as_ptr().cast::<c_void>(), size) };
-        }
     }
 
     /// Tell the host the calling thread is about to wait inside the layer.
@@ -252,18 +222,14 @@ impl NativeHost {
 /// # Safety
 ///
 /// `host` points at `host.size` readable bytes laid out as `NativeHost`. Its
-/// callbacks are callable from any thread for the rest of the process,
-/// `alloc_app` returns null or a block of at least `size` bytes at `align`,
-/// `free_app` accepts each such block once, and `cache_dir` and `modes`, when
-/// set, stay valid for the rest of the process.
+/// callbacks are callable from any thread for the rest of the process, and
+/// `cache_dir` and `modes`, when set, stay valid for the rest of the process.
 pub unsafe fn install(host: *const NativeHost) -> Result<(), InstallError> {
     const REQUIRED: usize = core::mem::offset_of!(NativeHost, modes);
     let mut table = NativeHost {
         size: 0,
         user: core::ptr::null_mut(),
         metal_layer: None,
-        alloc_app: None,
-        free_app: None,
         blocking_begin: None,
         blocking_end: None,
         vendor_id: 0,

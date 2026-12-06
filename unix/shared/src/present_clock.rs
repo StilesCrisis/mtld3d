@@ -32,8 +32,8 @@ use std::{
 /// The host's choice, `num / den` ns per tick; `den == 0` means none.
 ///
 /// A static because the caller has no object to reach: the host makes the
-/// call before any device exists, as it chooses the frame threads' priority,
-/// and each device latches it at creation, where the state then lives.
+/// call before any device exists, and each device latches it at creation,
+/// where the state then lives.
 static NUM: AtomicU64 = AtomicU64::new(0);
 static DEN: AtomicU64 = AtomicU64::new(0);
 

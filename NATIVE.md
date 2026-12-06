@@ -401,15 +401,15 @@ together.
 A second build of the library, `libd3d9metal.dylib` (`make native-host`),
 presents into a `CAMetalLayer` the host owns instead of adding a subview to an
 `NSView`. The host installs a table of callbacks once with `d3d9metal_init`,
-then creates interfaces with `d3d9metal_Direct3DCreate9`; a window handle is
+then creates interfaces with `Direct3DCreate9`; a window handle is
 the host's own opaque pointer, which the library hands back to the table's
 `metal_layer` to find the layer. The table also names the display modes, the
-adapter's PCI ids, the shader cache directory, an optional Lock memory source,
-the application's performance counter and keyboard. That build also exports a
-present clock, a per-frame overlay callback, the frame threads' priority,
+adapter's PCI ids, the shader cache directory, the application's performance
+counter and keyboard. That build also exports a
+present clock, a per-frame overlay callback,
 `d3d9metal_set_present_params_hook`, a hook that may change the present
 parameters of every device and swap chain as it is made or reset, and for
-Direct3D 8 `d3d9metal_Direct3DCreate8` and `d3d9metal_d3d8_device9`, which
+Direct3D 8 `d3d9metal_d3d8_device9`, which
 hands the host the `IDirect3DDevice9` under a D3D8 device.
 `include/d3d9metal.h` in the source repository declares all of it and states
 the contract; [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md#the-host-table-build)

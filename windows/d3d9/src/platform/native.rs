@@ -133,8 +133,7 @@ const D3D9METAL_E_ALREADY: i32 = -3;
 
 /// `d3d9metal_init`: install a host's table, for a host-table build (`include/d3d9metal.h`).
 ///
-/// Before the first `Direct3DCreate9`. The table's `alloc_app` becomes the
-/// Lock memory source, as `mtld3d_set_lock_memory_source` would name it.
+/// Before the first `Direct3DCreate9`.
 ///
 /// # Safety
 ///
@@ -151,21 +150,6 @@ pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
         Ok(()) => {}
         Err(InstallError::TooShort | InstallError::MissingCallback) => return D3D9METAL_E_INVALID,
         Err(InstallError::AlreadyInstalled) => return D3D9METAL_E_ALREADY,
-    }
-    if let Some(host) = native_host::get()
-        && let Some(alloc_app) = host.alloc_app
-    {
-        // SAFETY: the header's contract for `alloc_app` is the source's:
-        // null or `len` bytes at `align` that nothing else uses, callable
-        // from any thread for the rest of the process.
-        let named = unsafe { mtld3d_lock_memory::set_source(alloc_app, host.user) };
-        if !named {
-            log::warn!(
-                target: LOG_TARGET,
-                "d3d9metal_init: the Lock memory source was named already; the host's alloc_app \
-                 is not used",
-            );
-        }
     }
     D3D9METAL_OK
 }
@@ -228,28 +212,6 @@ pub unsafe extern "C" fn d3d9metal_take_presented(
     // SAFETY: the caller guarantees `out` holds `cap` records.
     let out = unsafe { core::slice::from_raw_parts_mut(out, cap as usize) };
     u32::try_from(mtld3d_shared::present_clock::take_shown(out)).unwrap_or(u32::MAX)
-}
-
-/// `d3d9metal_Direct3DCreate9`: an `IDirect3D9`, or null before `d3d9metal_init`.
-#[must_use]
-#[unsafe(export_name = "d3d9metal_Direct3DCreate9")]
-pub extern "C" fn d3d9metal_direct3d_create9(sdk_version: u32) -> *mut c_void {
-    if native_host::get().is_none() {
-        return core::ptr::null_mut();
-    }
-    direct3d_create9(sdk_version)
-}
-
-/// `d3d9metal_Direct3DCreate8`: an `IDirect3D8` over this library's D3D9.
-///
-/// Null before `d3d9metal_init`, as `d3d9metal_Direct3DCreate9`.
-#[must_use]
-#[unsafe(export_name = "d3d9metal_Direct3DCreate8")]
-pub extern "C" fn d3d9metal_direct3d_create8(sdk_version: u32) -> *mut c_void {
-    if native_host::get().is_none() {
-        return core::ptr::null_mut();
-    }
-    direct3d_create8(sdk_version)
 }
 
 /// `d3d9metal_d3d8_device9`: the `IDirect3DDevice9` under a D3D8 device, with a reference.

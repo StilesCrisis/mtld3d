@@ -4,8 +4,8 @@
  * libd3d9metal.dylib (`make native-host`) is the native library NATIVE.md
  * describes, built to present into a CAMetalLayer the host owns rather than an
  * NSView subview of its own. The host installs its callbacks once with
- * d3d9metal_init, then creates interfaces with d3d9metal_Direct3DCreate9 (or
- * Direct3DCreate9, also exported) and calls them through the ordinary d3d9.h
+ * d3d9metal_init, then creates interfaces with Direct3DCreate9, Direct3DCreate9Ex
+ * or Direct3DCreate8 (NATIVE.md) and calls them through the ordinary d3d9.h
  * vtables. Everything NATIVE.md says of the library holds, except where this
  * header says otherwise.
  *
@@ -14,12 +14,12 @@
  * HWND is the host's own opaque pointer: the layer never dereferences it and
  * only hands it back to metal_layer.
  *
- * Memory. alloc_app is the library's Lock memory source, as if passed to
- * mtld3d_set_lock_memory_source (NATIVE.md, "Lock memory", says what it is
- * asked for: power-of-two blocks of 16 MiB or more, never handed back). Every
- * pointer the layer hands the application to dereference (the pBits of a
- * LockRect or LockBox, the data of a vertex or index buffer Lock) points into
- * such a block. COM objects, vtables and the layer's private storage come from
+ * Memory. A host whose application dereferences only memory of its own names
+ * it with mtld3d_set_lock_memory_source before d3d9metal_init (NATIVE.md,
+ * "Lock memory", says what it is asked for: power-of-two blocks of 16 MiB or
+ * more, never handed back). Every pointer the layer hands the application to
+ * dereference (the pBits of a LockRect or LockBox, the data of a vertex or
+ * index buffer Lock) points into such a block. COM objects, vtables and the layer's private storage come from
  * the layer's own allocator. Pointers
  * the application passes in (out-params, arrays, the data of
  * SetVertexShaderConstantF, ...) are dereferenced as plain host pointers for
@@ -37,7 +37,7 @@
  * between blocking_begin and blocking_end on the calling thread; the pair
  * brackets every crossing into the Metal runtime, so it is also called around
  * calls that do not wait, and does not nest. The layer's own threads read and
- * write alloc_app memory at any time (uploads of unlocked data, read-back
+ * write Lock memory at any time (uploads of unlocked data, read-back
  * results), so that memory stays mapped, at the same address, for the process.
  * The CAMetalLayer's drawableSize is set by the layer, to the layer's bounds
  * times its contentsScale; a back buffer of another size is resampled into it.
@@ -79,15 +79,6 @@ typedef struct D3D9MetalHost {
      * CreateDevice and Reset.
      */
     void *(*metal_layer)(void *user, void *hwnd, uint32_t *width, uint32_t *height);
-    /*
-     * Memory the application may dereference: the Lock memory source, size
-     * bytes at align (size equals align, a power of two of 16 MiB or more).
-     * NULL refuses. Optional: NULL keeps Lock memory on the library's own
-     * allocator. Called on a host thread inside a call into the library.
-     */
-    void *(*alloc_app)(void *user, size_t size, size_t align);
-    /* Kept for the table's layout; the library never hands Lock memory back. */
-    void (*free_app)(void *user, void *ptr, size_t size);
     /* Around every wait the layer makes on an application thread. May be NULL. */
     void (*blocking_begin)(void *user);
     void (*blocking_end)(void *user);
@@ -134,19 +125,10 @@ typedef struct D3D9MetalHost {
 int d3d9metal_init(const D3D9MetalHost *host);
 
 /*
- * Direct3DCreate9: an IDirect3D9*, or NULL before d3d9metal_init. The same
- * function is exported as Direct3DCreate9 (and Direct3DCreate9Ex), for a port
- * that links d3d9.h directly.
+ * Direct3D 8 runs on this library's Direct3D 9: each D3D8 object of
+ * Direct3DCreate8 wraps a D3D9 one and converts each call into it (the D3D8
+ * interfaces of d3d8.h, at native pointer size, as NATIVE.md lays out).
  */
-void *d3d9metal_Direct3DCreate9(unsigned sdk_version);
-
-/*
- * Direct3DCreate8: an IDirect3D8*, or NULL before d3d9metal_init. Direct3D 8
- * runs on this library's Direct3D 9: each D3D8 object wraps a D3D9 one and
- * converts each call into it (the D3D8 interfaces of d3d8.h, at native
- * pointer size, as NATIVE.md lays out). Also exported as Direct3DCreate8.
- */
-void *d3d9metal_Direct3DCreate8(unsigned sdk_version);
 
 /*
  * The IDirect3DDevice9 a D3D8 device runs on, AddRef'd into *out: the device

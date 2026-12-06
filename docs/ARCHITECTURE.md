@@ -154,8 +154,8 @@ reads it at run time, so the d3d9 side is one build for both:
   (`Attachment::display_paces_presents`): with display sync on, one of exactly
   a refresh period can only cost a refresh, when a frame's earliest allowed
   time lands just past one.
-- `alloc_app` becomes the Lock memory source, as `mtld3d_set_lock_memory_source`
-  would name it (above). `free_app` stays in the table for its layout.
+- The Lock memory source is `mtld3d_set_lock_memory_source`'s (above), which
+  a host-table host calls as any native host does.
 - `blocking_begin` and `blocking_end` bracket every thunk but the logger's,
   which is where the API side waits (backpressure and the frame-latency bound
   at `Present`, read-backs, `Reset`, teardown). Native threads keep reading
@@ -181,7 +181,7 @@ Beside the table, the library exports:
   parameters (and may null the mode) before the call and puts them back
   after, so one place keeps a game windowed and sets its pacing, whether it
   speaks Direct3D 9 or 8: the D3D8 frontend's calls are D3D9 calls.
-- Direct3D 8: `d3d9metal_Direct3DCreate8`, the D3D8 frontend over this
+- Direct3D 8: `Direct3DCreate8`, the D3D8 frontend over this
   library's D3D9, and `d3d9metal_d3d8_device9`, the `IDirect3DDevice9` under a
   D3D8 device, so a host that paces and overlays the D3D9 device's `Present`
   reaches it.
