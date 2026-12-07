@@ -24,6 +24,17 @@ pub fn is_device_window(window: *mut c_void) -> bool {
     if window.is_null() {
         return true;
     }
+    // A native host's window is its own handle, which names a layer or not.
+    if let Some(host) = mtld3d_core::native_host::get() {
+        if host.metal_layer(window.addr()).is_some() {
+            return true;
+        }
+        log::warn!(
+            target: LOG_TARGET,
+            "device window {window:p}: the native host has no layer behind it → INVALIDCALL",
+        );
+        return false;
+    }
     // The address crosses to the main thread as an integer, where the object
     // is retained, checked and released.
     let address = window as usize;
@@ -59,6 +70,16 @@ pub fn is_device_window(window: *mut c_void) -> bool {
 pub fn client_size(window: *mut c_void, resize: Option<&AtomicU64>) -> Option<(u32, u32)> {
     if window.is_null() {
         return None;
+    }
+    // A native host's layer size, in pixels; its window has no `NSView` to read.
+    if let Some(host) = mtld3d_core::native_host::get() {
+        if let Some(word) = resize {
+            drop_resize(word);
+        }
+        return host
+            .metal_layer(window.addr())
+            .map(|(_, width, height)| (width, height))
+            .filter(|&(width, height)| width != 0 && height != 0);
     }
     // The address crosses to the main thread as an integer: the view is only
     // turned back into an object there.
@@ -99,7 +120,8 @@ pub fn client_size(window: *mut c_void, resize: Option<&AtomicU64>) -> Option<(u
 /// on the main thread the observer runs on, so neither overwrites a newer
 /// size.
 pub fn ask_missed_resize(window: *mut c_void, measured: Option<(u32, u32)>, word: &AtomicU64) {
-    if window.is_null() {
+    // A native host resizes its layer itself and calls `Reset`.
+    if window.is_null() || mtld3d_core::native_host::get().is_some() {
         return;
     }
     let address = window as usize;

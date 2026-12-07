@@ -47,7 +47,9 @@ and no game breaks, speed wins. Those trades are listed in
   and in fullscreen the refresh rate the game asked for: it is set as the
   display mode's rate, and where the display keeps its own, frames land on
   every Nth refresh when the display's rate is a whole multiple of it; the
-  frame cap is off by default. For a game that counts presents as its clock,
+  frame cap is off by default. The native host build (`native/`) turns
+  display sync on for a vsync'd present instead, so each frame goes out on a
+  refresh, which a game that times itself by its presents needs. For a game that counts presents as its clock,
   `present.clock` releases each present on a clock at the rate the game
   expects, such as 59.94 Hz, whatever the display runs; it is off by
   default.

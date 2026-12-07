@@ -730,6 +730,17 @@ extern "system" fn d3d9_get_adapter_identifier(
             "adapter.spoof: reporting vendor {:#06x} device {:#06x}", s.vendor, s.device
         );
     }
+    // A native host names the PCI ids its application expects, over every
+    // other source: the host knows what the application was built against.
+    if let Some(host) = mtld3d_core::native_host::get() {
+        let (vendor, device) = host.pci_ids();
+        if let Some(vendor) = vendor {
+            id.vendor_id = u32::from(vendor);
+        }
+        if let Some(device) = device {
+            id.device_id = u32::from(device);
+        }
+    }
 
     // SAFETY: vtable out-param; `id_out` is *mut D3DADAPTER_IDENTIFIER9 per IDirect3D9 ABI,
     // non-null per the check above; alignment is not assumed.
@@ -2217,6 +2228,7 @@ pub fn attach_metal_layer(
         screen_sizes_ptr: sinks.screen_sizes_ptr(),
         mode_hz: pacing.mode_hz,
         clock_micro_hz: pacing.clock_micro_hz,
+        present_stats_ptr: sinks.present_stats_ptr(),
     };
     if hwnd != 0 {
         unix_call(&mut layer_params);
