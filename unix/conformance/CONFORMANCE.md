@@ -1092,14 +1092,24 @@ Audit provenance: every cluster below was re-derived on 2026-07-20 from the
 Wine test source, the raw actual-vs-expected failure messages
 (`MTLD3D_CONFORMANCE_RAW_DIR`), and the implementation — independently
 re-checked before retagging. The `d3d8/` clusters were added on 2026-12-05
-the same way, from `dlls/d3d8/tests` of Wine 11.21. Current classifications,
-counted from the `Sites:` tokens below (recounted 2026-12-05): 2 `real`,
-214 `expected`, 0 `caps`, 6 `ceiling`, 4 `flaky`, 1 `untriaged`, 227 unique
-sites in all.
+the same way, from `dlls/d3d8/tests` of Wine 11.21, and moved to Wine
+12.0-rc1's on 2026-12-06. Current classifications, counted from the
+`Sites:` tokens below: 6 `real`, 215 `expected`, 0 `caps`, 6 `ceiling`,
+4 `flaky`, 1 `untriaged`, 232 unique sites in all.
 The 2026-07-20 audit recorded every subtest-leg of Wine 11.0's tests
 `crash=0`; on Wine 11.19's tests some record `crash=1`, as the
 2026-10-18 note below says, and Wine 11.20's, 11.21's and 12.0-rc1's tests
 keep them.
+(2026-12-06: the `d3d8/` sites moved to the same tests. Against Wine
+11.21's, `dlls/d3d8/tests/device.c` gains 13 lines between `test_reset` and
+`test_wndproc` (the new `test_shader` check), so its sites from
+`test_wndproc` on move 13 lines later, and
+`visual.c` gains checks in `test_vshader_input` and a new
+`test_map_partial_range` without moving a site. The new checks add five
+sites on `i686-arm64` and its `+scale` form: `test_shader` 2341 and
+`test_vshader_input` 8363, 8365 and 8378, `real`, and
+`test_map_partial_range` 12778, `expected`. The fork's build before the
+upstream merge reads the same d3d8 sites under these tests.)
 (Every leg moved to Wine 12.0-rc1's tests, `wine-12.0-rc1-67-g3fa2e261af`,
 the build v0.6.0 of athei/mach9 publishes. Against Wine 11.21's,
 `dlls/d3d9/tests` only gains lines: `device.c` and `stateblock.c` are
@@ -2163,7 +2173,7 @@ makes itself pass: caps cut to D3D8's flags, the default `D3DRS_POINTSIZE_MIN`
 of 0, the depth surface checked against the target, the viewport checked
 against the target, `CopyRects` by pool, the lock-rectangle checks of a
 non-texture surface, and the refused lock of a back buffer that is not
-lockable. Wine 11.21 builds no `d3d8_main` subtest, only these three.
+lockable. Wine 12.0-rc1 builds no `d3d8_main` subtest, only these three.
 
 ### d3d8/device.c/test_cursor_pos
 Sites: 1330=ceiling
@@ -2185,11 +2195,22 @@ which the `d3d8` test makes with the display's format (the `d3d9` copy
 zeroes it, see `device.c/test_reset`), so they succeed: the size is not
 checked against the mode list, and no `DEVICENOTRESET` follows.
 
+### d3d8/device.c/test_shader
+Sites: 2341=real
+
+`CreateVertexShader` with a declaration that supplies fewer input registers
+than the shader function reads (`vs_undeclared_input`). D3D8 refuses the
+pair with `D3DERR_INVALIDCALL`, and an application can depend on the
+refusal (the test names Pure Pinball). The frontend hands the declaration
+and the function to the D3D9 device as they are, which never compares the
+two, so the create succeeds. Fixing it means checking the function's `v#`
+reads against the registers the declaration's `D3DVSD_REG` tokens name.
+
 ### d3d8/device.c/test_wndproc
-Sites: 3162=expected 3166=expected 3190=expected 3200=expected 3204=expected
-Sites: 3229=expected 3234=expected 3238=expected 3255=expected 3280=expected
-Sites: 3352=expected 3355=expected 3360=expected 3403=expected 3437=expected
-Sites: 3457=expected 3461=expected 3472=expected
+Sites: 3175=expected 3179=expected 3203=expected 3213=expected 3217=expected
+Sites: 3242=expected 3247=expected 3251=expected 3268=expected 3293=expected
+Sites: 3365=expected 3368=expected 3373=expected 3416=expected 3450=expected
+Sites: 3470=expected 3474=expected 3485=expected
 
 The `d3d8` copy of `device.c/test_wndproc`, and the same decisions: the
 cursor subclass on the device window rather than a subclass of the focus
@@ -2197,21 +2218,21 @@ window, no activation or mode messages on focus loss, re-activation or mode
 change, no focus-window minimize, and a device never lost to focus.
 
 ### d3d8/device.c/test_wndproc_windowed
-Sites: 3579=expected 3593=expected 3597=expected 3604=expected 3647=expected
-Sites: 3669=expected 3673=expected 3680=expected
+Sites: 3592=expected 3606=expected 3610=expected 3617=expected 3660=expected
+Sites: 3682=expected 3686=expected 3693=expected
 
 As `device.c/test_wndproc_windowed`: two expect the focus window subclassed
 in fullscreen, the other six the device window's procedure unchanged, which
 the cursor subclass changes on purpose.
 
 ### d3d8/device.c/test_window_style
-Sites: 4073=expected
+Sites: 4086=expected
 
 As `device.c/test_window_style` 5216: the fullscreen extended style without
 `WS_EX_TOPMOST`, whose z-order change deadlocks Wine's mac driver.
 
 ### d3d8/device.c/test_mode_change
-Sites: 4368=untriaged
+Sites: 4381=untriaged
 
 The focus window, which the device never touches, reads (0,7)-(400,307)
 for (0,0)-(400,300) after the test's own `ChangeDisplaySettingsW` while a
@@ -2222,13 +2243,13 @@ testbot), the `d3d9` copy hidden, and Wine's mac driver may move a visible
 titled window down off the menu bar when the desktop's mode changes.
 
 ### d3d8/device.c/test_device_window_reset
-Sites: 4798=expected 4801=expected
+Sites: 4811=expected 4814=expected
 
 As `device.c/test_device_window_reset`: the cursor subclass follows the
 device window across the retarget.
 
 ### d3d8/device.c/test_lockrect_invalid
-Sites: 5831=expected
+Sites: 5844=expected
 
 A 2D texture's level takes an invalid rectangle in D3D8 as in D3D9, and the
 lock clamps it, so the offset differs from the test's arithmetic on the
@@ -2237,7 +2258,7 @@ ten invalid rectangles in each of the three texture pools. The image
 surface and the cube faces refuse the rectangle as D3D8 does.
 
 ### d3d8/device.c/test_surface_blocks
-Sites: 6562=real
+Sites: 6575=real
 
 `CreateImageSurface` of ATI2N, at every size the test tries. A D3D8 image
 surface is a system-memory plain surface, and ATI2 offscreen plains are
@@ -2246,30 +2267,30 @@ test_lockrect_offset"), so the create is refused where D3D8 makes one.
 25 hits, one per size.
 
 ### d3d8/device.c/test_pinned_buffers
-Sites: 6839=expected 6844=expected
+Sites: 6852=expected 6857=expected
 
 As `device.c/test_pinned_buffers`: a `D3DLOCK_DISCARD` re-lock renames the
 buffer.
 
 ### d3d8/device.c/test_lost_device
-Sites: 8565=expected 8567=expected 8574=expected 8576=expected 8619=expected
+Sites: 8578=expected 8580=expected 8587=expected 8589=expected 8632=expected
 
 As `device.c/test_lost_device`: the device is never lost to focus.
 
 ### d3d8/device.c/test_check_device_format
-Sites: 8995=expected 9000=expected
+Sites: 9008=expected 9013=expected
 
 As `device.c/test_check_device_format` 12685/12690: D32 matches, because
 it is backed by `Depth32Float` and works.
 
 ### d3d8/device.c/test_miptree_layout
-Sites: 9090=expected 9129=expected
+Sites: 9103=expected 9142=expected
 
 As `device.c/test_miptree_layout`, with the same counts: 96 for the 2D
 chains and 636 for the cube chains.
 
 ### d3d8/device.c/test_resource_access
-Sites: 10053=real
+Sites: 10066=real
 
 The ATI2 rows of `CreateImageSurface`, five pools by usage, refused for the
 reason `d3d8/device.c/test_surface_blocks` gives.
@@ -2280,6 +2301,14 @@ Sites: 2512=expected 2514=expected
 
 As `visual.c/z_range_test`: the depth cleared before a `Present` is not
 stored past it.
+
+### d3d8/visual.c/test_vshader_input
+Sites: 8363=real 8365=real 8378=real
+
+The same refusal as `d3d8/device.c/test_shader`, through three of this
+test's own pairs: a declaration with one texture coordinate where the
+shader reads two, one that puts the second coordinate in the wrong register,
+and one without the colour the shader reads. Each create succeeds.
 
 ### d3d8/visual.c/test_max_index16
 Sites: 10320=expected 10322=expected
@@ -2297,6 +2326,14 @@ Sites: 12242=expected
 
 As `visual.c/test_mipmap_upload`: the chain written through the level-0
 pointer, which per-mip staging does not carry to the upper levels.
+
+### d3d8/visual.c/test_map_partial_range
+Sites: 12778=expected
+
+As `visual.c/test_map_partial_range`: a buffer other than a
+`D3DPOOL_DEFAULT` `D3DUSAGE_DYNAMIC` one uploads only the range its `Lock`
+named, so the static `DEFAULT` cases (0 to 2) and the `SYSTEMMEM` ones (9 to
+12) read the red quad. 7 hits.
 
 ### d3d8/visual.c/test_pointsize
 Sites: 157=expected
