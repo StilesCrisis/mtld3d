@@ -1,6 +1,8 @@
 use core::ffi::c_void;
 use std::sync::Mutex;
 
+use mtld3d_types::D3DPRESENT_PARAMETERS;
+
 use super::{PresentParamsCall, PresentParamsSite, around_present_params, set_present_params_hook};
 
 /// One call of the hook, as the hook saw it.
@@ -25,7 +27,8 @@ unsafe extern "C" fn record(
     after: i32,
 ) {
     let pp = pp.cast::<u32>();
-    // SAFETY: the tests pass the address of a live `u32`.
+    // SAFETY: the tests pass the address of a live `u32`, or of parameters
+    // whose first field is one.
     let value = unsafe { pp.read() };
     SEEN.lock().unwrap().push((
         value,
@@ -71,7 +74,24 @@ fn without_a_hook_the_call_runs_alone_with_the_callers_mode() {
 fn the_hook_runs_around_the_call_and_may_change_the_parameters_and_drop_the_mode() {
     let _turn = TURN.lock().unwrap();
     SEEN.lock().unwrap().clear();
-    let mut pp: u32 = 21;
+    // Whole parameters, since the call reads `Windowed`; the hook doubles
+    // `BackBufferWidth`, their first field.
+    let mut pp = D3DPRESENT_PARAMETERS {
+        back_buffer_width: 21,
+        back_buffer_height: 0,
+        back_buffer_format: 0,
+        back_buffer_count: 0,
+        multi_sample_type: 0,
+        multi_sample_quality: 0,
+        swap_effect: 0,
+        device_window: 0,
+        windowed: 1,
+        enable_auto_depth_stencil: 0,
+        auto_depth_stencil_format: 0,
+        flags: 0,
+        full_screen_refresh_rate_in_hz: 0,
+        presentation_interval: 0,
+    };
     let pp_ptr = (&raw mut pp).cast::<c_void>();
     // SAFETY: `record` is callable from any thread for the rest of the test binary.
     unsafe { set_present_params_hook(Some(record), core::ptr::null_mut()) };
