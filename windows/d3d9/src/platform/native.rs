@@ -151,6 +151,24 @@ pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
     D3D9METAL_OK
 }
 
+/// `d3d9metal_set_overlay`: the host draws over each presented frame at the drawable's resolution.
+///
+/// `draw(user, command_buffer, texture)` runs on the presenter thread for every
+/// present, after the frame is scaled onto the drawable and before it is
+/// presented (`mtld3d_shared::host_overlay`). A null `draw` removes it.
+///
+/// # Safety
+///
+/// `draw`, when not null, must stay callable from the presenter thread, with
+/// `user`, until it is replaced or removed.
+#[unsafe(export_name = "d3d9metal_set_overlay")]
+pub unsafe extern "C" fn d3d9metal_set_overlay(
+    draw: Option<mtld3d_shared::host_overlay::OverlayFn>,
+    user: *mut c_void,
+) {
+    mtld3d_shared::host_overlay::set(draw, user);
+}
+
 /// Where Lock memory comes from: the host's source once named, else the global allocator.
 pub fn lock_pages() -> PageSource {
     if mtld3d_lock_memory::has_source() {
