@@ -517,13 +517,6 @@ fn install_occlusion_observer_once() {
     });
 }
 
-/// The present-throttle duration to apply when the panel under the window changed.
-///
-/// `Some(seconds)` when what [`min_present_duration`] derives differs from
-/// the duration the present site is using, `None` while the two agree, which
-/// is every poll of a session that stays on one display. The comparison is
-/// bit-exact because both sides come out of the same derivation, so equal
-/// inputs give an identical pattern and only a real change moves it.
 /// Seconds between two refreshes of a panel topping out at `panel_max_hz`, `0.0` when unknown.
 ///
 /// A `ProMotion` panel varies its rate below that ceiling, so this is the
@@ -536,6 +529,13 @@ fn refresh_period(panel_max_hz: f64) -> f64 {
     }
 }
 
+/// The present-throttle duration to apply when the panel under the window changed.
+///
+/// `Some(seconds)` when what [`min_present_duration`] derives differs from
+/// the duration the present site is using, `None` while the two agree, which
+/// is every poll of a session that stays on one display. The comparison is
+/// bit-exact because both sides come out of the same derivation, so equal
+/// inputs give an identical pattern and only a real change moves it.
 fn min_present_duration_change(
     applied_seconds: f64,
     panel_max_hz: f64,
