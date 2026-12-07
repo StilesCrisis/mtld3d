@@ -2,9 +2,9 @@ use super::{
     Thunk, Thunks,
     mtl::{
         BufferKind, ClientSurfaceRequest, ColorSpacePolicy, CursorOverlayFlags, DestroyKind,
-        DeviceCapsFlags, LoadAction, PixelFormat, PresentDebugFlags, PresentWaitPolicy,
-        SoftwareCursorPolicy, StorageMode, StoreAction, Swizzle, TextureUsage, VertexFormat,
-        VertexStepFunction,
+        DeviceCapsFlags, LoadAction, PixelFormat, PresentDebugFlags, PresentUpscale,
+        PresentWaitPolicy, SoftwareCursorPolicy, StorageMode, StoreAction, Swizzle, TextureUsage,
+        VertexFormat, VertexStepFunction,
     },
     mtl_handle::{
         CAMetalLayerKind, MTLBufferKind, MTLDeviceKind, MTLTextureKind, MetalHandle, NSViewKind,
@@ -44,8 +44,9 @@ const _: () = {
     // Device create / render / destroy structs: align must be 8 and size
     // identical on all targets.
     assert!(core::mem::align_of::<CreateCommandQueueParams>() == 8);
-    assert!(core::mem::size_of::<CreateCommandQueueParams>() == 40);
+    assert!(core::mem::size_of::<CreateCommandQueueParams>() == 48);
     assert!(core::mem::offset_of!(CreateCommandQueueParams, present_debug) == 36);
+    assert!(core::mem::offset_of!(CreateCommandQueueParams, present_upscale) == 40);
     assert!(core::mem::size_of::<AttachMetalLayerParams>() == 128);
     assert!(core::mem::offset_of!(AttachMetalLayerParams, screen_sizes_ptr) == 112);
     assert!(core::mem::offset_of!(AttachMetalLayerParams, present_stats_ptr) == 120);
@@ -239,6 +240,9 @@ pub struct CreateCommandQueueParams {
     pub gate_file_len: u32, // in: byte count
     /// The queue's presenter switches, `debug.presentOccluded` among them.
     pub present_debug: PresentDebugFlags, // in
+    /// `present.upscale`: how the queue's presents enlarge a smaller back buffer.
+    pub present_upscale: PresentUpscale, // in
+    pub pad1: u32,
 }
 
 impl Thunk for CreateCommandQueueParams {

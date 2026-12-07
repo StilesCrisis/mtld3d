@@ -4,7 +4,7 @@
 
 use mtld3d_shared::{
     encoder_wire::{WireError, WireReader, WireWriter},
-    mtl::{ColorSpacePolicy, DeviceCapsFlags, SoftwareCursorPolicy},
+    mtl::{ColorSpacePolicy, DeviceCapsFlags, PresentUpscale, SoftwareCursorPolicy},
 };
 
 use crate::{
@@ -42,6 +42,7 @@ impl WireValue for Mtld3dConfig {
         self.pagebox_pool_cap_bytes.write_wire(writer)?;
         self.present_max_fps.write_wire(writer)?;
         self.present_max_frame_latency.write_wire(writer)?;
+        self.present_upscale.write_wire(writer)?;
         self.render_scale_percent.write_wire(writer)?;
         self.render_lod_bias.write_wire(writer)?;
         self.render_panel_fit.write_wire(writer)?;
@@ -77,6 +78,7 @@ impl WireValue for Mtld3dConfig {
             pagebox_pool_cap_bytes: <u64>::read_wire(reader)?,
             present_max_fps: <u32>::read_wire(reader)?,
             present_max_frame_latency: <u32>::read_wire(reader)?,
+            present_upscale: <PresentUpscale>::read_wire(reader)?,
             render_scale_percent: <u32>::read_wire(reader)?,
             render_lod_bias: <bool>::read_wire(reader)?,
             render_panel_fit: <bool>::read_wire(reader)?,
@@ -134,6 +136,22 @@ impl WireValue for SoftwareCursorPolicy {
             0 => Ok(Self::Auto),
             1 => Ok(Self::On),
             2 => Ok(Self::Off),
+            _ => Err(WireError::InvalidValue),
+        }
+    }
+}
+
+impl WireValue for PresentUpscale {
+    fn write_wire(&self, writer: &mut WireWriter<'_>) -> Result<(), WireError> {
+        writer.u8(match self {
+            Self::MetalFx => 0,
+            Self::Sharp => 1,
+        })
+    }
+    fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, WireError> {
+        match reader.u8()? {
+            0 => Ok(Self::MetalFx),
+            1 => Ok(Self::Sharp),
             _ => Err(WireError::InvalidValue),
         }
     }

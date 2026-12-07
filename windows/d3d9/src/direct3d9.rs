@@ -1927,6 +1927,8 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
             u32::try_from(path.len()).expect("a gate path fits u32")
         }),
         present_debug,
+        present_upscale: cfg.present_upscale,
+        pad1: 0,
     };
     let status = unix_call(&mut cq_params);
     if status != 0 {
