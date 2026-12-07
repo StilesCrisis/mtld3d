@@ -154,6 +154,48 @@ pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
     D3D9METAL_OK
 }
 
+/// `d3d9metal_set_present_clock`: the host paces each `Present` on a clock of its own.
+///
+/// `num / den` nanoseconds per tick (`den` 0: none, the default). Call it
+/// before the device is created: a device made afterwards presents for the
+/// host's clock (`mtld3d_shared::present_clock`), one made before as it did.
+#[unsafe(export_name = "d3d9metal_set_present_clock")]
+pub extern "C" fn d3d9metal_set_present_clock(num: u64, den: u64) {
+    mtld3d_shared::present_clock::set(num, den);
+}
+
+/// `d3d9metal_present_at`: when the calling thread's next `Present` shows its frame.
+///
+/// `mach_absolute_time` in nanoseconds (the base of `CACurrentMediaTime`); 0,
+/// or no call, shows it as soon as it is finished. Only a device made under
+/// the host's present clock (`d3d9metal_set_present_clock`) uses it.
+#[unsafe(export_name = "d3d9metal_present_at")]
+pub extern "C" fn d3d9metal_present_at(host_time_ns: u64) {
+    mtld3d_shared::present_clock::set_next_present_at(host_time_ns);
+}
+
+/// `d3d9metal_take_presented`: what the display did with the frames the host named a time for.
+///
+/// Moves up to `cap` records, oldest first, into `out` and returns how many:
+/// each frame's time (`d3d9metal_present_at`) and its `presentedTime`, 0 when
+/// it was not shown.
+///
+/// # Safety
+///
+/// `out` must be valid for `cap` writes of `D3D9MetalShown`.
+#[unsafe(export_name = "d3d9metal_take_presented")]
+pub unsafe extern "C" fn d3d9metal_take_presented(
+    out: *mut mtld3d_shared::present_clock::Shown,
+    cap: u32,
+) -> u32 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    // SAFETY: the caller guarantees `out` holds `cap` records.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, cap as usize) };
+    u32::try_from(mtld3d_shared::present_clock::take_shown(out)).unwrap_or(u32::MAX)
+}
+
 /// Where Lock memory comes from: the host's source once named, else the global allocator.
 pub fn lock_pages() -> PageSource {
     if mtld3d_lock_memory::has_source() {

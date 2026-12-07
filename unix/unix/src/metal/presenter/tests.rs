@@ -30,6 +30,7 @@ fn packet(seq: u64, slot: Option<usize>) -> PresentPacket {
         slot,
         view: 0,
         mark: None,
+        present_at_ns: 0,
         ready_at: Instant::now(),
     }
 }
@@ -41,6 +42,7 @@ fn slot(reader: u64) -> Slot {
         height: 480,
         format: MTLPixelFormat::BGRA8Unorm,
         reader,
+        shown: 0,
     }
 }
 
@@ -66,6 +68,7 @@ fn state_with(inner: Inner) -> Arc<PresentState> {
         stalled: AtomicBool::new(false),
         present_occluded: false,
         frame_signal: Arc::new(FrameSignal::new()),
+        clock: None,
     })
 }
 
@@ -97,8 +100,13 @@ fn a_record_keeps_the_queue_alive_for_its_thread() {
 /// `debug.presentOccluded` reaches the state the presenter reads, and nothing else sets it.
 #[test]
 fn present_occluded_comes_from_the_queue_flags_alone() {
-    assert!(!PresentState::new(None, PresentDebugFlags::empty()).present_occluded);
-    assert!(PresentState::new(None, PresentDebugFlags::PRESENT_OCCLUDED).present_occluded);
+    assert!(
+        !PresentState::new(None, PresentDebugFlags::empty(), MetalHandle::NULL).present_occluded
+    );
+    assert!(
+        PresentState::new(None, PresentDebugFlags::PRESENT_OCCLUDED, MetalHandle::NULL)
+            .present_occluded
+    );
 }
 
 /// A handle round-trips to its record, and only the destroying caller ends it.
@@ -245,6 +253,169 @@ fn slots_prefer_free_then_the_oldest_reader() {
     );
 }
 
+/// A slot read by the present of sequence `shown`, under the host's clock.
+fn presented_slot(shown: u64) -> Slot {
+    let mut slot = slot(0);
+    slot.shown = shown;
+    slot
+}
+
+#[test]
+fn the_clock_copy_takes_the_free_slot_presented_longest_ago() {
+    let mut inner = empty_inner();
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(0),
+        "none allocated: the first"
+    );
+    inner.slots[0] = Some(presented_slot(9));
+    inner.slots[1] = Some(presented_slot(7));
+    inner.slots[2] = Some(presented_slot(8));
+    inner.slots[3] = Some(presented_slot(10));
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(1),
+        "the oldest present, not the first free slot"
+    );
+    inner.pending.push_back(packet(11, Some(1)));
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(2),
+        "a slot a waiting frame reads is not free"
+    );
+    inner.slots[3] = None;
+    assert_eq!(
+        clock::free_slot(&inner),
+        Some(3),
+        "a slot never presented counts as the oldest"
+    );
+    for (seq, slot) in [(12, 0), (13, 2), (14, 3)] {
+        inner.pending.push_back(packet(seq, Some(slot)));
+    }
+    assert_eq!(
+        clock::free_slot(&inner),
+        None,
+        "every slot read by a waiting frame"
+    );
+}
+
+/// The cabinet clock's period and a 60 Hz display's refresh, in nanoseconds.
+const CABINET_NS: u64 = 8_334_570;
+const REFRESH_60_NS: u64 = 16_666_667;
+
+#[test]
+fn only_a_display_slower_than_the_clock_has_surplus_frames() {
+    assert_eq!(
+        clock::slow_present_ns(CABINET_NS, REFRESH_60_NS),
+        Some(12_499_998)
+    );
+    assert_eq!(
+        clock::slow_present_ns(CABINET_NS, 8_333_333),
+        None,
+        "120 Hz"
+    );
+    assert_eq!(
+        clock::slow_present_ns(REFRESH_60_NS, REFRESH_60_NS),
+        None,
+        "a 60 Hz game on a 60 Hz display"
+    );
+    assert_eq!(clock::slow_present_ns(CABINET_NS, 0), None, "unknown rate");
+}
+
+/// Which of the frames due at these microseconds are presented on a 60 Hz display.
+fn presented(due_us: impl Iterator<Item = u64>) -> Vec<bool> {
+    let mut free = 0;
+    due_us
+        .map(|us| {
+            let due = 1_000_000_000 + us * 1000;
+            let shown = !clock::surplus(due, free, REFRESH_60_NS);
+            if shown {
+                free = clock::next_free(due, free, REFRESH_60_NS);
+            }
+            shown
+        })
+        .collect()
+}
+
+/// The frames a captured half-speed rut began with.
+///
+/// After a stall three drawables were free, so none waited and all were presented.
+#[test]
+fn a_burst_after_a_stall_presents_no_more_than_the_display_shows() {
+    let shown = presented([0, 49_930, 56_920, 63_720, 71_170, 96_530].into_iter());
+    assert_eq!(shown, [true, true, false, true, false, true]);
+}
+
+/// Frames that fit no whole number of times in a refresh still give every refresh one.
+#[test]
+fn frames_of_any_rate_above_the_display_give_every_refresh_one() {
+    for period_us in [8_334, 8_960, 9_700, 11_000, 12_500] {
+        let frames = 600_000_000 / period_us / 100;
+        let count = presented((0..frames).map(|i| i * period_us))
+            .iter()
+            .filter(|shown| **shown)
+            .count();
+        let refreshes = usize::try_from(frames * period_us * 1000 / REFRESH_60_NS).expect("small");
+        assert!(
+            count.abs_diff(refreshes) <= 1,
+            "{period_us} us: {count} frames for {refreshes} refreshes"
+        );
+    }
+}
+
+#[test]
+fn surplus_is_nothing_without_a_last_frame_or_behind_a_later_one() {
+    assert!(!clock::surplus(5, 0, REFRESH_60_NS), "the first frame");
+    assert!(
+        !clock::surplus(1_000, 10 * REFRESH_60_NS, REFRESH_60_NS),
+        "a clock begun again must not drop every frame"
+    );
+    assert_eq!(
+        clock::next_free(1_000, 10 * REFRESH_60_NS, REFRESH_60_NS),
+        1_000 + REFRESH_60_NS
+    );
+}
+
+#[test]
+fn a_full_queue_drains_by_one_frame_a_second() {
+    const MS: u64 = 1_000_000;
+    let slow = clock::slow_present_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
+    // As in the captured rut: presents take a refresh, frames commit 8 ms past their time.
+    let rut = || clock::Drain {
+        now: 5_008 * MS,
+        due: 5_000 * MS,
+        last_present: 16_600_000,
+        dropped_at: 0,
+    };
+    let drains = |drain: &clock::Drain| clock::drains(drain, CABINET_NS, slow);
+    assert!(drains(&rut()));
+    assert!(
+        !drains(&clock::Drain {
+            last_present: 3 * MS,
+            ..rut()
+        }),
+        "presents that finish promptly"
+    );
+    assert!(
+        !drains(&clock::Drain {
+            now: 5_002 * MS,
+            ..rut()
+        }),
+        "a frame about on time"
+    );
+    assert!(
+        !drains(&clock::Drain {
+            dropped_at: 4_500 * MS,
+            ..rut()
+        }),
+        "one was dropped half a second ago"
+    );
+    assert!(drains(&clock::Drain {
+        dropped_at: 4_000 * MS,
+        ..rut()
+    }));
+}
+
 #[test]
 fn a_slot_at_another_geometry_is_replaced() {
     let slot = slot(0);
@@ -252,6 +423,29 @@ fn a_slot_at_another_geometry_is_replaced() {
     assert!(!slot.matches(641, 480, MTLPixelFormat::BGRA8Unorm));
     assert!(!slot.matches(640, 481, MTLPixelFormat::BGRA8Unorm));
     assert!(!slot.matches(640, 480, MTLPixelFormat::RGBA16Float));
+}
+
+#[test]
+fn a_dropped_packet_the_host_timed_is_recorded_as_not_shown() {
+    use mtld3d_shared::present_clock::{Shown, take_shown};
+    let state = state_with(empty_inner());
+    let mut inner = state.lock();
+    let mut timed = packet(3, None);
+    timed.present_at_ns = 0x5eed_0001;
+    drop_packet(&mut inner, timed);
+    drop_packet(&mut inner, packet(4, None));
+    let mut out: Vec<Shown> = std::iter::repeat_with(Shown::default).take(64).collect();
+    let n = take_shown(&mut out);
+    let ours: Vec<&Shown> = out[..n]
+        .iter()
+        .filter(|r| r.present_at_ns == 0x5eed_0001)
+        .collect();
+    assert_eq!(ours.len(), 1, "one record for the timed frame");
+    assert!(ours[0].presented_s == 0.0, "recorded as not shown");
+    assert!(
+        out[..n].iter().all(|r| r.present_at_ns != 0),
+        "a frame without a time leaves no record"
+    );
 }
 
 #[test]
