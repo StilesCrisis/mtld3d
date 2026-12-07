@@ -703,7 +703,7 @@ fn a_failed_submission_ends_the_frame_latency_wait() {
         time::Duration,
     };
 
-    use mtld3d_shared::mtl::PresentDebugFlags;
+    use mtld3d_shared::mtl::{PresentDebugFlags, PresentUpscale};
     use objc2::{rc::Retained, runtime::ProtocolObject};
     use objc2_metal::{MTLCommandQueue, MTLCreateSystemDefaultDevice, MTLDevice};
 
@@ -722,7 +722,12 @@ fn a_failed_submission_ends_the_frame_latency_wait() {
     // SAFETY: the raw address carries this retain, which the record adopts and
     // releases when it drops at the end of this test.
     let handle = unsafe { MetalHandle::new(Retained::into_raw(queue) as u64) };
-    let record = DeviceRecord::new(handle, None, PresentDebugFlags::empty());
+    let record = DeviceRecord::new(
+        handle,
+        None,
+        PresentDebugFlags::empty(),
+        PresentUpscale::MetalFx,
+    );
     let failure = AtomicU32::new(0);
     let floor = AtomicU64::new(0);
     let draw = Arc::new(AtomicU64::new(0));
@@ -1064,7 +1069,10 @@ fn encoder_with_record(
     use std::sync::Arc;
 
     use mtld3d_core::{config::Mtld3dConfig, gpu_caps::GpuCaps};
-    use mtld3d_shared::{clock_calibration::ClockCalibration, mtl::PresentDebugFlags};
+    use mtld3d_shared::{
+        clock_calibration::ClockCalibration,
+        mtl::{PresentDebugFlags, PresentUpscale},
+    };
 
     use crate::{encoder_service::EncoderContext, metal::DeviceRecord};
 
@@ -1074,7 +1082,12 @@ fn encoder_with_record(
     // SAFETY: the raw address carries this retain, which the record adopts and
     // releases when it drops.
     let queue = unsafe { MetalHandle::new(Retained::into_raw(queue) as u64) };
-    let record = DeviceRecord::new(queue, None, PresentDebugFlags::empty());
+    let record = DeviceRecord::new(
+        queue,
+        None,
+        PresentDebugFlags::empty(),
+        PresentUpscale::MetalFx,
+    );
     let handle = Arc::clone(&record).into_handle();
     let context = EncoderContext {
         // SAFETY: the caller keeps `device` retained past the encoder, which takes a retain of

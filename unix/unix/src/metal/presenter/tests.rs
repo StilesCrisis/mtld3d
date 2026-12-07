@@ -11,7 +11,7 @@ use std::{
 };
 
 use mtld3d_shared::{
-    mtl::PresentDebugFlags,
+    mtl::{PresentDebugFlags, PresentUpscale},
     mtl_handle::{CAMetalLayerKind, MTLCommandQueueKind, MTLTextureKind},
 };
 use objc2_metal::MTLPixelFormat;
@@ -89,7 +89,12 @@ fn a_record_keeps_the_queue_alive_for_its_thread() {
     // and releases when it drops at the end of this test.
     let handle =
         unsafe { MetalHandle::<MTLCommandQueueKind>::new(Retained::into_raw(queue) as u64) };
-    let record = DeviceRecord::new(handle, None, PresentDebugFlags::empty());
+    let record = DeviceRecord::new(
+        handle,
+        None,
+        PresentDebugFlags::empty(),
+        PresentUpscale::MetalFx,
+    );
     assert!(spawn(&record), "the presenter thread starts");
     stop_and_join(record.present());
 }
@@ -112,6 +117,7 @@ fn a_record_handle_round_trips_and_only_consume_ends_it() {
         MetalHandle::<MTLCommandQueueKind>::NULL,
         None,
         PresentDebugFlags::empty(),
+        PresentUpscale::MetalFx,
     );
     let handle = Arc::clone(&record).into_handle();
     {
