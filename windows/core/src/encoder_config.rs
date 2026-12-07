@@ -183,7 +183,7 @@ impl WireValue for PresentClockSetting {
     fn write_wire(&self, writer: &mut WireWriter<'_>) -> Result<(), WireError> {
         match self {
             Self::Display => writer.u8(0),
-            Self::Mode => writer.u8(1),
+            Self::Game => writer.u8(1),
             Self::Period(period) => {
                 let (num, den) = period.ns_ratio();
                 writer.u8(2)?;
@@ -195,7 +195,7 @@ impl WireValue for PresentClockSetting {
     fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, WireError> {
         match reader.u8()? {
             0 => Ok(Self::Display),
-            1 => Ok(Self::Mode),
+            1 => Ok(Self::Game),
             2 => {
                 let num = reader.u64()?;
                 let den = reader.u64()?;
