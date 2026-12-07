@@ -11,6 +11,7 @@ use crate::{
     config::{AdapterSpoof, CursorScale, Mtld3dConfig},
     encoder_value::WireValue,
     gpu_caps::GpuCaps,
+    present_clock::{ClockPeriod, PresentClockSetting},
 };
 
 #[cfg(test)]
@@ -43,6 +44,7 @@ impl WireValue for Mtld3dConfig {
         self.present_max_fps.write_wire(writer)?;
         self.present_max_frame_latency.write_wire(writer)?;
         self.present_upscale.write_wire(writer)?;
+        self.present_clock.write_wire(writer)?;
         self.render_scale_percent.write_wire(writer)?;
         self.render_lod_bias.write_wire(writer)?;
         self.render_panel_fit.write_wire(writer)?;
@@ -79,6 +81,7 @@ impl WireValue for Mtld3dConfig {
             present_max_fps: <u32>::read_wire(reader)?,
             present_max_frame_latency: <u32>::read_wire(reader)?,
             present_upscale: <PresentUpscale>::read_wire(reader)?,
+            present_clock: <PresentClockSetting>::read_wire(reader)?,
             render_scale_percent: <u32>::read_wire(reader)?,
             render_lod_bias: <bool>::read_wire(reader)?,
             render_panel_fit: <bool>::read_wire(reader)?,
@@ -171,6 +174,35 @@ impl WireValue for CursorScale {
         match reader.u8()? {
             0 => Ok(Self::Auto),
             1 => Ok(Self::Fixed(reader.u32()?)),
+            _ => Err(WireError::InvalidValue),
+        }
+    }
+}
+
+impl WireValue for PresentClockSetting {
+    fn write_wire(&self, writer: &mut WireWriter<'_>) -> Result<(), WireError> {
+        match self {
+            Self::Display => writer.u8(0),
+            Self::Mode => writer.u8(1),
+            Self::Period(period) => {
+                let (num, den) = period.ns_ratio();
+                writer.u8(2)?;
+                writer.u64(num)?;
+                writer.u64(den)
+            }
+        }
+    }
+    fn read_wire(reader: &mut WireReader<'_>) -> Result<Self, WireError> {
+        match reader.u8()? {
+            0 => Ok(Self::Display),
+            1 => Ok(Self::Mode),
+            2 => {
+                let num = reader.u64()?;
+                let den = reader.u64()?;
+                ClockPeriod::from_ns(num, den)
+                    .map(Self::Period)
+                    .ok_or(WireError::InvalidValue)
+            }
             _ => Err(WireError::InvalidValue),
         }
     }

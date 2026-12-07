@@ -46,10 +46,11 @@ pub use params::{
     AttachMetalLayerParams, BlitTextureToBufferParams, BufferCreateDesc, CreateBackbufferParams,
     CreateColorTargetParams, CreateCommandQueueParams, CreateDepthTextureParams,
     CreateSharedTextureParams, DestroyCommandQueueParams, DestroyResourcesBulkParams,
-    DetachMetalLayerParams, ExtraColorDesc, GetDeviceInfoParams, InitLoggerParams, LogLineKind,
-    OpenLogParams, OpenSharedTextureParams, PassDescriptor, PresentClientSurfaceParams,
-    SHARED_TEXTURE_NAME_LEN, SetCursorOverlayParams, SetPresentWaitPolicyParams, TextureCreateDesc,
-    VertexAttrDesc, VertexBufferLayoutDesc, WriteLogParams,
+    DetachMetalLayerParams, ExtraColorDesc, GetDeviceInfoParams, HostClockParams, InitLoggerParams,
+    LogLineKind, OpenLogParams, OpenSharedTextureParams, PassDescriptor,
+    PresentClientSurfaceParams, SHARED_TEXTURE_NAME_LEN, SetCursorOverlayParams,
+    SetPresentWaitPolicyParams, TextureCreateDesc, VertexAttrDesc, VertexBufferLayoutDesc,
+    WriteLogParams,
 };
 pub use record_handle::DeviceRecordHandle;
 
@@ -80,6 +81,7 @@ pub enum Thunks {
     PresentClientSurface,
     OpenSharedTexture,
     CreateSharedTexture,
+    HostClock,
 }
 
 pub trait Thunk {
