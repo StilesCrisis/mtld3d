@@ -66,6 +66,8 @@ pub struct DeviceRecord {
     /// other fields are: a texture does not depend on the queue, and a
     /// command buffer that names one holds a retain of its own.
     shared_textures: SharedTextures,
+    /// What the display did with the device's clocked frames, for a host to take.
+    host_shown: mtld3d_shared::host_shown::ShownQueue,
 }
 
 impl Drop for DeviceRecord {
@@ -97,6 +99,7 @@ impl DeviceRecord {
             depth_planes: Mutex::new(PlanePool::default()),
             gpu_time: GpuTime::new(),
             shared_textures: SharedTextures::new(),
+            host_shown: mtld3d_shared::host_shown::ShownQueue::default(),
         })
     }
 
@@ -138,6 +141,11 @@ impl DeviceRecord {
     /// The storage the device's `OpenSharedTexture` calls filed for its encoder.
     pub const fn shared_textures(&self) -> &SharedTextures {
         &self.shared_textures
+    }
+
+    /// What the display did with the device's clocked frames, until a host takes it.
+    pub const fn host_shown(&self) -> &mtld3d_shared::host_shown::ShownQueue {
+        &self.host_shown
     }
 
     /// The device's upload ring, for the length of one submission.

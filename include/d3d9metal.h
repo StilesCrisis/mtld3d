@@ -170,35 +170,42 @@ typedef void (*D3D9MetalPresentParamsHook)(void *user, int32_t kind, void *devic
 void d3d9metal_set_present_params_hook(D3D9MetalPresentParamsHook hook, void *user);
 
 /*
- * The host's present clock: the host returns each Present on a clock of its
- * own, at num / den nanoseconds a tick (den 0: none, the default), and the
- * library presents for it: presents on a queue of their own reading a copy of
- * each frame, the display showing the newest finished frame,
- * and no frame-latency wait in Present. Call it before creating a device; a
- * device made before keeps presenting as it did.
+ * The host's present clock: a device the game asked to make fullscreen, with
+ * an interval that waits for vertical blanks, returns from Present on ticks of
+ * num / den nanoseconds and shows each frame a headroom after its tick, as
+ * present.clock does for a fullscreen device; the host names the rate because
+ * it shows the game in a window of its own. 0, 0: none (the default). It
+ * applies to the devices created or reset after it, so a host sets it from its
+ * present-parameters hook, before the call goes on.
  */
 void d3d9metal_set_present_clock(uint64_t num, uint64_t den);
 
 /*
- * When the calling thread's next Present shows its frame, under the host's
- * present clock: mach_absolute_time in nanoseconds (the base of
- * CACurrentMediaTime). The frame is presented at that time (presentDrawable
- * atTime:) rather than as soon as it is finished, so which display refresh
- * shows it follows the host's schedule. 0, or no call, shows it when finished.
+ * The tick device's last Present returned on under the host's present clock,
+ * in mach_absolute_time nanoseconds (the base of CACurrentMediaTime); 0 when
+ * that Present had none, or device is NULL or no device of this library.
+ * device is an IDirect3DDevice9 (for a D3D8 game, the one
+ * d3d9metal_d3d8_device9 gives). The tick names the frame in the records
+ * d3d9metal_take_presented hands back.
  */
-void d3d9metal_present_at(uint64_t host_time_ns);
+uint64_t d3d9metal_present_tick(void *device);
 
-/* What the display did with a frame the host named a time for. */
+/* What the display did with a frame a present clock paced. */
 typedef struct D3D9MetalShown {
-    uint64_t present_at_ns; /* the time d3d9metal_present_at named */
+    uint64_t tick_ns;       /* the tick its Present returned on (d3d9metal_present_tick) */
+    uint64_t present_at_ns; /* when it was to be shown: its tick plus the headroom */
     double presented_s;     /* presentedTime (CACurrentMediaTime seconds); 0: not shown */
 } D3D9MetalShown;
 
 /*
- * Moves up to cap records, oldest first, into out and returns how many. The
- * library keeps the last 4096 the host has not taken.
+ * Moves up to cap of device's records, oldest first, into out and returns how
+ * many (0 for a device that is NULL or no device of this library). A frame is
+ * recorded when the display shows it, or at once when it is not
+ * shown (a newer frame was due first, or a display slower than the clock had
+ * no refresh for it), so records can come out of tick order. The library
+ * keeps each device's last 4096 the host has not taken.
  */
-uint32_t d3d9metal_take_presented(D3D9MetalShown *out, uint32_t cap);
+uint32_t d3d9metal_take_presented(void *device, D3D9MetalShown *out, uint32_t cap);
 
 /*
  * The host's overlay: draw(user, command_buffer, texture) runs on the presenter

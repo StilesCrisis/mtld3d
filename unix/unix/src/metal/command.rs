@@ -770,6 +770,7 @@ fn encode_frame(
             // nothing orders a read of its back buffer.
             packet.set_schedule(super::presenter::ClockSchedule {
                 at_ns: params.present_schedule.tick_ns,
+                tick: params.present_schedule.tick_ns,
                 period_ns: params.present_schedule.period_ns,
             });
         }
