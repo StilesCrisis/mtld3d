@@ -174,6 +174,24 @@ pub extern "C" fn d3d9metal_present_at(host_time_ns: u64) {
     mtld3d_shared::present_clock::set_next_present_at(host_time_ns);
 }
 
+/// `d3d9metal_set_overlay`: the host draws over each presented frame at the drawable's resolution.
+///
+/// `draw(user, command_buffer, texture)` runs on the presenter thread for every
+/// present, after the frame is scaled onto the drawable and before it is
+/// presented (`mtld3d_shared::host_overlay`). A null `draw` removes it.
+///
+/// # Safety
+///
+/// `draw`, when not null, must stay callable from the presenter thread, with
+/// `user`, until it is replaced or removed.
+#[unsafe(export_name = "d3d9metal_set_overlay")]
+pub unsafe extern "C" fn d3d9metal_set_overlay(
+    draw: Option<mtld3d_shared::host_overlay::OverlayFn>,
+    user: *mut c_void,
+) {
+    mtld3d_shared::host_overlay::set(draw, user);
+}
+
 /// `d3d9metal_take_presented`: what the display did with the frames the host named a time for.
 ///
 /// Moves up to `cap` records, oldest first, into `out` and returns how many:

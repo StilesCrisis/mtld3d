@@ -1009,6 +1009,18 @@ pub fn encode_present(
         );
         clear_drawable(cmd_buf, &drawable_texture);
     }
+    // The host's overlay, at the drawable's own resolution, over the frame
+    // as the screen shows it (`mtld3d_shared::host_overlay`).
+    if let Some((draw, user)) = mtld3d_shared::host_overlay::get() {
+        let command_buffer = core::ptr::from_ref(cmd_buf).cast_mut().cast::<c_void>();
+        let texture = Retained::as_ptr(&drawable_texture)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: `d3d9metal_set_overlay`'s contract: the callback stays
+        // callable from the presenter thread while installed, and it gets
+        // the live command buffer and drawable texture of this present.
+        unsafe { draw(user, command_buffer, texture) };
+    }
 
     mtld3d_shared::crumb!("submit:present", args.drawable_wait_ns);
     // Throttle presents to `1/panel_max_hz` when the guest asked
