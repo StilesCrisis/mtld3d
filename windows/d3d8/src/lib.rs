@@ -17,6 +17,7 @@ mod swapchain;
 
 use core::ffi::c_void;
 
+pub use device::device9_of;
 use mtld3d_core::d3d8::{TokenStep, declaration_token_step, shader_token_step, token_count};
 
 /// The `log` target of every line this crate writes; `RUST_LOG=mtld3d::d3d8=...` scopes to it.
