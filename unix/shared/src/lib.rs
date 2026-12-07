@@ -14,6 +14,7 @@ pub mod ffi_boundary;
 pub mod frame_metadata;
 pub mod ftol;
 pub mod host_overlay;
+pub mod host_shown;
 pub mod identity;
 mod log_filter;
 mod log_helpers;

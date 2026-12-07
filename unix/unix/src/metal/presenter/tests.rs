@@ -429,6 +429,7 @@ fn a_schedule_rides_the_packet_and_marks_it_clocked() {
     assert!(!clocked.schedule.clocked());
     clocked.set_schedule(ClockSchedule {
         at_ns: 42,
+        tick: 40,
         period_ns: CLOCK_120_NS,
     });
     assert!(clocked.schedule.clocked());

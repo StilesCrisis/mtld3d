@@ -201,17 +201,16 @@ Beside the table, the library exports:
   texture. A host draws its own interface there, at the size the screen
   shows, rather than into the game's back buffer, where a 640x480 game would
   make it a few pixels tall and the present would enlarge it with the game.
-- The present clock (`mtld3d_shared::present_clock`,
-  `metal/presenter/clock.rs`): `d3d9metal_set_present_clock` names a period
-  the host returns each `Present` on. A device created afterwards commits its
-  presents to a queue of their own, each reading a copy of its frame's back
-  buffer, so a present waiting for its drawable holds nothing on the render
-  queue, and `Present` has no frame-latency bound. `d3d9metal_present_at`
-  names when the calling thread's next `Present` is shown
-  (`FrameMetadata::present_at_ns`, `presentDrawable:atTime:`), and
-  `d3d9metal_take_presented` hands back what the display did with each frame
-  the host timed. On a display slower than the clock, frames it has no refresh
-  for are dropped by the display's refreshes rather than queued.
+- The present clock (`mtld3d_core::native_host`, `metal/presenter/clock.rs`):
+  `d3d9metal_set_present_clock` names the rate a device the game asked to make
+  fullscreen runs `present.clock` at, whatever windowed the host's
+  present-parameters hook made it, since the host shows the game in a window of
+  its own. `d3d9metal_present_tick` gives the tick a device's last `Present`
+  returned on, and `d3d9metal_take_presented` hands back what the display did
+  with each of the device's clocked frames, kept on its record
+  (`mtld3d_shared::host_shown`): its tick, when it was to be shown, and its
+  `presentedTime`, or 0 when it was not shown. A host finds each frame by its
+  tick and reports frames shown late or not at all beside its own frame times.
 
 **Present statistics.** `IDirect3DSwapChain9Ex::GetLastPresentCount` and
 `GetPresentStats` read the device's `PresentStatsSink`
