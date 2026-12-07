@@ -130,7 +130,7 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   named), whatever the panel's rate, and each frame is shown at the time its
   tick names with `presentDrawable:atTime:`, a headroom after its tick
   that leaves room for the frame's GPU work: learned from when frames finish
-  (from 1 ms, rising at once on persistent lateness, drifting down slowly).
+  (from 1 ms, the 99th percentile of every frame since the clock started).
   A divided interval returns on every second,
   third or fourth tick, and a `Reset` that changes the mode, the interval or
   windowed starts the clock again.
