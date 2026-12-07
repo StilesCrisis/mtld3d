@@ -43,12 +43,10 @@ pub struct FrameMetadata {
 /// which `CACurrentMediaTime` counts in seconds). The presenter shows the
 /// frame a headroom after `tick_ns`, the time `presentDrawable atTime:` is
 /// handed, or that headroom after `presented_ns` when the game's `Present`
-/// came later than the tick plus the headroom; its governor learns the
-/// headroom from how long after their ticks frames finish. `period_ns` is
-/// the clock's period, which the presenter compares with the display's
-/// refresh to tell which frames a slower display has no refresh for, and
-/// `queue_frames` the frames the clock queues. All 0 for a frame no present
-/// clock paces.
+/// came later than the tick plus the headroom. `period_ns` is the clock's
+/// period, which the presenter compares with the display's refresh to tell
+/// which frames a slower display has no refresh for, and `queue_frames` the
+/// frames the clock queues. All 0 for a frame no present clock paces.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentSchedule {
@@ -56,21 +54,7 @@ pub struct PresentSchedule {
     pub presented_ns: u64,
     pub period_ns: u64,
     pub queue_frames: u32,
-    pub flags: ScheduleFlags,
-}
-
-bitflags::bitflags! {
-    /// What a clocked frame tells the headroom governor besides its times.
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-    pub struct ScheduleFlags: u32 {
-        /// The frame waited on a known stall, so how late it finishes says nothing of the load.
-        ///
-        /// A blocking flush or upload wait while it was recorded, or a shader
-        /// or pipeline build while it was encoded.
-        const STALLED = 1 << 0;
-        /// The first frame of a new clock: the first clocked frame, or one after a `Reset`.
-        const RESTART = 1 << 1;
-    }
+    pub reserved: u32,
 }
 
 impl PresentSchedule {
@@ -80,7 +64,7 @@ impl PresentSchedule {
         presented_ns: 0,
         period_ns: 0,
         queue_frames: 0,
-        flags: ScheduleFlags::empty(),
+        reserved: 0,
     };
 
     /// Whether a present clock paces the frame.
@@ -102,7 +86,7 @@ const _: () = {
     assert!(core::mem::offset_of!(PresentSchedule, presented_ns) == 8);
     assert!(core::mem::offset_of!(PresentSchedule, period_ns) == 16);
     assert!(core::mem::offset_of!(PresentSchedule, queue_frames) == 24);
-    assert!(core::mem::offset_of!(PresentSchedule, flags) == 28);
+    assert!(core::mem::offset_of!(PresentSchedule, reserved) == 28);
     assert!(size_of::<FrameMetadata>() == 160);
     assert!(align_of::<FrameMetadata>() == 8);
     assert!(core::mem::offset_of!(FrameMetadata, backbuffer_handle) == 0);

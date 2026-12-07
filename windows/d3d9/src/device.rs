@@ -3,7 +3,7 @@ use std::{
     collections::VecDeque,
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -75,7 +75,7 @@ use mtld3d_shared::{
     BlitTextureToBufferParams, CreateColorTargetParams, CreateDepthTextureParams,
     DestroyCommandQueueParams, HostClockParams, InPtr, InPtrMut, MetalHandle, OutPtr,
     SetPresentWaitPolicyParams, ValueIn, VtableThis,
-    frame_metadata::{PresentSchedule, ScheduleFlags},
+    frame_metadata::PresentSchedule,
     mtl::PresentWaitPolicy,
     mtl_handle::{CAMetalLayerKind, MTLDeviceKind, MTLTextureKind, NSViewKind},
     record_handle::DeviceRecordHandle,
@@ -641,12 +641,6 @@ pub struct DeviceInner {
     host_clock: Option<mtld3d_core::present_clock::ClockPeriod>,
     /// The tick the last `Present` returned on under the host's clock.
     host_present_tick: mtld3d_core::native_host::HostPresentTick,
-    /// Whether the frame being recorded waited on a blocking flush or upload.
-    ///
-    /// Set by [`Self::hurry_presentation`], which every such wait calls first,
-    /// and carried on the next clocked frame ([`ScheduleFlags::STALLED`]) so
-    /// the presenter's headroom governor does not learn from it.
-    stalled_since_present: AtomicBool,
     /// Monotonic submit seq.
     ///
     /// Each `present()` bumps this before stamping it onto the outgoing
@@ -2172,7 +2166,6 @@ impl DeviceInner {
     /// settle of a queued read-back whose frame is unfinished, or a full
     /// upload-snapshot arena.
     pub fn hurry_presentation(&self) -> Result<(), i32> {
-        self.stalled_since_present.store(true, Ordering::Relaxed);
         if self.record_handle.is_null() {
             return Ok(());
         }
@@ -2490,18 +2483,12 @@ impl DeviceInner {
             .map_or(0, |(tick, _)| tick.tick_ns);
         self.host_present_tick_mut().note(host_tick);
         if let Some((tick, period)) = &tick {
-            let mut flags = ScheduleFlags::empty();
-            flags.set(ScheduleFlags::RESTART, tick.first);
-            flags.set(
-                ScheduleFlags::STALLED,
-                self.stalled_since_present.swap(false, Ordering::Relaxed),
-            );
             frame.present_schedule = PresentSchedule {
                 tick_ns: tick.tick_ns,
                 presented_ns: tick.presented_ns,
                 period_ns: period.whole_ns(),
                 queue_frames: self.frame_latency.enforced(),
-                flags,
+                reserved: 0,
             };
         }
 
@@ -4020,7 +4007,6 @@ impl Direct3DDevice9 {
             present_clock: None,
             host_clock: mtld3d_core::native_host::host_clock_for_call().flatten(),
             host_present_tick: mtld3d_core::native_host::HostPresentTick::default(),
-            stalled_since_present: AtomicBool::new(false),
             backbuffer_width: info.backbuffer_width,
             backbuffer_height: info.backbuffer_height,
             render_scale: info.render_scale,

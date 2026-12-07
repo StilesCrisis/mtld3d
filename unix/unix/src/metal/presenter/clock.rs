@@ -28,9 +28,8 @@
 //!   the display's rate never has two frames waiting, so nothing else would
 //!   ever drop one and the queue would stay full.
 //!
-//! A frame is shown a headroom after the tick its `Present` returned on,
-//! room for its GPU work, which the device's [`HeadroomGovernor`] learns
-//! from when its frames finish ([`ClockPresent::schedule`]).
+//! A frame is shown a fixed headroom after the tick its `Present` returned
+//! on, room for its GPU work ([`ClockSchedule::for_frame`]).
 //!
 //! Ring size: [`CLOCK_SLOTS`]. A copy takes, of the slots no waiting frame
 //! reads, the one presented longest ago ([`free_slot`]), since its copy waits
@@ -40,7 +39,7 @@
 
 use std::{
     sync::{
-        Arc, Mutex, PoisonError,
+        Arc, PoisonError,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -48,7 +47,7 @@ use std::{
 
 use block2::RcBlock;
 use mtld3d_shared::{
-    frame_metadata::{PresentSchedule, ScheduleFlags},
+    frame_metadata::PresentSchedule,
     perf::{CommandBufferRole, NanosSetTimer},
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
@@ -61,9 +60,7 @@ use objc2_quartz_core::CAMetalLayer;
 use super::{
     Inner, PresentPacket, PresentState, PresenterFlags, command, diagnostics, drop_packet,
     ensure_slot,
-    headroom::{
-        Finished, HeadroomGovernor, NEED_MARGIN_NS, NEED_PERCENTILE, cap_ns, headroom_for, shown_at,
-    },
+    headroom::{headroom_for, shown_at},
     pop_and_drop,
 };
 use crate::{
@@ -95,6 +92,16 @@ impl ClockSchedule {
         tick: 0,
         period_ns: 0,
     };
+
+    /// When the frame `wire` describes is shown: [`headroom_for`] after its tick ([`shown_at`]).
+    #[must_use]
+    pub const fn for_frame(wire: &PresentSchedule) -> Self {
+        Self {
+            at_ns: shown_at(wire, headroom_for(wire)),
+            tick: wire.tick_ns,
+            period_ns: wire.period_ns,
+        }
+    }
 
     /// Whether a present clock paces the frame.
     #[must_use]
@@ -201,8 +208,6 @@ pub struct ClockPresent {
     last_present_ns: Arc<AtomicU64>,
     /// When a frame was last dropped to empty the display's queue (0: never).
     last_drain_ns: AtomicU64,
-    /// The headroom learned from when frames finish, fed by their completion handlers.
-    governor: Arc<Mutex<HeadroomGovernor>>,
 }
 
 // SAFETY: Apple documents command queues as thread-safe (any thread creates
@@ -253,90 +258,7 @@ impl ClockPresent {
             free_ns: AtomicU64::new(0),
             last_present_ns: Arc::new(AtomicU64::new(0)),
             last_drain_ns: AtomicU64::new(0),
-            governor: Arc::new(Mutex::new(HeadroomGovernor::new())),
         })
-    }
-
-    /// When the frame `cmd_buf` ends is shown, under the clock `wire` describes.
-    ///
-    /// The governor's headroom after the tick its `Present` returned on
-    /// ([`shown_at`], [`headroom_for`]); the governor then learns from when
-    /// `cmd_buf` finishes.
-    pub fn schedule(
-        &self,
-        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
-        wire: PresentSchedule,
-    ) -> ClockSchedule {
-        let cap = cap_ns(wire.period_ns, wire.queue_frames);
-        let headroom = headroom_for(
-            &mut self.governor.lock().unwrap_or_else(PoisonError::into_inner),
-            &wire,
-        );
-        let at_ns = shown_at(&wire, headroom);
-        self.learn_from(cmd_buf, wire, at_ns, cap);
-        ClockSchedule {
-            at_ns,
-            tick: wire.tick_ns,
-            period_ns: wire.period_ns,
-        }
-    }
-
-    /// Have the governor learn when the frame `cmd_buf` ends finishes on the GPU.
-    fn learn_from(
-        &self,
-        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
-        wire: PresentSchedule,
-        at_ns: u64,
-        cap: u64,
-    ) {
-        let governor = Arc::clone(&self.governor);
-        let handler = RcBlock::new(
-            move |cb_ptr: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-                // SAFETY: Metal invokes the block with the buffer it ended; the
-                // pointer is valid for the handler's duration.
-                let cb = unsafe { cb_ptr.as_ref() };
-                // A buffer released uncommitted, or one that failed, says
-                // nothing of how long a frame takes.
-                if !command::ended(cb) || cb.status() == MTLCommandBufferStatus::Error {
-                    return;
-                }
-                // The GPU's end, on the host clock in seconds; the handler's
-                // own time when Metal gives none.
-                let end = cb.GPUEndTime();
-                let finish_ns = if end > 0.0 {
-                    Duration::try_from_secs_f64(end)
-                        .ok()
-                        .and_then(|end| u64::try_from(end.as_nanos()).ok())
-                        .unwrap_or_else(host_clock::now_ns)
-                } else {
-                    host_clock::now_ns()
-                };
-                let mut governor = governor.lock().unwrap_or_else(PoisonError::into_inner);
-                governor.observe(&Finished {
-                    tick_ns: wire.tick_ns,
-                    presented_ns: wire.presented_ns,
-                    finish_ns,
-                    cap_ns: cap,
-                    stalled: wire.flags.contains(ScheduleFlags::STALLED),
-                });
-                let report = governor.report(finish_ns);
-                drop(governor);
-                if let Some(report) = report {
-                    log::info!(
-                        target: LOG_TARGET,
-                        "presenter: present-clock headroom {} ns: the {}th percentile of {} frames \
-                         since the clock started, plus {} ns",
-                        report.headroom_ns,
-                        NEED_PERCENTILE,
-                        report.frames,
-                        NEED_MARGIN_NS,
-                    );
-                }
-            },
-        );
-        // SAFETY: objc2 typed binding; Metal retains the block on registration,
-        // so the local `handler` may drop when this returns.
-        unsafe { cmd_buf.addCompletedHandler(RcBlock::as_ptr(&handler)) };
     }
 
     /// Have `cmd_buf` wait until the last present that read `slot` has read it.

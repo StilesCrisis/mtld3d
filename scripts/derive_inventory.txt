@@ -16,7 +16,6 @@ unix/shared/src/encoder_protocol.rs EncoderSubmitMode Clone,Copy,PartialEq,Eq,Fr
 unix/shared/src/encoder_wire.rs WireError Clone,Copy,Debug,PartialEq,Eq
 unix/shared/src/ffi_boundary/tests.rs Point Copy,Clone,Debug,PartialEq,Eq
 unix/shared/src/frame_metadata.rs PresentSchedule Clone,Copy,Debug,Default,PartialEq,Eq
-unix/shared/src/frame_metadata.rs ScheduleFlags Clone,Copy,Debug,Default,PartialEq,Eq
 unix/shared/src/lib.rs Thunks Clone,Copy,EnumCount,VariantArray
 unix/shared/src/mtl.rs AddressMode Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs BlendFactor Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr

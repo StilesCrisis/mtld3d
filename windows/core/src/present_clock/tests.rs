@@ -102,7 +102,6 @@ fn the_first_present_takes_tick_zero_and_returns_at_once() {
             release_ns: 5 * MS,
             tick_ns: 5 * MS,
             presented_ns: 5 * MS,
-            first: true,
         }
     );
 }
@@ -124,7 +123,6 @@ fn a_game_ahead_of_the_clock_returns_on_every_tick() {
             "shown from the tick it returns on"
         );
         assert_eq!(tick.presented_ns, now);
-        assert_eq!(tick.first, k == 0);
         // The game's frame takes 2 ms, well inside a period.
         now = tick.release_ns + 2 * MS;
     }

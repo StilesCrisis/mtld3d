@@ -759,7 +759,9 @@ fn encode_frame(
     );
     if let (Some(packet), Some(clock)) = (packet.as_mut(), clock) {
         if super::presenter::copy_for_present(record.present(), clock, &cmd_buf, packet) {
-            packet.set_schedule(clock.schedule(&cmd_buf, params.present_schedule));
+            packet.set_schedule(super::presenter::ClockSchedule::for_frame(
+                &params.present_schedule,
+            ));
         } else {
             mtld3d_shared::log_once_warn!(
                 target: LOG_TARGET,

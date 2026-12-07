@@ -1620,7 +1620,6 @@ impl FrameEncoder {
             self.disable_cache_after_write_failure(&error);
         }
         let stage = input.stage();
-        self.built_since_present = true;
         if let Some(handles) = handles {
             self.lib_cache.insert(reference, handles);
             if let Some(bucket) = bucket {
@@ -1700,7 +1699,6 @@ impl FrameEncoder {
             native,
             persist_error,
         } = outcome;
-        self.built_since_present = true;
         if let Some(error) = persist_error {
             self.disable_cache_after_write_failure(&error);
         }
