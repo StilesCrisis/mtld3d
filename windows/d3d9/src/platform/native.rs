@@ -8,16 +8,21 @@
 //!
 //! This file is reached through a `path` attribute, so its children need one too.
 
-use core::ffi::c_void;
+use core::{
+    ffi::c_void,
+    sync::atomic::{AtomicBool, Ordering},
+};
 use std::{path::Path, sync::Once};
 
 use mtld3d_core::{
     address_space::FreeSpace,
+    capture_chord,
+    native_host::{self, InstallError, NativeHost},
     page_box::PageSource,
     shared_texture::{RECORD_LEN, RecordReadError, ShareCreateError},
 };
 use mtld3d_lock_memory::{LockHeap, Reserve};
-use mtld3d_shared::identity;
+use mtld3d_shared::{Thunks, identity};
 use mtld3d_types::{D3D_OK, D3DERR_INVALIDCALL, STATUS_NOT_SUPPORTED};
 
 use crate::{LOG_TARGET, create9, create9_ex, surface::SurfaceDcSource};
@@ -117,6 +122,38 @@ pub unsafe extern "system" fn set_lock_memory_source(
     }
 }
 
+/// `d3d9metal_init` succeeded.
+const D3D9METAL_OK: i32 = 0;
+/// `d3d9metal_init` was handed a null table.
+const D3D9METAL_E_NULL: i32 = -1;
+/// The table is too short or misses a required callback.
+const D3D9METAL_E_INVALID: i32 = -2;
+/// A table is installed already.
+const D3D9METAL_E_ALREADY: i32 = -3;
+
+/// `d3d9metal_init`: install a host's table, for a host-table build (`include/d3d9metal.h`).
+///
+/// Before the first `Direct3DCreate9`.
+///
+/// # Safety
+///
+/// `host` is null or points at a `D3D9MetalHost` whose `size` bytes are
+/// readable and whose callbacks and pointers keep the contract the header
+/// states for the rest of the process.
+#[unsafe(export_name = "d3d9metal_init")]
+pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
+    if host.is_null() {
+        return D3D9METAL_E_NULL;
+    }
+    // SAFETY: the caller's contract, which `install` restates.
+    match unsafe { native_host::install(host) } {
+        Ok(()) => {}
+        Err(InstallError::TooShort | InstallError::MissingCallback) => return D3D9METAL_E_INVALID,
+        Err(InstallError::AlreadyInstalled) => return D3D9METAL_E_ALREADY,
+    }
+    D3D9METAL_OK
+}
+
 /// Where Lock memory comes from: the host's source once named, else the global allocator.
 pub fn lock_pages() -> PageSource {
     if mtld3d_lock_memory::has_source() {
@@ -135,8 +172,22 @@ pub fn lock_pages() -> PageSource {
 pub unsafe fn dispatch_unix_call(code: u32, args: *mut c_void) -> i32 {
     let handler =
         mtld3d_unix::DISPATCH_TABLE[usize::try_from(code).expect("a u32 thunk code fits usize")];
+    // A host-table host is told around every thunk but the logger's: a thunk
+    // is where the API side waits (backpressure at `Present`, the frame
+    // latency bound, read-backs, `Reset`, teardown).
+    let logger = code == Thunks::WriteLog as u32
+        || code == Thunks::InitLogger as u32
+        || code == Thunks::OpenLog as u32;
+    let host = native_host::get().filter(|_| !logger);
+    if let Some(host) = host {
+        host.blocking_begin();
+    }
     // SAFETY: the caller's contract is the handler's.
-    unsafe { handler(args) }
+    let status = unsafe { handler(args) };
+    if let Some(host) = host {
+        host.blocking_end();
+    }
+    status
 }
 
 /// Nothing to pin: the host links the library and never unloads it under a device.
@@ -152,9 +203,24 @@ pub fn unix_path(path: &Path) -> Option<String> {
     path.to_str().map(str::to_owned)
 }
 
-/// The capture chord is not read in the native build, which the setup logs.
-pub const fn capture_hotkey_pressed() -> bool {
-    false
+/// Whether the capture chord was pressed since the previous poll, by any device.
+///
+/// Read through a host table's `key_down`; with no table, or no callback, every
+/// key is up and the chord never fires, which the setup logs.
+pub fn capture_hotkey_pressed() -> bool {
+    /// The capture key's state at the previous poll, by any device.
+    ///
+    /// The resource is process-wide: the host's keyboard is one for every
+    /// device, so one latch turns one press into one request.
+    static CAPTURE_KEY_DOWN_LAST: AtomicBool = AtomicBool::new(false);
+    let Some(host) = native_host::get().filter(|host| host.has_key_down()) else {
+        return false;
+    };
+    let down = host.key_down(capture_chord::CAPTURE_KEY);
+    let was_down = CAPTURE_KEY_DOWN_LAST.swap(down, Ordering::Relaxed);
+    capture_chord::chord_pressed(was_down, down, |modifier| {
+        host.key_down(modifier.virtual_key())
+    })
 }
 
 /// No display driver names the adapter: the LUID is zero.
@@ -289,10 +355,17 @@ fn init_once() {
             identity::BUILD,
             identity::ARCH,
         );
-        log::info!(
-            target: LOG_TARGET,
-            "capture: the hotkey chord is not read in the native build",
-        );
+        if native_host::get().is_some_and(NativeHost::has_key_down) {
+            log::info!(
+                target: LOG_TARGET,
+                "capture: the hotkey chord is read through the host's key_down",
+            );
+        } else {
+            log::info!(
+                target: LOG_TARGET,
+                "capture: the hotkey chord is not read in the native build without a host key_down",
+            );
+        }
         log::info!(
             target: LOG_TARGET,
             "Lock memory: {}",

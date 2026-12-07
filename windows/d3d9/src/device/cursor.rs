@@ -22,6 +22,7 @@ use log::{debug, info, trace, warn};
 use mtld3d_core::{
     cursor::{BitmapLayout, reconcile_upload},
     perf::DeviceSubCategory,
+    present_stats::PresentStatsSink,
 };
 use mtld3d_shared::{
     InPtr, MetalHandle, SetCursorOverlayParams,
@@ -99,6 +100,12 @@ pub struct DisplaySinks {
     /// auto-resize, a `Reset`), so `render.panelFit` follows the screen the
     /// window is on.
     screen_sizes: AtomicU64,
+    /// The presents the device made into its window and the last one the display showed.
+    ///
+    /// `Present` counts here, the unix side publishes each shown present
+    /// here, and the swap chain's `GetLastPresentCount` and
+    /// `GetPresentStats` read it.
+    present_stats: PresentStatsSink,
 }
 
 impl DisplaySinks {
@@ -108,7 +115,18 @@ impl DisplaySinks {
             cursor_kick: AtomicU32::new(0),
             client_surface_request: AtomicU64::new(0),
             screen_sizes: AtomicU64::new(0),
+            present_stats: PresentStatsSink::new(),
         }
+    }
+
+    /// The address `AttachMetalLayerParams::present_stats_ptr` carries.
+    pub fn present_stats_ptr(&self) -> u64 {
+        (&raw const self.present_stats) as u64
+    }
+
+    /// The device's present statistics.
+    pub const fn present_stats(&self) -> &PresentStatsSink {
+        &self.present_stats
     }
 
     /// The address `AttachMetalLayerParams::screen_sizes_ptr` carries.
