@@ -1,0 +1,282 @@
+//! The host application a native build runs inside, in place of Wine.
+//!
+//! The host-table build (`make native-host`, `cfg(native_host)`) is the native
+//! build (`make native-d3d`) for a host that owns its windows as handles of
+//! its own rather than `NSView`s, and its display modes. What the native build
+//! reads from `AppKit`, the host provides here through one table of callbacks,
+//! installed once by `d3d9metal_init` before the first `Direct3DCreate9`
+//! (`docs/NATIVE_HOST.md`):
+//!
+//! - the `CAMetalLayer` behind a window handle, and the window's size;
+//! - a notification around every wait the layer makes on the caller's thread;
+//! - the adapter identity, the shader cache directory and the display modes;
+//! - the application's `QueryPerformanceCounter` at a display time, for the
+//!   present statistics;
+//! - the keyboard, for the frame-dump chord.
+//!
+//! [`NativeHost`] is the C layout of `D3D9MetalHost` in
+//! `include/d3d9metal.h`, field for field; the header owns the contract.
+
+use core::{
+    ffi::{CStr, c_char, c_void},
+    ptr::NonNull,
+    sync::atomic::{AtomicPtr, Ordering},
+};
+
+/// The host's table, installed once and never removed.
+///
+/// A static on the process-wide argument: one process has one host
+/// application, which every interface and device of the process serves, and
+/// the page allocator behind every `PageBox` is that host's.
+static HOST: AtomicPtr<NativeHost> = AtomicPtr::new(core::ptr::null_mut());
+
+/// `D3D9MetalHost::metal_layer`: the `CAMetalLayer` behind a window, and its size in pixels.
+pub type MetalLayerFn = unsafe extern "C" fn(
+    user: *mut c_void,
+    hwnd: *mut c_void,
+    w: *mut u32,
+    h: *mut u32,
+) -> *mut c_void;
+/// `D3D9MetalHost::blocking_begin` and `blocking_end`.
+pub type BlockingFn = unsafe extern "C" fn(user: *mut c_void);
+
+/// `D3D9MetalHost::performance_counter`: the application's `QueryPerformanceCounter` at a time.
+pub type PerformanceCounterFn = unsafe extern "C" fn(user: *mut c_void, media_time: f64) -> u64;
+/// `D3D9MetalHost::key_down`: whether a key, by Windows virtual-key code, is held.
+pub type KeyDownFn = unsafe extern "C" fn(user: *mut c_void, vkey: i32) -> i32;
+
+/// One display mode a native host reports, `D3D9MetalDisplayMode` in the header.
+#[repr(C)]
+pub struct NativeDisplayMode {
+    pub width: u32,
+    pub height: u32,
+    /// Refresh rate in Hz; 0 is read as 60.
+    pub refresh_hz: u32,
+}
+
+/// The host's callbacks, the C layout of `D3D9MetalHost`.
+///
+/// `size` is the byte size of the caller's struct, so a host built against an
+/// older header passes a shorter one: [`install`] copies that much into a
+/// zeroed table, and every field past it reads as absent.
+#[repr(C)]
+pub struct NativeHost {
+    pub size: u32,
+    pub user: *mut c_void,
+    pub metal_layer: Option<MetalLayerFn>,
+    pub blocking_begin: Option<BlockingFn>,
+    pub blocking_end: Option<BlockingFn>,
+    pub vendor_id: u16,
+    pub device_id: u16,
+    pub cache_dir: *const c_char,
+    /// Display modes the adapter reports, in the host's order; null for the default list.
+    pub modes: *const NativeDisplayMode,
+    pub mode_count: u32,
+    /// The application's `QueryPerformanceCounter` at a `CACurrentMediaTime` time; absent for none.
+    pub performance_counter: Option<PerformanceCounterFn>,
+    /// Whether a key is held, for `GetAsyncKeyState`; absent reads every key as up.
+    pub key_down: Option<KeyDownFn>,
+}
+
+// The C layout `d3d9metal.h` declares, on the 64-bit hosts the build serves.
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::offset_of!(NativeHost, user) == 8);
+    assert!(core::mem::offset_of!(NativeHost, metal_layer) == 16);
+    assert!(core::mem::offset_of!(NativeHost, blocking_end) == 32);
+    assert!(core::mem::offset_of!(NativeHost, vendor_id) == 40);
+    assert!(core::mem::offset_of!(NativeHost, device_id) == 42);
+    assert!(core::mem::offset_of!(NativeHost, cache_dir) == 48);
+    assert!(core::mem::offset_of!(NativeHost, modes) == 56);
+    assert!(core::mem::offset_of!(NativeHost, mode_count) == 64);
+    assert!(core::mem::offset_of!(NativeHost, performance_counter) == 72);
+    assert!(core::mem::offset_of!(NativeHost, key_down) == 80);
+    assert!(size_of::<NativeHost>() == 88);
+};
+
+/// The display mode a host that names none reports, in pixels and Hz.
+pub const DEFAULT_MODE: (u32, u32, u32) = (1920, 1080, 60);
+
+/// Why [`install`] refused a table.
+#[derive(Debug, PartialEq, Eq)]
+pub enum InstallError {
+    /// `size` is smaller than the fields every host has to provide.
+    TooShort,
+    /// `metal_layer` is null.
+    MissingCallback,
+    /// A table is installed already.
+    AlreadyInstalled,
+}
+
+impl NativeHost {
+    /// The `CAMetalLayer` behind window handle `hwnd` and its size, `None` when the host has none.
+    #[must_use]
+    pub fn metal_layer(&self, hwnd: usize) -> Option<(NonNull<c_void>, u32, u32)> {
+        let call = self.metal_layer?;
+        let hwnd = core::ptr::without_provenance_mut::<c_void>(hwnd);
+        let mut width = 0;
+        let mut height = 0;
+        // SAFETY: `install`'s contract: the callback stays callable for the
+        // process and accepts any window handle; both out-params are locals.
+        let layer = unsafe { call(self.user, hwnd, &raw mut width, &raw mut height) };
+        NonNull::new(layer).map(|layer| (layer, width, height))
+    }
+
+    /// Tell the host the calling thread is about to wait inside the layer.
+    pub fn blocking_begin(&self) {
+        if let Some(call) = self.blocking_begin {
+            // SAFETY: `install`'s contract.
+            unsafe { call(self.user) };
+        }
+    }
+
+    /// Tell the host the wait [`Self::blocking_begin`] announced is over.
+    pub fn blocking_end(&self) {
+        if let Some(call) = self.blocking_end {
+            // SAFETY: `install`'s contract.
+            unsafe { call(self.user) };
+        }
+    }
+
+    /// The PCI vendor and device ids the adapter identifier reports, `None` for each zero.
+    #[must_use]
+    pub fn pci_ids(&self) -> (Option<u16>, Option<u16>) {
+        let vendor = Some(self.vendor_id).filter(|id| *id != 0);
+        let device = Some(self.device_id).filter(|id| *id != 0);
+        (vendor, device)
+    }
+
+    /// The directory the shader cache lives in, `None` when the host names none.
+    #[must_use]
+    pub fn cache_dir(&self) -> Option<&str> {
+        let dir = Some(self.cache_dir).filter(|dir| !dir.is_null())?;
+        // SAFETY: `install`'s contract: a non-null `cache_dir` is a NUL-terminated
+        // string that outlives the process's devices.
+        unsafe { CStr::from_ptr(dir) }.to_str().ok()
+    }
+
+    /// The display modes as `(width, height, refresh_hz)`, the default mode when the host has none.
+    #[must_use]
+    pub fn display_modes(&self) -> Vec<(u32, u32, u32)> {
+        let modes = self.modes;
+        let (false, Ok(count @ 1..)) = (modes.is_null(), usize::try_from(self.mode_count)) else {
+            return vec![DEFAULT_MODE];
+        };
+        // SAFETY: `install`'s contract: `modes` names `mode_count` modes that
+        // outlive the process's interfaces.
+        let modes = unsafe { core::slice::from_raw_parts(modes, count) };
+        modes
+            .iter()
+            .filter(|mode| mode.width != 0 && mode.height != 0)
+            .map(|mode| {
+                let hz = if mode.refresh_hz == 0 {
+                    60
+                } else {
+                    mode.refresh_hz
+                };
+                (mode.width, mode.height, hz)
+            })
+            .collect()
+    }
+
+    /// The application's `QueryPerformanceCounter` at `media_time`; `None` when the host has none.
+    ///
+    /// `media_time` is on `CACurrentMediaTime`'s clock, the one a drawable's
+    /// `presentedTime` reads.
+    #[must_use]
+    pub fn performance_counter(&self, media_time: f64) -> Option<u64> {
+        let call = self.performance_counter?;
+        // SAFETY: `install`'s contract: the callback stays callable from any
+        // thread for the process.
+        Some(unsafe { call(self.user, media_time) })
+    }
+
+    /// Whether the host installed a `key_down`, so its keyboard can be read.
+    #[must_use]
+    pub const fn has_key_down(&self) -> bool {
+        self.key_down.is_some()
+    }
+
+    /// Whether the key with Windows virtual-key code `vkey` is held.
+    ///
+    /// Every key reads as up when the host installed no `key_down`.
+    #[must_use]
+    pub fn key_down(&self, vkey: i32) -> bool {
+        // SAFETY: `install`'s contract: the callback stays callable from any
+        // thread for the process.
+        self.key_down
+            .is_some_and(|call| unsafe { call(self.user, vkey) } != 0)
+    }
+}
+
+/// Install the host's table for the rest of the process.
+///
+/// The table is copied, so the caller's struct may go away afterwards; the
+/// fields past the caller's `size` read as absent.
+///
+/// # Errors
+///
+/// [`InstallError`] when the table is too short, misses a required callback,
+/// or a table is installed already.
+///
+/// # Safety
+///
+/// `host` points at `host.size` readable bytes laid out as `NativeHost`. Its
+/// callbacks are callable from any thread for the rest of the process, and
+/// `cache_dir` and `modes`, when set, stay valid for the rest of the process.
+pub unsafe fn install(host: *const NativeHost) -> Result<(), InstallError> {
+    const REQUIRED: usize = core::mem::offset_of!(NativeHost, modes);
+    let mut table = NativeHost {
+        size: 0,
+        user: core::ptr::null_mut(),
+        metal_layer: None,
+        blocking_begin: None,
+        blocking_end: None,
+        vendor_id: 0,
+        device_id: 0,
+        cache_dir: core::ptr::null(),
+        modes: core::ptr::null(),
+        mode_count: 0,
+        performance_counter: None,
+        key_down: None,
+    };
+    // SAFETY: the caller's contract makes `size` readable first.
+    let size = unsafe { core::ptr::read_unaligned(host.cast::<u32>()) };
+    let size = usize::try_from(size).unwrap_or(usize::MAX);
+    if size < REQUIRED {
+        return Err(InstallError::TooShort);
+    }
+    let copied = size.min(size_of::<NativeHost>());
+    // SAFETY: `copied` bytes are readable at `host` per the caller's contract
+    // and fit `table`; every bit pattern the caller's C struct holds is a valid
+    // `NativeHost` (nullable pointers and integers).
+    unsafe {
+        core::ptr::copy_nonoverlapping(host.cast::<u8>(), (&raw mut table).cast::<u8>(), copied);
+    }
+    table.size = u32::try_from(copied).unwrap_or(u32::MAX);
+    if table.metal_layer.is_none() {
+        return Err(InstallError::MissingCallback);
+    }
+    let leaked = Box::into_raw(Box::new(table));
+    HOST.compare_exchange(
+        core::ptr::null_mut(),
+        leaked,
+        Ordering::AcqRel,
+        Ordering::Acquire,
+    )
+    .map(|_| ())
+    .map_err(|_| {
+        // SAFETY: the exchange failed, so `leaked` was never published.
+        drop(unsafe { Box::from_raw(leaked) });
+        InstallError::AlreadyInstalled
+    })
+}
+
+/// The installed host, `None` before `d3d9metal_init` (and in every other build).
+#[must_use]
+pub fn get() -> Option<&'static NativeHost> {
+    let host = HOST.load(Ordering::Acquire);
+    // SAFETY: a non-null value is the leaked table `install` published, never freed.
+    unsafe { host.as_ref() }
+}
+

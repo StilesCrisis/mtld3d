@@ -30,7 +30,8 @@ use mtld3d_types::{
     D3DRS_SLOPESCALEDEPTHBIAS, D3DRS_SRCBLEND, D3DRS_SRCBLENDALPHA, D3DRS_STENCILENABLE,
     D3DRS_STENCILFAIL, D3DRS_STENCILFUNC, D3DRS_STENCILMASK, D3DRS_STENCILPASS, D3DRS_STENCILREF,
     D3DRS_STENCILWRITEMASK, D3DRS_STENCILZFAIL, D3DRS_TWOSIDEDSTENCILMODE, D3DRS_ZENABLE,
-    D3DRS_ZFUNC, D3DRS_ZWRITEENABLE,
+    D3DRS_ZFUNC, D3DRS_ZWRITEENABLE, D3DSAMP_ADDRESSU, D3DSAMP_ADDRESSV, D3DSAMP_MAGFILTER,
+    D3DSAMP_MINFILTER, D3DSAMP_MIPFILTER,
 };
 
 use super::DeviceInner;
@@ -258,14 +259,20 @@ impl DeviceInner {
                 ""
             };
             let inner = tex.inner();
+            let samp = |state: u32| bindings.sampler_state(stage, state as usize);
             let _ = std::fmt::Write::write_fmt(
                 &mut textures,
                 format_args!(
-                    " s{stage}={:?}/{:#x}/{}x{}{kind}",
+                    " s{stage}={:?}/{:#x}/{}x{}{kind} filter={},{},{} address={},{}",
                     tex.texture_id(),
                     tex.d3d_format(),
                     inner.mip_width(0),
-                    inner.mip_height(0)
+                    inner.mip_height(0),
+                    samp(D3DSAMP_MAGFILTER),
+                    samp(D3DSAMP_MINFILTER),
+                    samp(D3DSAMP_MIPFILTER),
+                    samp(D3DSAMP_ADDRESSU),
+                    samp(D3DSAMP_ADDRESSV)
                 ),
             );
         }
@@ -356,5 +363,42 @@ impl DeviceInner {
                 c[78]
             );
         }
+    }
+
+    /// Log the first vertices of a `Draw*PrimitiveUP` draw ahead of the draw's own line.
+    ///
+    /// The user-pointer data is read as 32-bit floats.
+    /// A vertex buffer's draw is not listed: its data may still be the
+    /// game's to write. Eight vertices at most, sixteen words each.
+    ///
+    /// # Safety
+    ///
+    /// `data` points at `vertices` vertices of `stride` bytes, readable for
+    /// the call, as the D3D9 ABI requires of the draw.
+    pub unsafe fn frame_dump_up_vertices(vertices: u32, data: *const c_void, stride: u32) {
+        let shown = vertices.min(8) as usize;
+        let words = (stride as usize / 4).min(16);
+        let mut out = String::new();
+        for v in 0..shown {
+            out.push_str(" (");
+            for w in 0..words {
+                // SAFETY: the caller's contract: `stride` bytes per vertex are
+                // readable, and `w * 4 + 4 <= stride`, so the word is in bounds.
+                let word = unsafe { data.cast::<u8>().add(v * stride as usize + w * 4) };
+                // SAFETY: the same contract makes the four bytes readable; no
+                // alignment is assumed.
+                let bits = unsafe { word.cast::<u32>().read_unaligned() };
+                let sep = if w == 0 { "" } else { " " };
+                let _ = std::fmt::Write::write_fmt(
+                    &mut out,
+                    format_args!("{sep}{}", f32::from_bits(bits)),
+                );
+            }
+            out.push(')');
+        }
+        info!(
+            target: LOG_TARGET,
+            "[dump] up vertices: {vertices} of stride {stride}, the next draw's:{out}"
+        );
     }
 }
