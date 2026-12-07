@@ -61,7 +61,9 @@ use objc2_quartz_core::CAMetalLayer;
 use super::{
     Inner, PresentPacket, PresentState, PresenterFlags, command, diagnostics, drop_packet,
     ensure_slot,
-    headroom::{Finished, HeadroomGovernor, cap_ns, headroom_for, shown_at},
+    headroom::{
+        Finished, HeadroomGovernor, NEED_MARGIN_NS, NEED_PERCENTILE, cap_ns, headroom_for, shown_at,
+    },
     pop_and_drop,
 };
 use crate::{
@@ -307,7 +309,6 @@ impl ClockPresent {
         let headroom = headroom_for(
             &mut self.governor.lock().unwrap_or_else(PoisonError::into_inner),
             &wire,
-            host_clock::now_ns(),
         );
         let at_ns = shown_at(&wire, headroom);
         self.learn_from(cmd_buf, wire, at_ns, cap);
@@ -373,36 +374,24 @@ impl ClockPresent {
                     ]);
                 }
                 let mut governor = governor.lock().unwrap_or_else(PoisonError::into_inner);
-                let raise = governor.observe(&Finished {
+                governor.observe(&Finished {
                     tick_ns: wire.tick_ns,
                     presented_ns: wire.presented_ns,
-                    at_ns,
                     finish_ns,
                     cap_ns: cap,
-                    queue_frames: wire.queue_frames,
                     stalled: wire.flags.contains(ScheduleFlags::STALLED),
                 });
-                let drift = governor.drift_report(finish_ns);
+                let report = governor.report(finish_ns);
                 drop(governor);
-                if let Some(raise) = raise {
+                if let Some(report) = report {
                     log::info!(
                         target: LOG_TARGET,
-                        "presenter: present-clock headroom raised {} → {} ns: {} runs of late frames \
-                         among the last {} counted; the third-slowest of the last two seconds \
-                         finished {} ns after its tick",
-                        raise.from_ns,
-                        raise.to_ns,
-                        raise.late,
-                        raise.window,
-                        raise.slowest_ns,
-                    );
-                }
-                if let Some(drift) = drift {
-                    log::info!(
-                        target: LOG_TARGET,
-                        "presenter: present-clock headroom drifting down: {} ns, need {} ns",
-                        drift.headroom_ns,
-                        drift.needed_ns,
+                        "presenter: present-clock headroom {} ns: the {}th percentile of {} frames \
+                         since the clock started, plus {} ns",
+                        report.headroom_ns,
+                        NEED_PERCENTILE,
+                        report.frames,
+                        NEED_MARGIN_NS,
                     );
                 }
             },
