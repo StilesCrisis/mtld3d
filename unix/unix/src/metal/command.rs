@@ -846,8 +846,12 @@ pub fn encode_present(
     // `0.0` means free-run (D3DPRESENT_INTERVAL_IMMEDIATE): drop the
     // throttle.
     let drawable_obj = ProtocolObject::from_ref(drawable);
+    // A display-synced layer with no frame cap is paced by the
+    // display alone: the present still waits for it (it is paced),
+    // but carries no minimum duration to slip a refresh by.
     let min_duration = attachment.map_or(0.0, |att| att.min_present_duration_sec());
-    if min_duration > 0.0 {
+    let display_paced = attachment.is_some_and(|att| att.display_paces_presents());
+    if min_duration > 0.0 && !display_paced {
         cmd_buf.presentDrawable_afterMinimumDuration(drawable_obj, min_duration);
     } else {
         cmd_buf.presentDrawable(drawable_obj);

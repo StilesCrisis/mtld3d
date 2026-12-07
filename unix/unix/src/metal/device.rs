@@ -16,9 +16,10 @@ use objc2_metal::{
 };
 
 use super::{
+    detach_metal_layer,
     handle::{IntoRetained, ReleaseRetain},
-    macdrv::{detach_metal_layer, retire_metal_view},
     record::DeviceRecord,
+    retire_metal_view,
 };
 use crate::LOG_TARGET;
 
