@@ -125,9 +125,7 @@ targets `x86-64-v2`.
 `WINE_INSTALL_DIR` when that is set, a game's Wine tree, which has to be an
 arm64 Wine too; a `WINE_INSTALL_DIR` naming `WINE_SDK` itself is written
 once. `d3d9.dll` gets Wine's builtin signature there, so it replaces Wine's
-own d3d9 for that tree. The i686 build's `d3d8.dll` goes beside it, also
-signed, into the mtld3d subtree alone: Wine's own `d3d8.dll` keeps the
-default directory, so only a process that loads mtld3d's `d3d9.dll` finds it. The build goes into the Wine's mtld3d subtree
+own d3d9 for that tree. The build goes into the Wine's mtld3d subtree
 (`lib/wine/d3d9/mtld3d`), with markers in the default directories.
 
 The i686 build's `d3d8.dll` goes into that subtree only with
@@ -233,7 +231,7 @@ into its own `CAMetalLayer` ([`include/d3d9metal.h`](../include/d3d9metal.h),
 [`ARCHITECTURE.md`](ARCHITECTURE.md#the-host-table-build)).
 `MTLD3D_NATIVE_HOST=1` beside `MTLD3D_NATIVE_D3D=1` sets the unix side's
 `cfg(native_host)`. Its export gate adds the `d3d9metal_*` entry points the
-header declares to the three above (`NATIVE_HOST_EXPORTS`), and its install
+header declares to the four above (`NATIVE_HOST_EXPORTS`), and its install
 name is `@rpath/libd3d9metal.dylib`. `make clippy-native-host` lints it.
 Neither native build runs Wine or links a PE, so a make that names only
 `native-d3d`, `native-host` or their clippy targets needs no `WINE_SDK`: a host

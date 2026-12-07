@@ -2,7 +2,7 @@
 //!
 //! The native build adds a metal subview to the `NSView` the application hands
 //! over and follows its window and screen through `AppKit` (`macdrv`). A
-//! host-table build (`cfg(native_host)`, `docs/NATIVE_HOST.md`) is for a host
+//! host-table build (`cfg(native_host)`, `include/d3d9metal.h`) is for a host
 //! whose window handles are its own: the host's `metal_layer` callback
 //! (`mtld3d_core::native_host`) answers the layer behind a handle, and the
 //! host owns everything about the window. This module replaces `macdrv`'s

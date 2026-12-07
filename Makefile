@@ -2481,7 +2481,8 @@ done ; \
 endef
 
 # The host-table build: the native build for a host whose windows are handles
-# of its own (docs/NATIVE_HOST.md). `native-d3d` with `MTLD3D_NATIVE_HOST=1`,
+# of its own (include/d3d9metal.h, docs/ARCHITECTURE.md "The host-table
+# build"). `native-d3d` with `MTLD3D_NATIVE_HOST=1`,
 # which presents into the layers the host's table answers
 # (`unix/unix/src/metal/host_layer.rs`), into its own target dir, linked as
 # `libd3d9metal.dylib` with the host table's exports beside the native ones.

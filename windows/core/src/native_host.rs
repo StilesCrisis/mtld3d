@@ -5,7 +5,7 @@
 //! its own rather than `NSView`s, and its display modes. What the native build
 //! reads from `AppKit`, the host provides here through one table of callbacks,
 //! installed once by `d3d9metal_init` before the first `Direct3DCreate9`
-//! (`docs/NATIVE_HOST.md`):
+//! (`include/d3d9metal.h`):
 //!
 //! - the `CAMetalLayer` behind a window handle, and the window's size;
 //! - a notification around every wait the layer makes on the caller's thread;
