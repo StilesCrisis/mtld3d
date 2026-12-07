@@ -1041,6 +1041,19 @@ pub fn encode_present_into(
         );
         clear_drawable(cmd_buf, drawable_texture);
     }
+    // The host's overlay, at the drawable's own resolution, over the frame
+    // as the screen shows it (`mtld3d_shared::host_overlay`): on the
+    // drawable, or on the clock's texture the show thread copies onto it.
+    if let Some((draw, user)) = mtld3d_shared::host_overlay::get() {
+        let command_buffer = core::ptr::from_ref(cmd_buf).cast_mut().cast::<c_void>();
+        let texture = core::ptr::from_ref(drawable_texture)
+            .cast_mut()
+            .cast::<c_void>();
+        // SAFETY: `d3d9metal_set_overlay`'s contract: the callback stays
+        // callable from the presenter thread while installed, and it gets
+        // the live command buffer and the texture this present is shown from.
+        unsafe { draw(user, command_buffer, texture) };
+    }
 }
 
 /// The rect of `drawable` the frame fills between `att`'s letterbox bars, `None` for all of it.
