@@ -4624,7 +4624,7 @@ impl DeviceInner {
         }
         if let Some(host_clock) = mtld3d_core::native_host::host_clock_for_call() {
             if host_clock != self.host_clock {
-                self.present_clock = None;
+                self.end_clock();
             }
             self.host_clock = host_clock;
         }
