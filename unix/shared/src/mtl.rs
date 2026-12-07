@@ -892,6 +892,27 @@ impl SoftwareCursorPolicy {
     }
 }
 
+/// How present enlarges a back buffer smaller than the drawable: `present.upscale`.
+///
+/// Crosses PE→Unix on `CreateCommandQueueParams` and stays with the queue for
+/// its lifetime. It only decides an enlargement; a present at matching extents
+/// is an exact copy and a minification a bilinear one under either.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, FromRepr)]
+pub enum PresentUpscale {
+    /// `MetalFX`'s spatial scaler, an edge-aware enlargement (`metalfx`).
+    ///
+    /// A bilinear stretch on a GPU without `MetalFX`.
+    MetalFx = 0,
+    /// Sharp bilinear (`sharp`): each texel blown up by the whole part of the ratio, then bilinear.
+    ///
+    /// The frame is sampled as if enlarged by nearest neighbour to the largest
+    /// whole multiple that fits, then filtered bilinearly down to the drawable,
+    /// so each texel keeps a flat centre and only its edges blend. At a ratio
+    /// under 2 in an axis it is a plain bilinear stretch in that axis.
+    Sharp = 1,
+}
+
 /// Entries each cursor cache keeps, on both sides of the boundary.
 ///
 /// The PE side's uploaded set mirrors the unix side's sprite store, and the

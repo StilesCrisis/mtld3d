@@ -177,9 +177,10 @@ fn present_sync_param_layouts_match_wow64() {
 fn create_command_queue_layout_matches_wow64() {
     use super::CreateCommandQueueParams;
     // 8 device_handle + 8 record_handle + 4 min_linear_texture_align
-    // + 4 pad0 + 8 gate_file_ptr + 4 gate_file_len + 4 present_debug = 40
+    // + 4 pad0 + 8 gate_file_ptr + 4 gate_file_len + 4 present_debug
+    // + 4 present_upscale + 4 pad1 = 48
     assert_eq!(core::mem::align_of::<CreateCommandQueueParams>(), 8);
-    assert_eq!(core::mem::size_of::<CreateCommandQueueParams>(), 40);
+    assert_eq!(core::mem::size_of::<CreateCommandQueueParams>(), 48);
     assert_eq!(
         core::mem::offset_of!(CreateCommandQueueParams, gate_file_ptr),
         24
@@ -187,6 +188,10 @@ fn create_command_queue_layout_matches_wow64() {
     assert_eq!(
         core::mem::offset_of!(CreateCommandQueueParams, present_debug),
         36
+    );
+    assert_eq!(
+        core::mem::offset_of!(CreateCommandQueueParams, present_upscale),
+        40
     );
 }
 

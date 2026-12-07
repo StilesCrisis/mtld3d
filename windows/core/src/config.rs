@@ -9,7 +9,7 @@
 use log::info;
 use mtld3d_shared::{
     log_once_warn,
-    mtl::{ColorSpacePolicy, SoftwareCursorPolicy},
+    mtl::{ColorSpacePolicy, PresentUpscale, SoftwareCursorPolicy},
 };
 
 use crate::app_profile::AppProfile;
@@ -263,12 +263,20 @@ pub struct Mtld3dConfig {
     /// whose frame times vary. Default: `auto`. File key:
     /// `present.maxFrameLatency`.
     pub present_max_frame_latency: u32,
+    /// How present enlarges a back buffer smaller than the drawable.
+    ///
+    /// [`PresentUpscale::MetalFx`] (the default) runs `MetalFX`'s spatial
+    /// scaler; [`PresentUpscale::Sharp`] samples each texel as a block of the
+    /// whole part of the ratio and blends only its edges. File key:
+    /// `present.upscale` (`metalfx` or `sharp`).
+    pub present_upscale: PresentUpscale,
     /// Render resolution as a percentage of the reported back buffer, `MetalFX`-upscaled.
     ///
     /// `100` (the default) renders at the size the game sees, which is an
     /// exact identity: every derived rect is unscaled and present stays a 1:1
     /// copy. Below 100 the scene rasterizes on a smaller grid and `MetalFX`
-    /// upscales it on present, trading pixels for frame rate. Stored as a
+    /// upscales it on present (the sharp pass under `present.upscale =
+    /// sharp`), trading pixels for frame rate. Stored as a
     /// percentage rather than a float so the arithmetic is integer-only and
     /// the struct keeps its `Eq`; the file key is written as a float. File
     /// key: `render.scale` (e.g. `0.75`), accepted range `(0, 1.0]`.
@@ -403,6 +411,7 @@ impl Default for Mtld3dConfig {
             pagebox_pool_cap_bytes: DEFAULT_PAGEBOX_POOL_CAP_BYTES,
             present_max_fps: 0,
             present_max_frame_latency: 0,
+            present_upscale: PresentUpscale::MetalFx,
             render_scale_percent: 100,
             render_lod_bias: true,
             render_panel_fit: true,
@@ -583,6 +592,11 @@ pub fn log_options(cfg: &Mtld3dConfig) {
     );
     info!(
         target: crate::LOG_TARGET,
+        "config: present.upscale = {}",
+        present_upscale_label(cfg.present_upscale)
+    );
+    info!(
+        target: crate::LOG_TARGET,
         "config: render.scale = {}",
         f64::from(cfg.render_scale_percent) / 100.0
     );
@@ -624,6 +638,13 @@ fn cursor_scale_label(s: CursorScale) -> String {
     match s {
         CursorScale::Auto => "auto".to_owned(),
         CursorScale::Fixed(n) => n.to_string(),
+    }
+}
+
+const fn present_upscale_label(u: PresentUpscale) -> &'static str {
+    match u {
+        PresentUpscale::MetalFx => "metalfx",
+        PresentUpscale::Sharp => "sharp",
     }
 }
 
@@ -675,6 +696,7 @@ fn apply(cfg: &mut Mtld3dConfig, source: &str, key: &str, value: &str) {
         "present.maxFrameLatency" => {
             assign_frame_latency(source, value, &mut cfg.present_max_frame_latency);
         }
+        "present.upscale" => assign_present_upscale(source, value, &mut cfg.present_upscale),
         "render.scale" => assign_render_scale(source, value, &mut cfg.render_scale_percent),
         "render.lodBias" => assign_bool(source, key, value, &mut cfg.render_lod_bias),
         "render.panelFit" => assign_bool(source, key, value, &mut cfg.render_panel_fit),
@@ -701,6 +723,18 @@ fn assign_cursor_scale(source: &str, value: &str, slot: &mut CursorScale) {
             target: crate::LOG_TARGET,
             "{source}: 'cursor.scale = {value}' is not 'auto' or a positive integer → kept {kept}",
             kept = cursor_scale_label(*slot)
+        ),
+    }
+}
+
+fn assign_present_upscale(source: &str, value: &str, slot: &mut PresentUpscale) {
+    match value.to_ascii_lowercase().as_str() {
+        "metalfx" => *slot = PresentUpscale::MetalFx,
+        "sharp" => *slot = PresentUpscale::Sharp,
+        other => log_once_warn!(
+            target: crate::LOG_TARGET,
+            "{source}: 'present.upscale = {other}' is not metalfx or sharp → kept {kept}",
+            kept = present_upscale_label(*slot)
         ),
     }
 }
