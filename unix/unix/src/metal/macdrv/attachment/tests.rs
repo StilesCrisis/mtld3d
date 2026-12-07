@@ -27,6 +27,10 @@
 //! next displayed one. And they pin that a record following its view into
 //! another window takes that window's occlusion in place of the old one's,
 //! and that a view in no window clears both the window and the occlusion.
+//! And they pin the present statistics a shown present
+//! publishes: the refresh count advances by the refreshes that passed, a
+//! late or stale handler is ignored, and nothing is published once the
+//! record is gone.
 
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::{
@@ -34,6 +38,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use mtld3d_core::present_stats::{PresentStats, PresentStatsSink};
 use mtld3d_shared::{
     mtl::{ClientSurfaceRequest, ColorSpacePolicy},
     render_size::ScreenSizes,
@@ -41,10 +46,10 @@ use mtld3d_shared::{
 
 use super::{
     AttachFlags, AttachLatches, Attachment, HEADROOM_REFRESH_PRESENTS, NewestSurface,
-    UNDISPLAYED_PACED_LIMIT, find, find_by_layer, live, next_unshown_release,
-    publish_backing_scale, publish_screen_sizes, register, request_client_surface,
-    request_cursor_kick_all, retain_newest_surface_on, test_address_block, undisplayed_run_edge,
-    unregister,
+    UNDISPLAYED_PACED_LIMIT, all_on_layer, find, find_by_layer, live, next_unshown_release,
+    publish_backing_scale, publish_screen_sizes, publish_shown_present, refreshes_between,
+    register, request_client_surface, request_cursor_kick_all, retain_newest_surface_on,
+    test_address_block, undisplayed_run_edge, unregister,
 };
 use crate::metal::{
     command::PresentGeometry,
@@ -76,6 +81,7 @@ fn latches(
         cursor_kick_sink,
         client_surface_request_sink: 0,
         screen_sizes_sink: 0,
+        present_stats_sink: 0,
         client_surface: 0,
     }
 }
@@ -202,6 +208,40 @@ fn lookup_by_layer_finds_its_own_record() {
 }
 
 #[test]
+fn lookup_by_a_shared_layer_finds_the_newest_record() {
+    // A native host's two devices on one window: two views, one layer.
+    let older_view = test_address_block();
+    let newer_view = older_view + 0x1000;
+    let layer = older_view + 0x100;
+
+    let older = register(older_view, layer, &latches(AttachFlags::empty(), 1, None));
+    // `attached_at` orders the records; make the two instants distinct.
+    std::thread::sleep(Duration::from_millis(2));
+    let newer = register(newer_view, layer, &latches(AttachFlags::empty(), 1, None));
+    assert!(is_same(&find_by_layer(layer).expect("newest"), &newer));
+    assert!(is_same(&find(older_view).expect("older by view"), &older));
+    let on_layer = all_on_layer(layer);
+    assert_eq!(on_layer.len(), 2, "both records share the layer");
+    assert!(on_layer.iter().any(|att| is_same(att, &older)));
+    assert!(on_layer.iter().any(|att| is_same(att, &newer)));
+    assert!(
+        all_on_layer(layer + 8).is_empty(),
+        "an unattached layer has none"
+    );
+
+    unregister(newer_view);
+    assert!(is_same(
+        &find_by_layer(layer).expect("the older record survives"),
+        &older
+    ));
+    unregister(older_view);
+    assert!(
+        find_by_layer(layer).is_none(),
+        "no record is left on the layer"
+    );
+}
+
+#[test]
 fn each_record_seeds_its_own_defaults() {
     let view = test_address_block();
 
@@ -223,6 +263,7 @@ fn each_record_seeds_its_own_defaults() {
             cursor_kick_sink: 0,
             client_surface_request_sink: 0,
             screen_sizes_sink: 0,
+            present_stats_sink: 0,
             client_surface: 0,
         },
     );
@@ -1055,5 +1096,136 @@ fn a_record_without_a_request_word_asks_nothing() {
         true,
         None
     ));
+    unregister(view);
+}
+
+/// The refreshes between two shown presents: the gap over the period, rounded, never under one.
+#[test]
+fn refreshes_between_rounds_the_gap_to_whole_refreshes() {
+    let period = 1.0 / 120.0;
+    assert_eq!(
+        refreshes_between(10.0, 10.0 + period, period),
+        1,
+        "the next refresh"
+    );
+    assert_eq!(
+        refreshes_between(10.0, 2.0_f64.mul_add(period, 10.0), period),
+        2,
+        "one refresh missed"
+    );
+    assert_eq!(
+        refreshes_between(10.0, 1.4_f64.mul_add(period, 10.0), period),
+        1,
+        "jitter rounds to the nearest refresh"
+    );
+    assert_eq!(
+        refreshes_between(10.0, 0.2_f64.mul_add(period, 10.0), period),
+        1,
+        "never two shown presents on one refresh"
+    );
+    assert_eq!(
+        refreshes_between(10.0, 99.0, 0.0),
+        1,
+        "an unknown period counts one"
+    );
+}
+
+/// A shown present publishes its number and the refresh count; the count follows the display.
+#[test]
+fn a_shown_present_publishes_the_refresh_it_went_out_on() {
+    let view = test_address_block();
+    let sink = PresentStatsSink::new();
+    let att = register(
+        view,
+        view + 8,
+        &AttachLatches {
+            present_stats_sink: core::ptr::from_ref(&sink) as usize,
+            ..latches(AttachFlags::empty(), 1, None)
+        },
+    );
+    let period = 1.0 / 120.0;
+    att.set_refresh_period(period);
+    assert_eq!(
+        (att.take_present(), att.take_present()),
+        (1, 2),
+        "presents number from 1"
+    );
+
+    publish_shown_present(&att, 1, 100.0);
+    assert_eq!(
+        sink.read(),
+        PresentStats {
+            present_count: 1,
+            refresh_count: 1,
+            sync_qpc: 0,
+        },
+        "the first shown present starts the count; Wine has no clock to give"
+    );
+    publish_shown_present(&att, 2, 2.0_f64.mul_add(period, 100.0));
+    assert_eq!(
+        (sink.read().present_count, sink.read().refresh_count),
+        (2, 3),
+        "shown one refresh late: the refresh count moves one further"
+    );
+    publish_shown_present(&att, 1, 100.0 + period);
+    assert_eq!(
+        sink.read().present_count,
+        2,
+        "a handler older than the last publication is ignored"
+    );
+
+    unregister(view);
+    publish_shown_present(&att, 3, 3.0_f64.mul_add(period, 100.0));
+    assert_eq!(
+        sink.read().present_count,
+        2,
+        "nothing is published once the record is gone"
+    );
+}
+
+/// The display alone paces a window's presents only when its layer is display-synced and uncapped.
+#[test]
+fn only_an_uncapped_display_synced_layer_is_paced_by_the_display_alone() {
+    let view = test_address_block();
+    let att = register(view, view + 8, &latches(AttachFlags::empty(), 1, None));
+    att.set_pacing_bits(pack_pacing(&PresentPacing {
+        vsync_requested: true,
+        max_fps: 0,
+        mode_hz: 0,
+    }));
+    assert!(
+        !att.display_paces_presents(),
+        "the Wine build leaves display sync off"
+    );
+    att.set_display_synced(true);
+    assert!(
+        att.display_paces_presents(),
+        "vsync with display sync and no cap"
+    );
+    att.set_pacing_bits(pack_pacing(&PresentPacing {
+        vsync_requested: true,
+        max_fps: 60,
+        mode_hz: 0,
+    }));
+    assert!(
+        !att.display_paces_presents(),
+        "a frame cap keeps its minimum duration"
+    );
+    att.set_refresh_period(1.0 / 120.0);
+    att.set_pacing_bits(pack_pacing(&PresentPacing {
+        vsync_requested: true,
+        max_fps: 0,
+        mode_hz: 60,
+    }));
+    att.set_min_present_duration(1.0 / 60.0);
+    assert!(
+        !att.display_paces_presents(),
+        "a mode rate the display shows every second refresh of keeps its minimum duration"
+    );
+    att.set_min_present_duration(1.0 / 120.0);
+    assert!(
+        att.display_paces_presents(),
+        "a mode rate the display is no multiple of paces at the display's rate"
+    );
     unregister(view);
 }
