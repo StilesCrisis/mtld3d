@@ -237,6 +237,19 @@ pub fn device_clock(
     rate_period.times(interval_divisor(pp.presentation_interval))
 }
 
+/// The clock of a game-fullscreen device under a host's rate, whatever windowed the device.
+///
+/// A host that shows a fullscreen game in a window of its own names the rate
+/// (`d3d9metal_set_present_clock`). The interval is read as
+/// [`device_clock`] reads it.
+#[must_use]
+pub fn host_device_clock(period: ClockPeriod, pp: &D3DPRESENT_PARAMETERS) -> Option<ClockPeriod> {
+    if display_sync_for(pp.presentation_interval) == DisplaySync::Off {
+        return None;
+    }
+    period.times(interval_divisor(pp.presentation_interval))
+}
+
 /// Whether a `Reset` from `previous` to `next` begins the clock again.
 ///
 /// A change of the display mode (its size or rate), of windowed or

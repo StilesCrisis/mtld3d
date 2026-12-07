@@ -633,6 +633,12 @@ pub struct DeviceInner {
     /// `Present` starts the clock again as a mode change starts a real
     /// display's refreshes over.
     present_clock: Option<mtld3d_core::present_clock::TickClock>,
+    /// The rate a host set for this game-fullscreen device (`d3d9metal_set_present_clock`).
+    ///
+    /// Taken when the device is created and at each `Reset`; it paces the
+    /// device whatever windowed the host made it and whatever `present.clock`
+    /// says of the rate.
+    host_clock: Option<mtld3d_core::present_clock::ClockPeriod>,
     /// Whether the frame being recorded waited on a blocking flush or upload.
     ///
     /// Set by [`Self::hurry_presentation`], which every such wait calls first,
@@ -2476,6 +2482,14 @@ impl DeviceInner {
         let (mut frame, seq) = self.stamp_and_swap(new_frame, false);
         frame.present_texture = texture;
         let tick = self.take_clock_tick();
+        // A host's clock (`d3d9metal_set_present_clock`) learns which tick
+        // this `Present` returned on, to find its frame among the records of
+        // what the display did with it.
+        mtld3d_core::native_host::note_present_tick(
+            tick.as_ref()
+                .filter(|_| self.host_clock.is_some())
+                .map_or(0, |(tick, _)| tick.tick_ns),
+        );
         if let Some((tick, period)) = &tick {
             let mut flags = ScheduleFlags::empty();
             flags.set(ScheduleFlags::RESTART, tick.first);
@@ -2568,10 +2582,16 @@ impl DeviceInner {
         mtld3d_core::present_clock::Tick,
         mtld3d_core::present_clock::ClockPeriod,
     )> {
-        let Some(period) = mtld3d_core::present_clock::device_clock(
-            self.config().present_clock,
-            &self.present_params,
-        ) else {
+        let period = match self.host_clock {
+            Some(period) => {
+                mtld3d_core::present_clock::host_device_clock(period, &self.present_params)
+            }
+            None => mtld3d_core::present_clock::device_clock(
+                self.config().present_clock,
+                &self.present_params,
+            ),
+        };
+        let Some(period) = period else {
             self.present_clock = None;
             return None;
         };
@@ -3981,6 +4001,7 @@ impl Direct3DDevice9 {
                 info.config.present_max_frame_latency,
             ),
             present_clock: None,
+            host_clock: mtld3d_core::native_host::host_clock_for_call().flatten(),
             stalled_since_present: AtomicBool::new(false),
             backbuffer_width: info.backbuffer_width,
             backbuffer_height: info.backbuffer_height,
@@ -4507,6 +4528,12 @@ impl DeviceInner {
         let was_fullscreen = self.is_fullscreen();
         if mtld3d_core::present_clock::restarts(&self.present_params, &pp) {
             self.present_clock = None;
+        }
+        if let Some(host_clock) = mtld3d_core::native_host::host_clock_for_call() {
+            if host_clock != self.host_clock {
+                self.present_clock = None;
+            }
+            self.host_clock = host_clock;
         }
         self.present_params = pp;
         // A gamma ramp only applies fullscreen. A mode change keeps the layer,

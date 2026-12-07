@@ -151,6 +151,48 @@ pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
     D3D9METAL_OK
 }
 
+/// `d3d9metal_set_present_clock`: the rate a game-fullscreen device's present clock runs at.
+///
+/// `num / den` nanoseconds a tick; `0, 0` for none. A device created or reset
+/// after it takes it ([`mtld3d_core::native_host::set_host_clock`]).
+#[unsafe(export_name = "d3d9metal_set_present_clock")]
+pub extern "C" fn d3d9metal_set_present_clock(num: u64, den: u64) {
+    mtld3d_core::native_host::set_host_clock(num, den);
+}
+
+/// `d3d9metal_present_tick`: the tick the calling thread's last `Present` returned on.
+///
+/// Host-clock nanoseconds (`mach_absolute_time`'s base); 0 when that
+/// `Present` had none ([`mtld3d_core::native_host::present_tick`]).
+#[must_use]
+#[unsafe(export_name = "d3d9metal_present_tick")]
+pub extern "C" fn d3d9metal_present_tick() -> u64 {
+    mtld3d_core::native_host::present_tick()
+}
+
+/// `d3d9metal_take_presented`: what the display did with the frames a present clock paced.
+///
+/// Moves up to `cap` records, oldest first, into `out` and returns how many:
+/// each frame's tick, when it was to be shown, and its `presentedTime`, 0
+/// when it was not shown (`mtld3d_shared::host_shown`).
+///
+/// # Safety
+///
+/// `out` must be null or valid for `cap` writes of `D3D9MetalShown`.
+#[unsafe(export_name = "d3d9metal_take_presented")]
+pub unsafe extern "C" fn d3d9metal_take_presented(
+    out: *mut mtld3d_shared::host_shown::Shown,
+    cap: u32,
+) -> u32 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let cap = usize::try_from(cap).expect("a u32 fits a 64-bit usize");
+    // SAFETY: the caller guarantees `out` holds `cap` records.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    u32::try_from(mtld3d_shared::host_shown::take(out)).expect("at most cap records")
+}
+
 /// `d3d9metal_set_overlay`: the host draws over each presented frame at the drawable's resolution.
 ///
 /// `draw(user, command_buffer, texture)` runs on the presenter thread for every

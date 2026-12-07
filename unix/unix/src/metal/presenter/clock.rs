@@ -74,13 +74,15 @@ use crate::{
     },
 };
 
-/// When a clocked frame is shown, and the period of the clock that named it.
+/// When a clocked frame is shown, its tick, and the period of the clock that named it.
 ///
-/// `at_ns` is on the host clock, handed to `presentDrawable atTime:`; both
-/// 0 for a frame no present clock paces.
+/// `at_ns` and `tick` are on the host clock, `at_ns` handed to
+/// `presentDrawable atTime:`; all 0 for a frame no present clock paces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockSchedule {
     pub at_ns: u64,
+    /// The tick its `Present` returned on, host-clock nanoseconds.
+    pub tick: u64,
     pub period_ns: u64,
 }
 
@@ -88,6 +90,7 @@ impl ClockSchedule {
     /// No present clock: the frame is presented as soon as it is finished.
     pub const NONE: Self = Self {
         at_ns: 0,
+        tick: 0,
         period_ns: 0,
     };
 
@@ -272,6 +275,7 @@ impl ClockPresent {
         self.learn_from(cmd_buf, wire, at_ns, cap);
         ClockSchedule {
             at_ns,
+            tick: wire.tick_ns,
             period_ns: wire.period_ns,
         }
     }
@@ -500,6 +504,8 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
             break;
         }
         let older = inner.pending.pop_front().expect("more than one is waiting");
+        #[cfg(native_host)]
+        note_for_host(older.schedule, 0.0);
         drop_packet(&mut inner, older);
     }
     let Some(front) = inner.pending.front() else {
@@ -509,6 +515,8 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
     let schedule = front.schedule;
     if schedule.clocked() && unshowable(clock, schedule, now_ns, attachment.as_deref()) {
         mtld3d_shared::crumb!("clock:surplus", seq);
+        #[cfg(native_host)]
+        note_for_host(schedule, 0.0);
         pop_and_drop(&mut inner, state);
         return true;
     }
@@ -548,6 +556,8 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
         },
     );
     cb.encodeSignalEvent_value(&clock.shown, seq);
+    #[cfg(native_host)]
+    note_for_host_when_shown(&drawable, schedule);
     if let Some(slot) = inner.slots[index].as_mut() {
         slot.shown = seq;
     }
@@ -602,6 +612,42 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
     state.submit_cv.notify_all();
     drop(packet);
     true
+}
+
+/// Record, for a host, what the display did with a clocked frame (`mtld3d_shared::host_shown`).
+///
+/// `presented_s` is its `presentedTime`, 0 when it was not shown. Only the
+/// host-table build records: no other build has a host to take the records.
+#[cfg(native_host)]
+fn note_for_host(schedule: ClockSchedule, presented_s: f64) {
+    if schedule.clocked() {
+        mtld3d_shared::host_shown::note(mtld3d_shared::host_shown::Shown {
+            tick_ns: schedule.tick,
+            present_at_ns: schedule.at_ns,
+            presented_s,
+        });
+    }
+}
+
+/// Record, for a host, when the display shows `drawable`'s clocked frame, or that it did not.
+#[cfg(native_host)]
+fn note_for_host_when_shown(
+    drawable: &ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
+    schedule: ClockSchedule,
+) {
+    use objc2_metal::MTLDrawable as _;
+    if schedule.clocked() {
+        let handler = RcBlock::new(
+            move |drawable: core::ptr::NonNull<ProtocolObject<dyn objc2_metal::MTLDrawable>>| {
+                // SAFETY: Metal invokes the block with the presented drawable;
+                // the pointer is valid for the handler's duration.
+                note_for_host(schedule, unsafe { drawable.as_ref() }.presentedTime());
+            },
+        );
+        // SAFETY: objc2 typed binding; Metal copies (retains) the block on
+        // registration, so the local `handler` may drop when this returns.
+        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
+    }
 }
 
 /// The display's refresh period under the window, in nanoseconds (0: unknown).

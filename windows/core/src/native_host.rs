@@ -330,6 +330,84 @@ pub unsafe fn set_present_params_hook(hook: Option<PresentParamsHookFn>, user: *
         hook.map(|hook| (hook, user as usize));
 }
 
+/// The present clock's period a host set, `num / den` ns; `(0, 0)` while it sets none.
+///
+/// A static on the process-wide argument, as [`HOST`]: one process has one
+/// host application, whose rate applies to every device the game makes
+/// fullscreen through it.
+static HOST_CLOCK: std::sync::Mutex<(u64, u64)> = std::sync::Mutex::new((0, 0));
+
+/// Set the host's present-clock period, `num / den` ns; `(0, 0)` for none.
+pub fn set_host_clock(num: u64, den: u64) {
+    *HOST_CLOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = (num, den);
+}
+
+fn host_clock() -> Option<crate::present_clock::ClockPeriod> {
+    let (num, den) = *HOST_CLOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::present_clock::ClockPeriod::from_ns(num, den)
+}
+
+/// The host clock a present-parameters call carries to the device it makes or resets.
+#[derive(Clone, Copy)]
+enum CallHostClock {
+    /// No such call is running on the thread: a device keeps the clock it has.
+    Outside,
+    /// The call's host clock.
+    ///
+    /// `None` when the game asked for a windowed device, or the host set no
+    /// clock.
+    Inside(Option<crate::present_clock::ClockPeriod>),
+}
+
+std::thread_local! {
+    /// The host clock of the present-parameters call running on this thread.
+    ///
+    /// A thread-local on the call-scoped argument: it lives only for the call
+    /// [`around_present_params`] wraps, which runs on this thread, and carries
+    /// to the device that call makes or resets what the game asked for before
+    /// the host changed its parameters.
+    static CALL_HOST_CLOCK: core::cell::Cell<CallHostClock> =
+        const { core::cell::Cell::new(CallHostClock::Outside) };
+}
+
+/// The host clock for the device the running present-parameters call makes or resets.
+///
+/// `None` outside such a call, where a device keeps the clock it has;
+/// `Some(None)` when the game asked for a windowed device, or the host set
+/// no clock.
+#[must_use]
+pub fn host_clock_for_call() -> Option<Option<crate::present_clock::ClockPeriod>> {
+    match CALL_HOST_CLOCK.with(core::cell::Cell::get) {
+        CallHostClock::Outside => None,
+        CallHostClock::Inside(clock) => Some(clock),
+    }
+}
+
+std::thread_local! {
+    /// The tick the calling thread's last `Present` returned on under the host's clock; 0 for none.
+    ///
+    /// A thread-local on the call-scoped argument: `d3d9metal_present_tick`
+    /// answers for the `Present` its caller just made, on the same thread,
+    /// so the host can find that frame in what `d3d9metal_take_presented`
+    /// hands back later.
+    static PRESENT_TICK: core::cell::Cell<u64> = const { core::cell::Cell::new(0) };
+}
+
+/// Note the tick the calling thread's `Present` returns on under the host's clock (0: none).
+pub fn note_present_tick(tick_ns: u64) {
+    PRESENT_TICK.with(|cell| cell.set(tick_ns));
+}
+
+/// The tick the calling thread's last `Present` returned on under the host's clock; 0 for none.
+#[must_use]
+pub fn present_tick() -> u64 {
+    PRESENT_TICK.with(core::cell::Cell::get)
+}
+
 /// What a present-parameters call hands the hook.
 pub struct PresentParamsSite {
     pub kind: PresentParamsCall,
@@ -360,6 +438,10 @@ pub fn around_present_params(
     let Some((hook, user)) = installed.filter(|_| !site.pp9.is_null()) else {
         return call(site.mode.unwrap_or(core::ptr::null_mut()));
     };
+    // What the game asked for, before the hook may make it windowed.
+    // SAFETY: `pp9` is the caller's live, non-null parameters.
+    let game_fullscreen = !matches!(site.kind, PresentParamsCall::CreateAdditionalSwapChain)
+        && unsafe { (*site.pp9.cast::<mtld3d_types::D3DPRESENT_PARAMETERS>()).windowed } == 0;
     let user = user as *mut c_void;
     let focus = focus();
     let kind = site.kind as i32;
@@ -375,7 +457,14 @@ pub fn around_present_params(
     // with `user`; `pp9` is the caller's live parameters and `slot` null or a
     // live local.
     unsafe { hook(user, kind, site.device, site.pp9, focus, slot, 0) };
+    // The host sets its clock from the hook, so it is read after it.
+    CALL_HOST_CLOCK.with(|cell| {
+        cell.set(CallHostClock::Inside(
+            host_clock().filter(|_| game_fullscreen),
+        ));
+    });
     let hr = call(mode);
+    CALL_HOST_CLOCK.with(|cell| cell.set(CallHostClock::Outside));
     // SAFETY: as above.
     unsafe { hook(user, kind, site.device, site.pp9, focus, slot, 1) };
     hr
