@@ -132,7 +132,14 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   that leaves room for the frame's GPU work. A divided interval returns on
   every second,
   third or fourth tick, and a `Reset` that changes the mode, the interval or
-  windowed starts the clock again.
+  windowed starts the clock again. The clock's ticks are the device's
+  vertical blanks: `GetRasterStatus` reports a 20-line blank starting on
+  each tick and the mode's lines scanned over the rest of the period, an
+  extended device's `WaitForVBlank` returns on the next tick, and
+  `GetLastPresentCount` and `GetPresentStats` count its presents and ticks,
+  a present shown on the tick its `Present` returns on, the refresh count
+  carrying on through a `Reset` and `SyncQPCTime` on the performance
+  counter.
 - A maximum frame latency: `Present` returns only once the frame the
   device's latency counts back from has finished, so at most that many
   presented frames are outstanding: 3 by default, what an extended device's
@@ -183,7 +190,9 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   its display mode and its LUID through the extended calls. `ComposeRects`,
   `WaitForVBlank`,
   `CheckResourceResidency` and the GPU thread priority pair succeed without
-  doing anything, each logged once. `GetLastPresentCount` counts the
+  doing anything, each logged once; under a present clock `WaitForVBlank`,
+  `GetLastPresentCount` and `GetPresentStats` answer from its ticks instead
+  (above). Otherwise `GetLastPresentCount` counts the
   device's presents into its window, and `GetPresentStats` reports the last
   one the display showed: its number, the refresh it went out on (as both
   refresh counts) and, on a native host that gives a clock, that refresh's
