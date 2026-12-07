@@ -231,7 +231,7 @@ into its own `CAMetalLayer` ([`include/d3d9metal.h`](../include/d3d9metal.h),
 [`ARCHITECTURE.md`](ARCHITECTURE.md#the-host-table-build)).
 `MTLD3D_NATIVE_HOST=1` beside `MTLD3D_NATIVE_D3D=1` sets the unix side's
 `cfg(native_host)`. Its export gate adds the `d3d9metal_*` entry points the
-header declares to the four above (`NATIVE_HOST_EXPORTS`), and its install
+header declares to the three above (`NATIVE_HOST_EXPORTS`), and its install
 name is `@rpath/libd3d9metal.dylib`. `make clippy-native-host` lints it.
 Neither native build runs Wine or links a PE, so a make that names only
 `native-d3d`, `native-host` or their clippy targets needs no `WINE_SDK`: a host

@@ -112,6 +112,22 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   `TWO`, `THREE` and `FOUR` at the reported mode's refresh rate over two,
   three and four, and `IMMEDIATE` runs free. `present.maxFps` lowers any of
   them.
+- A present clock for fullscreen devices: under `present.clock = game`, or a
+  rate in hertz, a fullscreen device presenting on vertical blanks returns
+  from `Present` on a steady clock at its mode's refresh rate (or the rate
+  named), whatever the panel's rate, and each frame is shown at the time its
+  tick names with `presentDrawable:atTime:`, a fixed 6.25 ms after its tick
+  that leaves room for the frame's GPU work. A divided interval returns on
+  every second,
+  third or fourth tick, and a `Reset` that changes the mode, the interval or
+  windowed starts the clock again. The clock's ticks are the device's
+  vertical blanks: `GetRasterStatus` reports a 20-line blank starting on
+  each tick and the mode's lines scanned over the rest of the period, an
+  extended device's `WaitForVBlank` returns on the next tick, and
+  `GetLastPresentCount` and `GetPresentStats` count its presents and ticks,
+  a present shown on the tick its `Present` returns on, the refresh count
+  carrying on through a `Reset` and `SyncQPCTime` on the performance
+  counter.
 - A maximum frame latency: `Present` returns only once the frame the
   device's latency counts back from has finished, so at most that many
   presented frames are outstanding: 3 by default, what an extended device's
@@ -162,7 +178,9 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   its display mode and its LUID through the extended calls. `ComposeRects`,
   `WaitForVBlank`,
   `CheckResourceResidency` and the GPU thread priority pair succeed without
-  doing anything, each logged once. `GetLastPresentCount` counts the
+  doing anything, each logged once; under a present clock `WaitForVBlank`,
+  `GetLastPresentCount` and `GetPresentStats` answer from its ticks instead
+  (above). Otherwise `GetLastPresentCount` counts the
   device's presents into its window, and `GetPresentStats` reports the last
   one the display showed: its number, the refresh it went out on (as both
   refresh counts) and, on a native host that gives a clock, that refresh's
@@ -494,6 +512,10 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   has returned `D3D_OK`, so the refusal is logged and the texture samples as
   opaque black, where D3D9 answers the create with an out-of-memory error.
   No knob.
+- A fullscreen device's `Present` with vsync returns at the panel's refresh,
+  not at the refresh rate of the mode the game set, so a game that times
+  itself by its presents runs at the panel's rate. `present.clock`, `display`
+  by default; `game` returns at the rate the game's mode asked for.
 - `D3DRS_MULTISAMPLEANTIALIAS = FALSE` is ignored. No knob.
 - A `D3DSAMP_BORDERCOLOR` other than transparent black, opaque black or
   opaque white reads as opaque black under `D3DTADDRESS_BORDER`; D3D9

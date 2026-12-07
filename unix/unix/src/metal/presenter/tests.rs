@@ -30,7 +30,7 @@ fn packet(seq: u64, slot: Option<usize>) -> PresentPacket {
         slot,
         view: 0,
         mark: None,
-        present_at_ns: 0,
+        schedule: ClockSchedule::NONE,
         ready_at: Instant::now(),
     }
 }
@@ -68,7 +68,7 @@ fn state_with(inner: Inner) -> Arc<PresentState> {
         stalled: AtomicBool::new(false),
         present_occluded: false,
         frame_signal: Arc::new(FrameSignal::new()),
-        clock: None,
+        clock: OnceLock::new(),
     })
 }
 
@@ -105,13 +105,8 @@ fn a_record_keeps_the_queue_alive_for_its_thread() {
 /// `debug.presentOccluded` reaches the state the presenter reads, and nothing else sets it.
 #[test]
 fn present_occluded_comes_from_the_queue_flags_alone() {
-    assert!(
-        !PresentState::new(None, PresentDebugFlags::empty(), MetalHandle::NULL).present_occluded
-    );
-    assert!(
-        PresentState::new(None, PresentDebugFlags::PRESENT_OCCLUDED, MetalHandle::NULL)
-            .present_occluded
-    );
+    assert!(!PresentState::new(None, PresentDebugFlags::empty()).present_occluded);
+    assert!(PresentState::new(None, PresentDebugFlags::PRESENT_OCCLUDED).present_occluded);
 }
 
 /// A handle round-trips to its record, and only the destroying caller ends it.
@@ -259,7 +254,7 @@ fn slots_prefer_free_then_the_oldest_reader() {
     );
 }
 
-/// A slot read by the present of sequence `shown`, under the host's clock.
+/// A slot the clocked present of sequence `shown` read last.
 fn presented_slot(shown: u64) -> Slot {
     let mut slot = slot(0);
     slot.shown = shown;
@@ -305,27 +300,31 @@ fn the_clock_copy_takes_the_free_slot_presented_longest_ago() {
     );
 }
 
-/// The cabinet clock's period and a 60 Hz display's refresh, in nanoseconds.
-const CABINET_NS: u64 = 8_334_570;
+/// The period of a 119.98 Hz clock (a 285.5 MHz pixel clock over 2080 x 1144) and a 60 Hz refresh.
+const CLOCK_120_NS: u64 = 8_334_570;
 const REFRESH_60_NS: u64 = 16_666_667;
 
 #[test]
 fn only_a_display_slower_than_the_clock_has_surplus_frames() {
     assert_eq!(
-        clock::slow_present_ns(CABINET_NS, REFRESH_60_NS),
+        clock::slow_present_ns(CLOCK_120_NS, REFRESH_60_NS),
         Some(12_499_998)
     );
     assert_eq!(
-        clock::slow_present_ns(CABINET_NS, 8_333_333),
+        clock::slow_present_ns(CLOCK_120_NS, 8_333_333),
         None,
         "120 Hz"
     );
     assert_eq!(
         clock::slow_present_ns(REFRESH_60_NS, REFRESH_60_NS),
         None,
-        "a 60 Hz game on a 60 Hz display"
+        "a 60 Hz clock on a 60 Hz display"
     );
-    assert_eq!(clock::slow_present_ns(CABINET_NS, 0), None, "unknown rate");
+    assert_eq!(
+        clock::slow_present_ns(CLOCK_120_NS, 0),
+        None,
+        "unknown rate"
+    );
 }
 
 /// Which of the frames due at these microseconds are presented on a 60 Hz display.
@@ -343,9 +342,10 @@ fn presented(due_us: impl Iterator<Item = u64>) -> Vec<bool> {
         .collect()
 }
 
-/// The frames a captured half-speed rut began with.
+/// A burst after a stall is presented no faster than the display shows it.
 ///
-/// After a stall three drawables were free, so none waited and all were presented.
+/// After a stall every drawable is free, so no frame waits for another and
+/// none would give way: the display's refreshes decide which are shown.
 #[test]
 fn a_burst_after_a_stall_presents_no_more_than_the_display_shows() {
     let shown = presented([0, 49_930, 56_920, 63_720, 71_170, 96_530].into_iter());
@@ -385,41 +385,60 @@ fn surplus_is_nothing_without_a_last_frame_or_behind_a_later_one() {
 #[test]
 fn a_full_queue_drains_by_one_frame_a_second() {
     const MS: u64 = 1_000_000;
-    let slow = clock::slow_present_ns(CABINET_NS, REFRESH_60_NS).expect("a slower display");
-    // As in the captured rut: presents take a refresh, frames commit 8 ms past their time.
-    let rut = || clock::Drain {
+    let slow = clock::slow_present_ns(CLOCK_120_NS, REFRESH_60_NS).expect("a slower display");
+    // Presents take a refresh, and frames commit 8 ms past their time.
+    let full = || clock::Drain {
         now: 5_008 * MS,
         due: 5_000 * MS,
         last_present: 16_600_000,
         dropped_at: 0,
     };
-    let drains = |drain: &clock::Drain| clock::drains(drain, CABINET_NS, slow);
-    assert!(drains(&rut()));
+    let drains = |drain: &clock::Drain| clock::drains(drain, CLOCK_120_NS, slow);
+    assert!(drains(&full()));
     assert!(
         !drains(&clock::Drain {
             last_present: 3 * MS,
-            ..rut()
+            ..full()
         }),
         "presents that finish promptly"
     );
     assert!(
         !drains(&clock::Drain {
             now: 5_002 * MS,
-            ..rut()
+            ..full()
         }),
         "a frame about on time"
     );
     assert!(
         !drains(&clock::Drain {
             dropped_at: 4_500 * MS,
-            ..rut()
+            ..full()
         }),
         "one was dropped half a second ago"
     );
     assert!(drains(&clock::Drain {
         dropped_at: 4_000 * MS,
-        ..rut()
+        ..full()
     }));
+}
+
+/// A packet carries its schedule, and a state makes no clock queue before a clocked frame.
+#[test]
+fn a_schedule_rides_the_packet_and_marks_it_clocked() {
+    let mut clocked = packet(1, None);
+    assert!(!clocked.schedule.clocked());
+    clocked.set_schedule(ClockSchedule {
+        at_ns: 42,
+        tick: 40,
+        period_ns: CLOCK_120_NS,
+    });
+    assert!(clocked.schedule.clocked());
+    assert_eq!(clocked.schedule.period_ns, CLOCK_120_NS);
+    let state = state_with(empty_inner());
+    assert!(
+        state.clock().is_none(),
+        "no clock queue before the first clocked frame"
+    );
 }
 
 #[test]
@@ -429,29 +448,6 @@ fn a_slot_at_another_geometry_is_replaced() {
     assert!(!slot.matches(641, 480, MTLPixelFormat::BGRA8Unorm));
     assert!(!slot.matches(640, 481, MTLPixelFormat::BGRA8Unorm));
     assert!(!slot.matches(640, 480, MTLPixelFormat::RGBA16Float));
-}
-
-#[test]
-fn a_dropped_packet_the_host_timed_is_recorded_as_not_shown() {
-    use mtld3d_shared::present_clock::{Shown, take_shown};
-    let state = state_with(empty_inner());
-    let mut inner = state.lock();
-    let mut timed = packet(3, None);
-    timed.present_at_ns = 0x5eed_0001;
-    drop_packet(&mut inner, timed);
-    drop_packet(&mut inner, packet(4, None));
-    let mut out: Vec<Shown> = std::iter::repeat_with(Shown::default).take(64).collect();
-    let n = take_shown(&mut out);
-    let ours: Vec<&Shown> = out[..n]
-        .iter()
-        .filter(|r| r.present_at_ns == 0x5eed_0001)
-        .collect();
-    assert_eq!(ours.len(), 1, "one record for the timed frame");
-    assert!(ours[0].presented_s == 0.0, "recorded as not shown");
-    assert!(
-        out[..n].iter().all(|r| r.present_at_ns != 0),
-        "a frame without a time leaves no record"
-    );
 }
 
 #[test]

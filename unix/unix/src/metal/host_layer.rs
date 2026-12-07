@@ -2,7 +2,7 @@
 //!
 //! The native build adds a metal subview to the `NSView` the application hands
 //! over and follows its window and screen through `AppKit` (`macdrv`). A
-//! host-table build (`cfg(native_host)`, `include/d3d9metal.h`) is for a host
+//! host-table build (`cfg(native_host)`, `docs/NATIVE_HOST.md`) is for a host
 //! whose window handles are its own: the host's `metal_layer` callback
 //! (`mtld3d_core::native_host`) answers the layer behind a handle, and the
 //! host owns everything about the window. This module replaces `macdrv`'s
@@ -300,12 +300,12 @@ fn configure_layer(
     layer.setPixelFormat(objc2_metal::MTLPixelFormat::BGRA8Unorm);
     apply_shared_settings(layer);
     set_layer_display_sync(layer, display_sync);
-    // Under the host's present clock too: there the host's present times set
-    // the latency, and a frame scheduled a refresh ahead needs a drawable
-    // while the one before it is still on screen and the one before that is
-    // being replaced.
     layer.setMaximumDrawableCount(DRAWABLE_POOL_DEPTH);
-    let _ = sync_drawable_size(layer, &ScreenPixels::UNKNOWN, None);
+    let no_screen = ScreenPixels {
+        panel: None,
+        frame: None,
+    };
+    let _ = sync_drawable_size(layer, &no_screen, None);
     crate::hud_state::show_row(layer);
     CATransaction::commit();
 }

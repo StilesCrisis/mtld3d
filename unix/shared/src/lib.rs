@@ -14,6 +14,7 @@ pub mod ffi_boundary;
 pub mod frame_metadata;
 pub mod ftol;
 pub mod host_overlay;
+pub mod host_shown;
 pub mod identity;
 mod log_filter;
 mod log_helpers;
@@ -24,7 +25,6 @@ pub mod mtl;
 pub mod mtl_handle;
 mod params;
 pub mod perf;
-pub mod present_clock;
 pub mod query_mailbox;
 pub mod record_handle;
 pub mod render_size;
@@ -47,10 +47,11 @@ pub use params::{
     AttachMetalLayerParams, BlitTextureToBufferParams, BufferCreateDesc, CreateBackbufferParams,
     CreateColorTargetParams, CreateCommandQueueParams, CreateDepthTextureParams,
     CreateSharedTextureParams, DestroyCommandQueueParams, DestroyResourcesBulkParams,
-    DetachMetalLayerParams, ExtraColorDesc, GetDeviceInfoParams, InitLoggerParams, LogLineKind,
-    OpenLogParams, OpenSharedTextureParams, PassDescriptor, PresentClientSurfaceParams,
-    SHARED_TEXTURE_NAME_LEN, SetCursorOverlayParams, SetPresentWaitPolicyParams, TextureCreateDesc,
-    VertexAttrDesc, VertexBufferLayoutDesc, WriteLogParams,
+    DetachMetalLayerParams, ExtraColorDesc, GetDeviceInfoParams, HostClockParams, InitLoggerParams,
+    LogLineKind, OpenLogParams, OpenSharedTextureParams, PassDescriptor,
+    PresentClientSurfaceParams, SHARED_TEXTURE_NAME_LEN, SetCursorOverlayParams,
+    SetPresentWaitPolicyParams, TextureCreateDesc, VertexAttrDesc, VertexBufferLayoutDesc,
+    WriteLogParams,
 };
 pub use record_handle::DeviceRecordHandle;
 
@@ -81,6 +82,7 @@ pub enum Thunks {
     PresentClientSurface,
     OpenSharedTexture,
     CreateSharedTexture,
+    HostClock,
 }
 
 pub trait Thunk {

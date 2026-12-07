@@ -151,24 +151,91 @@ pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
     D3D9METAL_OK
 }
 
-/// `d3d9metal_set_present_clock`: the host paces each `Present` on a clock of its own.
+/// `d3d9metal_set_present_clock`: the rate a game-fullscreen device's present clock runs at.
 ///
-/// `num / den` nanoseconds per tick (`den` 0: none, the default). Call it
-/// before the device is created: a device made afterwards presents for the
-/// host's clock (`mtld3d_shared::present_clock`), one made before as it did.
+/// `num / den` nanoseconds a tick; `0, 0` for none. A device created or reset
+/// after it takes it ([`mtld3d_core::native_host::set_host_clock`]).
 #[unsafe(export_name = "d3d9metal_set_present_clock")]
 pub extern "C" fn d3d9metal_set_present_clock(num: u64, den: u64) {
-    mtld3d_shared::present_clock::set(num, den);
+    mtld3d_core::native_host::set_host_clock(num, den);
 }
 
-/// `d3d9metal_present_at`: when the calling thread's next `Present` shows its frame.
+/// Run `f` on the device `device` names, under its API lock, when it is one of this library's.
 ///
-/// `mach_absolute_time` in nanoseconds (the base of `CACurrentMediaTime`); 0,
-/// or no call, shows it as soon as it is finished. Only a device made under
-/// the host's present clock (`d3d9metal_set_present_clock`) uses it.
-#[unsafe(export_name = "d3d9metal_present_at")]
-pub extern "C" fn d3d9metal_present_at(host_time_ns: u64) {
-    mtld3d_shared::present_clock::set_next_present_at(host_time_ns);
+/// `None` for a null `device` and for an object whose vtable is not this
+/// library's device's: a host's exports take a device it got from the game.
+///
+/// # Safety
+///
+/// `device` is null or a live COM object.
+unsafe fn with_own_device<R>(
+    device: *mut c_void,
+    f: impl FnOnce(&mut crate::device::DeviceInner) -> R,
+) -> Option<R> {
+    if device.is_null() {
+        return None;
+    }
+    // SAFETY: a COM object's first field is its vtable pointer; the caller
+    // passes a live object.
+    let vtbl = unsafe { device.cast::<*const c_void>().read() };
+    if !core::ptr::eq(
+        vtbl,
+        (&raw const crate::device::DIRECT3D_DEVICE9_VTBL).cast(),
+    ) {
+        return None;
+    }
+    let _api = crate::device::device_api_lock(device);
+    // SAFETY: the vtable makes `device` a live `Direct3DDevice9`.
+    let obj = unsafe { mtld3d_shared::InPtrMut::<crate::device::Direct3DDevice9>::opt(device) }?;
+    Some(f(obj.inner()))
+}
+
+/// `d3d9metal_present_tick`: the tick `device`'s last `Present` returned on under the host's clock.
+///
+/// Host-clock nanoseconds (`mach_absolute_time`'s base); 0 when that
+/// `Present` had none, and for a `device` that is null or no device of this
+/// library.
+///
+/// # Safety
+///
+/// `device` is null or a live COM object.
+#[must_use]
+#[unsafe(export_name = "d3d9metal_present_tick")]
+pub unsafe extern "C" fn d3d9metal_present_tick(device: *mut c_void) -> u64 {
+    // SAFETY: the caller's contract is `with_own_device`'s.
+    unsafe { with_own_device(device, |dev| dev.host_present_tick_mut().get()) }.unwrap_or(0)
+}
+
+/// `d3d9metal_take_presented`: what the display did with the frames `device`'s present clock paced.
+///
+/// Moves up to `cap` records, oldest first, into `out` and returns how many:
+/// each frame's tick, when it was to be shown, and its `presentedTime`, 0
+/// when it was not shown (`mtld3d_shared::host_shown`). 0 for a `device`
+/// that is null or no device of this library.
+///
+/// # Safety
+///
+/// `device` is null or a live COM object; `out` is null or valid for `cap`
+/// writes of `D3D9MetalShown`.
+#[unsafe(export_name = "d3d9metal_take_presented")]
+pub unsafe extern "C" fn d3d9metal_take_presented(
+    device: *mut c_void,
+    out: *mut mtld3d_shared::host_shown::Shown,
+    cap: u32,
+) -> u32 {
+    if out.is_null() || cap == 0 {
+        return 0;
+    }
+    let cap = usize::try_from(cap).expect("a u32 fits a 64-bit usize");
+    // SAFETY: the caller guarantees `out` holds `cap` records.
+    let out = unsafe { core::slice::from_raw_parts_mut(out, cap) };
+    let take = |dev: &mut crate::device::DeviceInner| {
+        // SAFETY: a live device's own record handle, as `take_host_shown` requires.
+        unsafe { mtld3d_unix::take_host_shown(dev.record_handle(), out) }
+    };
+    // SAFETY: the caller's contract is `with_own_device`'s.
+    let taken = unsafe { with_own_device(device, take) };
+    u32::try_from(taken.unwrap_or(0)).expect("at most cap records")
 }
 
 /// `d3d9metal_set_overlay`: the host draws over each presented frame at the drawable's resolution.
@@ -187,28 +254,6 @@ pub unsafe extern "C" fn d3d9metal_set_overlay(
     user: *mut c_void,
 ) {
     mtld3d_shared::host_overlay::set(draw, user);
-}
-
-/// `d3d9metal_take_presented`: what the display did with the frames the host named a time for.
-///
-/// Moves up to `cap` records, oldest first, into `out` and returns how many:
-/// each frame's time (`d3d9metal_present_at`) and its `presentedTime`, 0 when
-/// it was not shown.
-///
-/// # Safety
-///
-/// `out` must be valid for `cap` writes of `D3D9MetalShown`.
-#[unsafe(export_name = "d3d9metal_take_presented")]
-pub unsafe extern "C" fn d3d9metal_take_presented(
-    out: *mut mtld3d_shared::present_clock::Shown,
-    cap: u32,
-) -> u32 {
-    if out.is_null() || cap == 0 {
-        return 0;
-    }
-    // SAFETY: the caller guarantees `out` holds `cap` records.
-    let out = unsafe { core::slice::from_raw_parts_mut(out, cap as usize) };
-    u32::try_from(mtld3d_shared::present_clock::take_shown(out)).unwrap_or(u32::MAX)
 }
 
 /// `d3d9metal_d3d8_device9`: the `IDirect3DDevice9` under a D3D8 device, with a reference.
@@ -366,6 +411,11 @@ pub const fn apply_device_control_word(_behavior_flags: u32) {}
 /// Exclusive fullscreen is not offered: `CreateDevice` and `Reset` refuse `Windowed = FALSE`.
 pub const fn exclusive_fullscreen() -> bool {
     false
+}
+
+/// No Windows performance counter: a native host has no `QueryPerformanceCounter` to share.
+pub const fn performance_counter() -> Option<(u64, u64)> {
+    None
 }
 
 /// No log thread starts: the unix side's logger writes every line itself.

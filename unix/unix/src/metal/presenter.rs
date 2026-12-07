@@ -19,6 +19,11 @@
 //! that read it has committed: the next copy into it is a later buffer on the
 //! same queue, and Metal executes a queue's buffers in commit order.
 //!
+//! A frame a present clock paces (`present.clock`) takes another route: its
+//! own frame's command buffer copies the back buffer into a slot, and a queue
+//! of its own presents the copy at the time the clock named. The `clock`
+//! module describes it.
+//!
 //! Lock order, top to bottom: a state's `inner`, held across the encode and
 //! commit of one present
 //! or snapshot buffer and never across `nextDrawable`, `waitUntilCompleted`,
@@ -33,7 +38,7 @@ use std::{
     collections::VecDeque,
     path::PathBuf,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{self, JoinHandle},
@@ -65,7 +70,8 @@ use super::{
 use crate::{LOG_TARGET, scheduling::ThreadClass};
 
 mod clock;
-pub use clock::{ClockPresent, copy_for_present};
+mod headroom;
+pub use clock::{ClockPresent, ClockSchedule, copy_for_present};
 
 /// Slots a snapshot can copy into, per queue.
 ///
@@ -139,10 +145,11 @@ pub struct PresentState {
     present_occluded: bool,
     /// The device's frame-latency signal, which the paced presents of this queue hold up.
     frame_signal: Arc<FrameSignal>,
-    /// The host's present clock as this device latched it at creation.
+    /// The queue and events clocked frames present with, made for the device's first one.
     ///
-    /// With the present queue and events it presents with (the `clock` module).
-    clock: Option<ClockPresent>,
+    /// `Some(None)` once Metal refused them; the device's clocked frames then
+    /// present as soon as they are finished.
+    clock: OnceLock<Option<ClockPresent>>,
 }
 
 struct Inner {
@@ -186,11 +193,8 @@ pub struct PresentPacket {
     view: usize,
     /// The frame-latency mark of a paced present, resolved when it is presented or dropped.
     mark: Option<PacedMark>,
-    /// Under the host's present clock: when the frame is shown.
-    ///
-    /// Host-clock nanoseconds (`presentDrawable atTime:`); 0 shows it as soon
-    /// as it is finished.
-    present_at_ns: u64,
+    /// When a present clock shows the frame; `ClockSchedule::NONE` when none paces it.
+    schedule: ClockSchedule,
     /// When the frame was ready to present: the submit thread built the packet.
     ///
     /// Before the submit waits for the previous present to commit, so a
@@ -227,14 +231,14 @@ impl PresentPacket {
             slot: None,
             view,
             mark: None,
-            present_at_ns: 0,
+            schedule: ClockSchedule::NONE,
             ready_at: Instant::now(),
         }
     }
 
-    /// When the host's clock shows the frame (host-clock nanoseconds; 0: when finished).
-    pub const fn set_present_at(&mut self, ns: u64) {
-        self.present_at_ns = ns;
+    /// Have the frame shown at the time a present clock named for it.
+    pub const fn set_schedule(&mut self, schedule: ClockSchedule) {
+        self.schedule = schedule;
     }
 
     /// Give the packet the frame-latency mark of its paced present.
@@ -266,9 +270,10 @@ struct Slot {
     format: MTLPixelFormat,
     /// Sequence of the packet retargeted at this slot.
     reader: u64,
-    /// Under the host's clock: the sequence of the last present that read it.
+    /// The sequence of the last clocked present that read it.
     ///
-    /// A copy into the slot waits for it on the GPU (0: none yet).
+    /// That present runs on the clock's own queue, so a copy into the slot
+    /// on the render queue waits for it on the GPU (0: none yet).
     shown: u64,
 }
 
@@ -361,11 +366,7 @@ impl PresentState {
     ///
     /// The thread starts separately, once the record that owns this state
     /// exists, since the thread holds a reference to it.
-    pub fn new(
-        gate: Option<PathBuf>,
-        debug: PresentDebugFlags,
-        queue: MetalHandle<MTLCommandQueueKind>,
-    ) -> Self {
+    pub fn new(gate: Option<PathBuf>, debug: PresentDebugFlags) -> Self {
         if let Some(path) = &gate {
             log::info!(
                 target: LOG_TARGET,
@@ -397,13 +398,25 @@ impl PresentState {
             stalled: AtomicBool::new(false),
             present_occluded,
             frame_signal: Arc::new(FrameSignal::new()),
-            clock: ClockPresent::new(queue),
+            clock: OnceLock::new(),
         }
     }
 
-    /// The host's present clock, when this device presents for one.
-    pub const fn clock(&self) -> Option<&ClockPresent> {
-        self.clock.as_ref()
+    /// The queue and events clocked frames present with, `None` before the first such frame.
+    pub fn clock(&self) -> Option<&ClockPresent> {
+        self.clock.get().and_then(Option::as_ref)
+    }
+
+    /// The queue and events clocked frames present with, made on `device` the first time.
+    ///
+    /// `None` when Metal refused them (logged once).
+    pub fn clock_on(
+        &self,
+        device: &ProtocolObject<dyn objc2_metal::MTLDevice>,
+    ) -> Option<&ClockPresent> {
+        self.clock
+            .get_or_init(|| ClockPresent::new(device))
+            .as_ref()
     }
 
     /// The device's frame-latency signal.
@@ -698,7 +711,7 @@ pub fn resolve_present_conflict(
                         .unwrap_or_else(PoisonError::into_inner);
                 }
                 SlotChoice::Free(index) => {
-                    if snapshot_into(&mut inner, index, seq, queue) {
+                    if snapshot_into(&mut inner, index, seq, queue, state.clock()) {
                         params.snapshot_flags.insert(SnapshotFlags::TAKEN);
                         break;
                     }
@@ -730,6 +743,7 @@ fn snapshot_into(
     index: usize,
     seq: u64,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
+    clock: Option<&ClockPresent>,
 ) -> bool {
     let Some(source) = inner
         .pending
@@ -751,6 +765,11 @@ fn snapshot_into(
     };
     let label = objc2_foundation::NSString::from_str(&format!("mtld3d-snapshot-{seq:#x}"));
     cb.setLabel(Some(&label));
+    // A clocked present that read the slot runs on the clock's queue, which
+    // the render queue's order does not cover.
+    if let (Some(clock), Some(slot)) = (clock, inner.slots[index].as_ref()) {
+        clock.encode_wait_for_slot(&cb, slot);
+    }
     let Some(blit) = cb.blitCommandEncoder() else {
         mtld3d_shared::log_once_warn!(
             target: LOG_TARGET,
@@ -816,6 +835,9 @@ fn ensure_slot(
                 objc2_foundation::NSString::from_str(&format!("mtld3d-snapshot-slot-{index}"));
             slot_texture.setLabel(Some(&label));
         }
+        // A replaced slot's texture stays alive in the buffers that encoded
+        // it. Its last clocked present read the old texture, so the new one
+        // has nothing to wait for.
         inner.slots[index] = Some(Slot {
             texture: handle,
             width,
@@ -835,14 +857,9 @@ fn ensure_slot(
 /// Marks it committed so a submit waiting for it goes on and a slot it read
 /// frees. The retirement counter stays where it is: no present buffer
 /// carries this sequence, and advancing the counter past a committed
-/// present still on the GPU would end an idle wait early. A frame the host
-/// named a time for is recorded for it as not shown.
+/// present still on the GPU would end an idle wait early.
 fn drop_packet(inner: &mut Inner, packet: PresentPacket) {
     inner.committed_present_seq = inner.committed_present_seq.max(packet.seq);
-    if packet.present_at_ns != 0 {
-        // Never shown: the host counts it as dropped (`present_clock::note_shown`).
-        mtld3d_shared::present_clock::note_shown(packet.present_at_ns, 0.0);
-    }
     drop(packet);
 }
 
@@ -914,10 +931,6 @@ fn presenter_main(record: &Arc<DeviceRecord>, queue: MetalHandle<MTLCommandQueue
         log::error!(target: LOG_TARGET, "presenter: queue retain failed (handle={queue:#x})");
         return;
     };
-    if let Some(clock) = record.present().clock() {
-        while objc2::rc::autoreleasepool(|_| clock::present_frame(record, clock)) {}
-        return;
-    }
     while objc2::rc::autoreleasepool(|_| present_frame(record, &queue)) {}
 }
 
@@ -947,6 +960,16 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
             }
             state.submit_cv.notify_all();
             return false;
+        }
+        // The newest frame picks the route: a clocked one presents on the
+        // clock's queue, and any frame queued before it gives way there.
+        let clocked = inner
+            .pending
+            .back()
+            .is_some_and(|newest| newest.schedule.clocked());
+        if clocked && let Some(clock) = state.clock() {
+            drop(inner);
+            return clock::present_frame(record, clock);
         }
         let front = inner.pending.front().expect("the wait ended on a packet");
         (
@@ -1079,7 +1102,6 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
             source: &source,
             seq,
             drawable_wait_ns,
-            host_clock: false,
             present_at_ns: 0,
         },
     );
