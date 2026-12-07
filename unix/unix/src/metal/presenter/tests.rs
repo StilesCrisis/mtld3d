@@ -535,6 +535,7 @@ fn an_occluded_window_keeps_its_pace() {
             cursor_kick_sink: 0,
             client_surface_request_sink: 0,
             screen_sizes_sink: 0,
+            present_stats_sink: 0,
             client_surface: 0,
         },
     );
@@ -575,6 +576,7 @@ fn the_presenter_paces_a_window_that_displays_nothing() {
             cursor_kick_sink: 0,
             client_surface_request_sink: 0,
             screen_sizes_sink: 0,
+            present_stats_sink: 0,
             client_surface: 0,
         },
     );
