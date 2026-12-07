@@ -330,7 +330,14 @@ pub fn run_subtest(
         .env("MTL_DEBUG_LAYER_ERROR_MODE", "nslog")
         .env("MTL_DEBUG_LAYER_WARNING_MODE", "ignore")
         .env("MTL_HUD_ENABLED", "0")
-        .env("WINEDEBUG", "-all")
+        .env(
+            "WINEDEBUG",
+            if subtest.is_d3d8() {
+                scan::D3D8_WINEDEBUG
+            } else {
+                "-all"
+            },
+        )
         .env("WINEDLLOVERRIDES", HEADLESS_DLL_OVERRIDES)
         .env("WINEMSYNC", "1")
         .env("RUST_LOG", &launch.log)
@@ -444,6 +451,17 @@ pub fn run_subtest(
     // fails the run.
     if let Some(raw) = &raw {
         raw.save(&combined);
+    }
+
+    // A `d3d8_test.exe` that ran Wine's own `d3d8.dll` measured wined3d, so
+    // its counts say nothing about the layer: an install without
+    // INSTALL_D3D8, or a Wine that searches its own d3d8 first.
+    if subtest.is_d3d8() && !gpu_hang && !scan::loaded_mtld3d_d3d8(&combined) {
+        return Err(format!(
+            "{leg}/{subtest}: the test process loaded no mtld3d.dll beside d3d8.dll, so the \
+             d3d8.dll it ran is not mtld3d's; install with INSTALL_D3D8=1 (the test installs \
+             set it) and check that the Wine searches the mtld3d tree for d3d8"
+        ));
     }
 
     Ok(SubtestRun {
@@ -835,12 +853,14 @@ fn is_gpu_hang_line(line: &str) -> bool {
 /// server builds afresh from the display when it starts and drops when it
 /// ends. So a new session is the one way back to the state the leg started
 /// in: a mode-set cannot do it, since the display's own mode need not be one
-/// win32u lists. Under `EmulateModeset` win32u lists every size at 60 Hz and
-/// the display's own rate only above 60, and winemac reports that rate
-/// truncated to whole hertz, so on a display below 60 Hz (a 59.94 Hz monitor
-/// reads 59) the current mode is no listed one and the test's restore of it
-/// is refused. A display at 60 Hz matches the 60 Hz entries, and one above
-/// lists its own rate.
+/// win32u lists. Under `EmulateModeset` upstream Wine's win32u lists every
+/// size at 60 Hz and the display's own rate only above 60, and winemac
+/// reports that rate truncated to whole hertz, so on a display below 60 Hz (a
+/// 59.94 Hz monitor reads 59) the current mode is no listed one and the test's
+/// restore of it is refused. A display at 60 Hz matches the 60 Hz entries, and
+/// one above lists its own rate. Mach9's Wine lists the display's own rate
+/// below 60 Hz too, so the restore passes there; the restart stays for the
+/// Wines that still refuse it.
 ///
 /// The steps are the ones the Makefile ends its prefix configuration with:
 /// end the server, wait for it to go, start a persistent one, boot the prefix

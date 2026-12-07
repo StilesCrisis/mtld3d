@@ -2,12 +2,12 @@
 //!
 //! The on-disk `baseline.txt` is the single source of truth for *which* Wine
 //! `d3d9_test.exe` and `d3d8_test.exe` assertions fail (per `file:line`, with
-//! a hit count) and how often. *Why* a site fails — its classification —
+//! a hit count) and how often. *Why* a site fails (its classification)
 //! lives with the rationale prose in CONFORMANCE.md and is loaded by
 //! [`crate::triage`]; keeping the two concerns in separate files means the
 //! machine can freely rewrite counts on a re-baseline without ever touching
 //! human prose. The format is deliberately a hand-parsed, diff-friendly text
-//! file — see [`Baseline::to_text`] for the exact shape.
+//! file; [`Baseline::to_text`] gives the exact shape.
 
 use std::{
     collections::BTreeMap,
@@ -53,8 +53,8 @@ pub struct Leg {
 /// The subtests, in baseline-output order.
 ///
 /// The four of `d3d9_test.exe` come first, then the three of `d3d8_test.exe`.
-/// The `d3d8_test.exe` ones run on the i686 legs alone, since `d3d8.dll` is
-/// built for i686 alone, and only when the caller hands that binary in.
+/// The `d3d8_test.exe` ones run on the unscaled i686 leg alone
+/// ([`Leg::runs`]), and only when the caller hands that binary in.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Hash)]
 pub enum Subtest {
     Device,
@@ -229,6 +229,21 @@ impl Leg {
             variant: Variant::Scale,
         },
     ];
+
+    /// Whether the leg runs `subtest`.
+    ///
+    /// Every leg runs the d3d9 subtests. Only the unscaled i686 leg runs the
+    /// `d3d8-*` ones: `d3d8.dll` is built for i686 alone, and it draws through
+    /// the D3D9 device, whose own scaled leg already covers the scaled
+    /// coordinate space.
+    #[must_use]
+    pub const fn runs(self, subtest: Subtest) -> bool {
+        !subtest.is_d3d8()
+            || matches!(
+                (self.arch, self.variant),
+                (Arch::I686Arm64, Variant::Native)
+            )
+    }
 }
 
 impl Subtest {

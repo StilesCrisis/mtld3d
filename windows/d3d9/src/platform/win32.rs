@@ -11,6 +11,7 @@ use core::{
 };
 
 use mtld3d_core::page_box::PageSource;
+use mtld3d_hookable::hookable_export;
 use mtld3d_shared::identity;
 
 use self::crash::{
@@ -18,10 +19,6 @@ use self::crash::{
 };
 // The modules below name these crate-root items through `super::`.
 use crate::{D3D_OK, E_NOINTERFACE, LOG_TARGET, create9, create9_ex, null_out, unix_call};
-
-#[macro_use]
-#[path = "win32/hookable.rs"]
-mod hookable;
 
 #[path = "win32/adapter.rs"]
 mod adapter;
@@ -244,7 +241,7 @@ pub extern "system" fn dll_main(instance: *mut c_void, reason: u32, _reserved: *
 }
 
 // The exports of the d3d9 API. Each is an entry with a fixed prologue that hook
-// engines relocate (`platform/win32/hookable.rs`), and jumps to the function after `=`.
+// engines relocate (`mtld3d-hookable`), and jumps to the function after `=`.
 
 hookable_export! {
     /// `Direct3DCreate9`: an `IDirect3D9`.
@@ -339,16 +336,6 @@ hookable_export! {
     /// `DebugSetLevel`: the debug runtime's output level; `0`, there is no debug runtime.
     #[must_use]
     "DebugSetLevel" => fn debug_set_level_export() -> i32 = debug_set_level;
-}
-
-hookable_export! {
-    /// `mtld3d_reset_blocked`: whether a device's last `Reset` was refused for the resources held.
-    ///
-    /// Not a Windows export: `d3d8.dll` looks it up in the module behind the
-    /// device it wraps and turns that refusal into D3D8's `D3DERR_DEVICELOST`
-    /// ([`crate::device::reset_was_blocked`]).
-    #[must_use]
-    "mtld3d_reset_blocked" => fn mtld3d_reset_blocked(device: *mut c_void) -> i32 = crate::device::reset_was_blocked;
 }
 
 hookable_export! {

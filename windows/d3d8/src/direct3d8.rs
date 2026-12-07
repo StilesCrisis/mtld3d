@@ -20,7 +20,7 @@ use mtld3d_types::{
 };
 
 use crate::{
-    Direct3D9Backend, LOG_TARGET,
+    LOG_TARGET,
     com::{null_out, query_interface, release9, write_out},
     device::Device8,
 };
@@ -43,25 +43,16 @@ pub struct Direct3D8 {
     refs: AtomicU32,
     /// The `IDirect3D9`, one reference of which this object holds.
     inner: *mut c_void,
-    /// The D3D9 side this object and its devices run over.
-    backend: &'static Direct3D9Backend,
 }
 
 impl Direct3D8 {
     /// A new `IDirect3D8` at one reference, taking over the reference `d3d9` carries.
-    pub fn create(d3d9: *mut c_void, backend: &'static Direct3D9Backend) -> *mut Self {
+    pub fn create(d3d9: *mut c_void) -> *mut Self {
         Box::into_raw(Box::new(Self {
             vtbl: &raw const VTBL,
             refs: AtomicU32::new(1),
             inner: d3d9,
-            backend,
         }))
-    }
-
-    /// The D3D9 side `this` was made over.
-    pub fn backend(this: *mut Self) -> &'static Direct3D9Backend {
-        // SAFETY: `this` is a live `Direct3D8`: a caller holds a reference on it.
-        unsafe { (*this).backend }
     }
 
     /// Take one more reference, as a device made from this object does.
@@ -383,7 +374,7 @@ extern "system" fn d3d8_create_device(
         return hr;
     }
     let parent = this.cast::<Direct3D8>();
-    let device8 = Device8::create(device, parent);
+    let device8 = Device8::create(device, parent, behavior_flags);
     log::info!(
         target: LOG_TARGET,
         "IDirect3D8::CreateDevice: {}x{} format {} {}",

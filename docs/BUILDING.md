@@ -130,6 +130,16 @@ signed, into the mtld3d subtree alone: Wine's own `d3d8.dll` keeps the
 default directory, so only a process that loads mtld3d's `d3d9.dll` finds it. The build goes into the Wine's mtld3d subtree
 (`lib/wine/d3d9/mtld3d`), with markers in the default directories.
 
+The i686 build's `d3d8.dll` goes into that subtree only with
+`INSTALL_D3D8=1`, also signed and with no marker: Wine's own `d3d8.dll`
+keeps the default directory. A Mach9 whose compatdb sends d3d9 to mtld3d
+searches the subtree first, so a `d3d8.dll` there would switch every 32-bit
+D3D8 game from Wine's d3d8 to this one; a default `make install` therefore
+leaves it out, and removes one an earlier install left. Every install for a
+test run sets it: `ISOLATED=1` by default, the trees a leg sets up for
+itself, and the CI legs that install into `WINE_SDK`. Selecting mtld3d's
+`d3d8.dll` in Mach9 with a key of its own is athei/mach9#299.
+
 Each Wine gets the i686 build in `i386-windows`, the ARM64X build in
 `aarch64-windows`, from where an arm64 Wine loads the builtins of an x64
 process, and the arm64 `mtld3d.so` in `aarch64-unix`. The install writes
@@ -188,15 +198,17 @@ first `make check` in a checkout builds it from scratch, which takes a few
 minutes and about 5.6 GB of disk (3.3 GB under `windows`, 2.3 GB under
 `unix`). The Makefile says which legs it runs beside `clippy-perf`.
 
-`make native-d3d` builds `d3d9` and the unix side into one `libd3d9.dylib` for
-a macOS host, without Wine, in `windows/target/native`; [Which target reads
-which path](#which-target-reads-which-path) says when it runs without
-`WINE_SDK`. `MTLD3D_NATIVE_D3D=1` sets the `cfg(native_d3d)` that selects the
-unix side's native host; a non-Windows `d3d9` without it fails to build.
-`d3d9` is built as a static library and linked by the Makefile with
-`Direct3DCreate9`, `Direct3DCreate9Ex` and `mtld3d_set_lock_memory_source` as
-its only exports ([`NATIVE.md`](../NATIVE.md)), and the build fails, naming the
-symbol, when the dylib's export trie holds any other (`NATIVE_EXPORT_GATE`).
+`make native-d3d` builds `d3d9`, the `d3d8` frontend it links on a
+non-Windows target, and the unix side into one `libd3d9.dylib` for a macOS
+host, without Wine, in `windows/target/native`; [Which target reads which
+path](#which-target-reads-which-path) says when it runs without `WINE_SDK`.
+`MTLD3D_NATIVE_D3D=1` sets the `cfg(native_d3d)` that selects the unix side's
+native host; a non-Windows `d3d9` without it fails to build. `d3d9` is built
+as a static library and linked by the Makefile with `Direct3DCreate9`,
+`Direct3DCreate9Ex`, `Direct3DCreate8` and `mtld3d_set_lock_memory_source` as
+its only exports ([`NATIVE.md`](../NATIVE.md)), and the build fails, naming
+the symbol, when the dylib's export trie holds any other
+(`NATIVE_EXPORT_GATE`).
 The end-to-end suite's `e2e` binary also builds for macOS, with the
 native-only tests of its `native/` tree
 ([`windows/tests/COVERAGE.md`](../windows/tests/COVERAGE.md)), and opens the
@@ -259,10 +271,15 @@ of those tests, the one the Mach9 release `WINE_RELEASE` pins publishes in
 its `lib/wine/tests`: the baseline names each failing site by its
 `file:line`, which moves between Wine versions. `WINE_TESTS` names that
 directory. Its `{i386,x86_64}-windows/d3d9_test.exe` are the two binaries.
-The i686 leg also runs `i386-windows/d3d8_test.exe`'s `device`, `visual` and
-`stateblock` subtests against `d3d8.dll` (the runner's `--exe8`), whose sites
-the baseline names under `d3d8/`; `d3d8.dll` is built for i686 alone, so the
-ARM64X leg runs none.
+The unscaled i686 leg also runs `i386-windows/d3d8_test.exe`'s `device`,
+`visual` and `stateblock` subtests against `d3d8.dll` (the runner's
+`--exe8`), whose sites the baseline names under `d3d8/`; `d3d8.dll` is built
+for i686 alone, so the ARM64X legs run none, and it draws through the D3D9
+device, whose scaled leg already covers the scaled coordinate space, so the
+scaled legs run none either. The runner runs those subtests with Wine's
+`+loaddll` trace and refuses one whose process loaded no `mtld3d.dll` beside
+`d3d8.dll`: that process ran Wine's own d3d8, which an install without
+`INSTALL_D3D8` leaves in place.
 
 Unless `WINE_TESTS` is given, every conformance target first runs `make
 wine-tests`, which downloads the release's asset with `curl` once, unpacks

@@ -1,7 +1,7 @@
 //! Wine d3d9 conformance runner for mtld3d.
 //!
 //! Runs Wine's upstream `d3d9_test.exe` (handed in as `--exe`, alongside the
-//! loader as `--wine`, and on the i686 legs `d3d8_test.exe` as `--exe8`)
+//! loader as `--wine`, and on the unscaled i686 leg `d3d8_test.exe` as `--exe8`)
 //! against our installed builtin `d3d9.dll` (and `d3d8.dll`), one subtest at
 //! a time, and either diffs the result against the checked-in `baseline.txt` or
 //! re-records it. See the `CONFORMANCE.md` alongside this crate for the triage
@@ -95,12 +95,20 @@ fn real_main() -> Result<ExitCode, String> {
     );
 
     // `--only` narrows the subtest set; absent = every one the leg runs: the
-    // `d3d8-*` ones only with a `d3d8_test.exe` to run them.
+    // `d3d8-*` ones on the unscaled i686 leg alone, and only with a
+    // `d3d8_test.exe` to run them.
+    if let Some(only) = config.only
+        && !leg.runs(only)
+    {
+        return Err(format!(
+            "{only} runs on the unscaled i686 leg alone, not on {leg}"
+        ));
+    }
     let subtests: Vec<Subtest> = config.only.map_or_else(
         || {
             Subtest::ALL
                 .into_iter()
-                .filter(|s| !s.is_d3d8() || launch.exe8.is_some())
+                .filter(|&s| leg.runs(s) && (!s.is_d3d8() || launch.exe8.is_some()))
                 .collect()
         },
         |s| vec![s],

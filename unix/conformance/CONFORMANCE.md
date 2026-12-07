@@ -11,8 +11,14 @@ Because our `d3d9.dll` is installed as a Wine *builtin* (`make install`), runnin
 
 `d3d8.dll`, the D3D8 frontend over that `d3d9.dll`, is checked the same way
 by Wine's `dlls/d3d8/tests/`, whose `d3d8_test.exe` has three subtests,
-`device`, `visual` and `stateblock`. Only the i686 leg runs them, as
-`d3d8.dll` is built for i686 alone. Their sites carry a `d3d8/` prefix
+`device`, `visual` and `stateblock`. Only the unscaled i686 leg runs them:
+`d3d8.dll` is built for i686 alone, and it draws through the D3D9 device,
+whose own scaled leg covers the scaled coordinate space. They run against
+`d3d8.dll` only when the install put it into the mtld3d tree
+(`INSTALL_D3D8`, which every test install sets), and the runner refuses a
+d3d8 subtest whose process loaded no `mtld3d.dll` beside `d3d8.dll`
+(Wine's `+loaddll` trace), since that process ran Wine's own d3d8 and its
+counts say nothing about the layer. Their sites carry a `d3d8/` prefix
 (`d3d8/device.c:123`), their baseline entries the subtest names
 `d3d8-device`, `d3d8-visual` and `d3d8-stateblock`, and their clusters below
 the headings `### d3d8/<file>/<function>`.
@@ -215,14 +221,19 @@ run that ends on a GPU hang restarts nothing, since the leg ends with it.
 
 Ending the server ends every process of the session, every other run in that
 prefix included, so this happens only where the restore was refused, which is
-on a display below 60 Hz (the condition is under `device.c/test_mode_change`),
-such as a Mac driving an external display at 59.94 Hz or 50 Hz. On a display
-at 60 Hz or above the restore works and no run restarts anything. The tests
-of the same subtest that run after the refused restore still run on the mode
-it left; the runner cannot reach into a running subtest. The baseline
-assumes a display at 60 Hz or faster: on a 50 Hz or 59.94 Hz display a local
-run fails device.c 5594, 5614, 5637, 5672 and 5896 (`test_mode_change`),
-14930 and 14955 (`test_cursor_clipping`) and 15081
+on a display below 60 Hz under a Wine without the fix of issue #1183, such as
+upstream Wine or another bundle (the condition is under
+`device.c/test_mode_change`); a Mac driving an external display at 59.94 Hz
+or 50 Hz is one. Mach9's Wine, the release `WINE_RELEASE` pins, lists every
+size at the display's own rate below 60 Hz too, so under it the restore
+works at any refresh rate. Under any Wine it works on a display at 60 Hz or
+above. Where the restore works, no run restarts anything. The tests of the
+same subtest that run after a refused restore still run on the mode it left;
+the runner cannot reach into a running subtest. The baseline is recorded
+with Mach9's Wine on displays at 60 Hz or above and lists none of the
+restore sites. Under a Wine without the fix, a local run on a 50 Hz or
+59.94 Hz display fails device.c 5594, 5614, 5637, 5672 and 5896
+(`test_mode_change`), 14930 and 14955 (`test_cursor_clipping`) and 15081
 (`test_window_position`), because the restore is refused.
 
 The layer's validation *errors* are reported, deduplicated, as
@@ -764,6 +775,49 @@ record. A knob, where one makes sense, is named with its default.
   make. The reference implementations draw them too.
   `visual.c/test_mvp_software_vertex_shaders` 24754 observes it (see its
   cluster below). No knob.
+- **D3D8's `CopyRects` between two DEFAULT-pool surfaces is `StretchRect`.**
+  Each rectangle goes through D3D9's `StretchRect` at its own size with
+  `D3DTEXF_NONE`, which copies on the GPU without a read-back. D3D8 copies
+  the bytes between any two video-memory surfaces of one format; a pair
+  `StretchRect` refuses (a destination that is no render target) fails
+  instead. A CPU round trip through system memory would serve every pair at
+  the cost of a GPU stall per call. No knob.
+- **D3D8's cubic filters filter linearly.** `D3DTEXF_FLATCUBIC` and
+  `D3DTEXF_GAUSSIANCUBIC`, which D3D9 dropped and Metal has no sampler for,
+  become `D3DTEXF_LINEAR` (`sampler_value` in `windows/core/src/d3d8.rs`).
+  A filter no Metal sampler runs would need the filter written into every
+  shader that samples the texture. No knob.
+- **D3D8's `D3DRS_ZBIAS` is D3D9's `D3DRS_DEPTHBIAS` at 1/65536 a step.**
+  `ZBIAS` is an integer from 0 to 16 whose depth offset each driver chose;
+  `DEPTHBIAS` is the offset itself. One step is one unit of a 16-bit depth
+  buffer, the format the hardware of D3D8's time drew depth in, and a
+  higher `ZBIAS` draws nearer (`zbias_depth_bias`). A game tuned on a driver
+  with a coarser step can still see its decals fight; no single scale
+  matches every driver. No knob.
+- **D3D8's `GetInfo` gathers nothing.** The defined statistics
+  (`D3DDEVINFOID_*` 4 and above) answer `S_FALSE`, D3D8's answer for a
+  statistic the driver does not gather, and the identifiers below 4, never
+  defined, `E_FAIL`. The statistics came from D3D8's debug runtime and
+  drivers; gathering them would cost every draw. Warned once. No knob.
+- **D3D8's `ResourceManagerDiscardBytes` evicts everything.** It asks for a
+  number of bytes back; D3D9's `EvictManagedResources` evicts every managed
+  resource, and the device has no partial eviction to call. A managed
+  resource evicted early uploads again at its next use, which costs time
+  once and nothing else. No knob.
+- **D3D8's tessellator declaration tokens are refused.** A declaration with
+  `D3DVSD_TESSNORMAL`, `D3DVSD_TESSUV` or a tessellator stream makes
+  `CreateVertexShader` answer `D3DERR_INVALIDCALL`, warned once. Those
+  tokens feed D3D8's N-patch and RT-patch tessellation, which the D3D9
+  device does not implement either ("Legacy remnants" in `docs/STATUS.md`);
+  a game that uses them draws its patches through `DrawRectPatch` and
+  `DrawTriPatch`, which the device does not draw. No knob.
+- **D3D8's ATI2 image surfaces are refused.** `CreateImageSurface` makes a
+  system-memory offscreen plain surface, and the D3D9 device creates an ATI2
+  offscreen plain surface only in `D3DPOOL_SCRATCH` (see "ATI2 in
+  test_resource_access, test_surface_blocks and test_lockrect_offset"), so
+  the create fails where D3D8 makes one. `d3d8/device.c/test_surface_blocks`
+  and `d3d8/device.c/test_resource_access` observe it and record it `real`:
+  the gap is tracked as its own bug. No knob.
 
 ## Range-fog coverage
 
@@ -1091,25 +1145,15 @@ the line is `real`.
 Audit provenance: every cluster below was re-derived on 2026-07-20 from the
 Wine test source, the raw actual-vs-expected failure messages
 (`MTLD3D_CONFORMANCE_RAW_DIR`), and the implementation — independently
-re-checked before retagging. The `d3d8/` clusters were added on 2026-12-05
-the same way, from `dlls/d3d8/tests` of Wine 11.21, and moved to Wine
-12.0-rc1's on 2026-12-06. Current classifications, counted from the
-`Sites:` tokens below: 6 `real`, 215 `expected`, 0 `caps`, 6 `ceiling`,
-4 `flaky`, 1 `untriaged`, 232 unique sites in all.
+re-checked before retagging. The `d3d8/` clusters were derived the same
+way, from `dlls/d3d8/tests` of the pinned release's Wine.
+Current classifications, counted from the `Sites:` tokens below: 2 `real`,
+213 `expected`, 0 `caps`, 6 `ceiling`, 4 `flaky`, 0 `untriaged`, 225 unique
+sites in all.
 The 2026-07-20 audit recorded every subtest-leg of Wine 11.0's tests
 `crash=0`; on Wine 11.19's tests some record `crash=1`, as the
 2026-10-18 note below says, and Wine 11.20's, 11.21's and 12.0-rc1's tests
 keep them.
-(2026-12-06: the `d3d8/` sites moved to the same tests. Against Wine
-11.21's, `dlls/d3d8/tests/device.c` gains 13 lines between `test_reset` and
-`test_wndproc` (the new `test_shader` check), so its sites from
-`test_wndproc` on move 13 lines later, and
-`visual.c` gains checks in `test_vshader_input` and a new
-`test_map_partial_range` without moving a site. The new checks add five
-sites on `i686-arm64` and its `+scale` form: `test_shader` 2341 and
-`test_vshader_input` 8363, 8365 and 8378, `real`, and
-`test_map_partial_range` 12778, `expected`. The fork's build before the
-upstream merge reads the same d3d8 sites under these tests.)
 (Every leg moved to Wine 12.0-rc1's tests, `wine-12.0-rc1-67-g3fa2e261af`,
 the build v0.6.0 of athei/mach9 publishes. Against Wine 11.21's,
 `dlls/d3d9/tests` only gains lines: `device.c` and `stateblock.c` are
@@ -1374,9 +1418,12 @@ exactly as on any other leg; the legs carry none today.
 
 ### The `real` backlog
 
-None: no failing site is `real` today.
+Every `real` site is a D3D8 one, on the `i686-arm64` key:
+`d3d8/device.c/test_surface_blocks` 6575 and
+`d3d8/device.c/test_resource_access` 10066, where `CreateImageSurface` of
+ATI2 is refused, a kept divergence until it is fixed.
 
-Every failing site is a recorded decision (`expected`), a pin above the
+Every other failing site is a recorded decision (`expected`), a pin above the
 usual read, because the site reads lower on other hardware or flaps below
 it here (`ceiling`), or a known flap (`flaky`), each with its
 rationale in the per-cluster section below.
@@ -1568,28 +1615,35 @@ mode and the test's own CDS calls pick a mode user32 accepts.
 5548/5550 (the back buffer must keep the size a fullscreen create asked for
 across an external mode change) pass because the back buffer honors the
 request and never follows the window. 5594/5614/5637/5672/5896 ("Failed to
-restore display modes") fail only on a display below 60 Hz, where win32u
+restore display modes") fail only on a display below 60 Hz under a Wine
+without the fix of issue #1183 (upstream Wine, other bundles), where win32u
 refuses the modes the test hands back. The test saves each display's
 `ENUM_CURRENT_SETTINGS` mode and restores it with
 `ChangeDisplaySettingsExW(CDS_UPDATEREGISTRY | CDS_NORESET)`, and win32u
 matches that mode, its refresh rate included, against the display's mode
 list (`find_display_mode` in `dlls/win32u/sysparams.c`). Under
-`EmulateModeset` the list is win32u's own: every size at 60 Hz, and the
-display's own rate as well only when it is above 60 (`get_virtual_modes`,
-the same in Wine 11.0 and 11.20). On a display below 60 Hz the saved mode is
-no mode of that list and every restore returns `DISP_CHANGE_BADMODE`. The
-condition is the rate winemac reports, which it truncates to whole hertz and
-reads as 60 when the display gives none (`winemac.drv/display.c`): a rate
-from 2 to 59 is refused (59.94 reads 59), a rate of 60 matches the 60 Hz
-entries, a rate above 60 is listed, and `find_display_mode` ignores a
-requested rate of 1 or 0. So any display below 60 Hz refuses the restore,
-such as an external 50 Hz or 59.94 Hz one; the displays the keys were
-recorded on run at 60 Hz or above (a 120 Hz panel lists 60 and 120), and the
-restore passes on every key. The device's own restores pass on such a
-display too, since they apply the registry mode without a `DEVMODE`, which
-win32u does not match against the list. A Wine defect rather than ours, and
-desktop mode switching is out of scope. Listing the display's own rate below
-60 Hz too, in Mach9's Wine, would let the restore pass (issue #1183).
+`EmulateModeset` the list is win32u's own. Upstream it holds every size at
+60 Hz, and the display's own rate as well only when it is above 60
+(`get_virtual_modes`, the same in Wine 11.0, 11.20 and 12.0-rc1). On a
+display below 60 Hz the saved mode is no mode of that list and every
+restore returns `DISP_CHANGE_BADMODE`. The condition is the rate winemac
+reports, which it truncates to whole hertz and reads as 60 when the display
+gives none (`winemac.drv/display.c`): a rate from 2 to 59 is refused (59.94
+reads 59), a rate of 60 matches the 60 Hz entries, a rate above 60 is
+listed, and `find_display_mode` ignores a requested rate of 1 or 0. So under
+such a Wine any display below 60 Hz refuses the restore, such as an external
+50 Hz or 59.94 Hz one. The device's own restores pass on such a display
+too, since they apply the registry mode without a `DEVMODE`, which win32u
+does not match against the list. A Wine defect rather than ours, and
+desktop mode switching is out of scope.
+
+Mach9's Wine carries the fix (issue #1183): its `get_virtual_modes` drops
+the display's own rate only when it is 0, 1 or 60, so it lists every size at
+the display's own rate below 60 Hz too. The saved mode is then a listed one,
+the restore passes, and the later `device` tests start on a desktop of the
+display's shape. The displays the keys were recorded on run at 60 Hz or
+above (a 120 Hz panel lists 60 and 120), where the restore passes under any
+Wine, and the baseline lists none of these sites.
 
 A failed restore leaves the mode the test's own `CDS_UPDATEREGISTRY` calls
 wrote in the registry, and the session serves it as the desktop to every
@@ -1746,7 +1800,8 @@ test starts. A desktop of another shape, as a refused restore in
 the runner's restart of the session comes after the process), fails both:
 win32u maps the clip with no fullscreen window the same way, so the clip
 reads the letterboxed rect before the create and again after the release.
-They go with the Wine fix for that restore (issue #1183).
+That happens only under a Wine without the fix of issue #1183; under Mach9's
+Wine the restore passes, so the baseline lists neither site.
 
 ### device.c/test_window_position
 
@@ -1758,8 +1813,9 @@ restore in `test_mode_change` earlier in the same process leaves it (see
 that cluster), is scaled onto the display with bars at its sides, and the
 window comes back from the event round trip one pixel off, which 15081 then
 reads; that the pixel is lost rounding the window's frame through that
-scale is conjecture. It goes with the Wine fix for that restore
-(issue #1183).
+scale is conjecture. That happens only under a Wine without the fix of
+issue #1183; under Mach9's Wine the restore passes, so the baseline lists
+no site of this test.
 
 ### device.c/init_d3d9on12_modules
 Sites: 15146=ceiling
@@ -2171,21 +2227,27 @@ there. The sites keep d3d8's own line numbers under the `d3d8/` prefix, and
 only the `i686-arm64` keys carry them. The D3D8 differences the frontend
 makes itself pass: caps cut to D3D8's flags, the default `D3DRS_POINTSIZE_MIN`
 of 0, the depth surface checked against the target, the viewport checked
-against the target, `CopyRects` by pool, the lock-rectangle checks of a
+against the target, `CopyRects` by pool, the refused vertex shader whose
+program reads an input its declaration does not supply
+(`d3d8/device.c/test_shader`, `d3d8/visual.c/test_vshader_input`), the
+lock-rectangle checks of a
 non-texture surface, and the refused lock of a back buffer that is not
-lockable. Wine 12.0-rc1 builds no `d3d8_main` subtest, only these three.
+lockable. The pinned release's Wine builds no `d3d8_main` subtest, only these
+three.
 
 ### d3d8/device.c/test_cursor_pos
 Sites: 1330=ceiling
 
 The test warps the cursor with `SetCursorPos` and the device's
 `SetCursorPosition` and counts the `WM_MOUSEMOVE` its window receives at
-each expected point. It receives all eight on the development Mac and misses
-one on the CI runners' virtual display, in both i686 legs, while the `d3d9`
-copy of the test passes on both. Which message is missing turns on how the
-display delivers the moves of a warped cursor, not on the device: the device
-only forwards the position to D3D9's `SetCursorPosition`. The pin is CI's
-count; this Mac reads zero, below it.
+each expected point. It misses one on the CI runners' virtual display and on
+one development Mac, and receives all eight on another, while the `d3d9`
+copy of the test passes on all of them. Wine's own `d3d8.dll` over wined3d
+misses the same message on the same Mac and Wine. Which message is missing
+turns on how the display delivers the moves of a warped cursor, not on the
+device: the device only forwards the position to D3D9's
+`SetCursorPosition`. The pin is CI's count; a display that delivers all
+eight reads zero, below it.
 
 ### d3d8/device.c/test_reset
 Sites: 2065=expected 2067=expected 2076=expected 2078=expected
@@ -2194,17 +2256,6 @@ Sites: 2065=expected 2067=expected 2076=expected 2078=expected
 which the `d3d8` test makes with the display's format (the `d3d9` copy
 zeroes it, see `device.c/test_reset`), so they succeed: the size is not
 checked against the mode list, and no `DEVICENOTRESET` follows.
-
-### d3d8/device.c/test_shader
-Sites: 2341=real
-
-`CreateVertexShader` with a declaration that supplies fewer input registers
-than the shader function reads (`vs_undeclared_input`). D3D8 refuses the
-pair with `D3DERR_INVALIDCALL`, and an application can depend on the
-refusal (the test names Pure Pinball). The frontend hands the declaration
-and the function to the D3D9 device as they are, which never compares the
-two, so the create succeeds. Fixing it means checking the function's `v#`
-reads against the registers the declaration's `D3DVSD_REG` tokens name.
 
 ### d3d8/device.c/test_wndproc
 Sites: 3175=expected 3179=expected 3203=expected 3213=expected 3217=expected
@@ -2232,15 +2283,19 @@ As `device.c/test_window_style` 5216: the fullscreen extended style without
 `WS_EX_TOPMOST`, whose z-order change deadlocks Wine's mac driver.
 
 ### d3d8/device.c/test_mode_change
-Sites: 4381=untriaged
+Sites: 4381=expected
 
-The focus window, which the device never touches, reads (0,7)-(400,307)
-for (0,0)-(400,300) after the test's own `ChangeDisplaySettingsW` while a
-fullscreen device is on another window. The `d3d9` copy of the assertion
-passes. Not yet understood. The lead: the `d3d8` copy creates both windows
-`WS_VISIBLE` (its comment says so the release restores the mode on a
-testbot), the `d3d9` copy hidden, and Wine's mac driver may move a visible
-titled window down off the menu bar when the desktop's mode changes.
+The focus window, which the device never touches, reads (0,5)-(400,305)
+for the (0,0)-(400,300) it was created at, after the test's own
+`ChangeDisplaySettingsW` while a fullscreen device is on another window
+(another display reads (0,7)-(400,307)). Wine's own `d3d8.dll` over wined3d
+fails the same assertion with the same rect on the same Wine and display, so
+the move is the mode switch's, not the device's. The `d3d8` copy creates both
+windows `WS_OVERLAPPEDWINDOW | WS_VISIBLE` at (0,0) (its comment: so the
+release restores the mode on a testbot); the `d3d9` copy creates them hidden
+and passes. That Wine's mac driver moves a visible titled window at the top
+of the screen down by the menu bar's share of the emulated mode is
+conjecture. Desktop mode switching is out of scope (`device.c/test_mode_change`).
 
 ### d3d8/device.c/test_device_window_reset
 Sites: 4811=expected 4814=expected
@@ -2302,14 +2357,6 @@ Sites: 2512=expected 2514=expected
 As `visual.c/z_range_test`: the depth cleared before a `Present` is not
 stored past it.
 
-### d3d8/visual.c/test_vshader_input
-Sites: 8363=real 8365=real 8378=real
-
-The same refusal as `d3d8/device.c/test_shader`, through three of this
-test's own pairs: a declaration with one texture coordinate where the
-shader reads two, one that puts the second coordinate in the wrong register,
-and one without the colour the shader reads. Each create succeeds.
-
 ### d3d8/visual.c/test_max_index16
 Sites: 10320=expected 10322=expected
 
@@ -2330,30 +2377,10 @@ pointer, which per-mip staging does not carry to the upper levels.
 ### d3d8/visual.c/test_map_partial_range
 Sites: 12778=expected
 
-As `visual.c/test_map_partial_range`: a buffer other than a
-`D3DPOOL_DEFAULT` `D3DUSAGE_DYNAMIC` one uploads only the range its `Lock`
-named, so the static `DEFAULT` cases (0 to 2) and the `SYSTEMMEM` ones (9 to
-12) read the red quad. 7 hits.
-
-### d3d8/visual.c/test_pointsize
-Sites: 157=expected
-
-The `+scale` key only, as `visual.c/test_pointsize`: point edges probed to
-the pixel read the resolve's blend. The sites report line 157 because
-`point_match` reads back through `release_surface_readback`, whose own
-`ok()` sets the location the outer `ok()` then reports. 8 hits.
-
-### d3d8/visual.c/test_viewport
-Sites: 245=expected
-
-The `+scale` key only, as `visual.c/test_viewport`: pixels on a viewport
-edge, probed through `check_rect`, read a blend. 16 hits.
-
-### d3d8/visual.c/test_filling_convention
-Sites: 12138=expected
-
-The `+scale` key only, as `visual.c/test_filling_convention`: the small
-targets resampled onto the scaled back buffer. 221 hits.
+As `visual.c/test_map_partial_range`, with the same seven cases: a static
+`D3DPOOL_DEFAULT` or a `D3DPOOL_SYSTEMMEM` vertex buffer uploads only the
+four bytes its `Lock` named, so the green quad written through the pointer
+does not reach the draw, which reads red (`0x00ff0000`).
 
 ### Wide-format offscreen conversion
 

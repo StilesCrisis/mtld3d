@@ -1,7 +1,8 @@
 //! `ValidateVertexShader` and `ValidatePixelShader`, `d3d8.dll`'s exports beside `Direct3DCreate8`.
 //!
-//! Built for `d3d8.dll` alone: of D3D8's functions `libd3d9.dylib` exports
-//! only `Direct3DCreate8`, which is all a native host needs to run a game.
+//! Part of the Win32 side, so built for `d3d8.dll` alone: of D3D8's functions
+//! `libd3d9.dylib` exports only `Direct3DCreate8`, which is all a native host
+//! needs to run a game.
 
 use core::ffi::c_void;
 
@@ -74,7 +75,7 @@ fn report(ok: bool, message: &str, return_errors: i32, errors: *mut *mut c_void)
         } else {
             message
         };
-        crate::com::write_out(errors, crate::platform::heap_string(text));
+        crate::com::write_out(errors, super::heap_string(text));
     }
     if ok { D3D_OK } else { E_FAIL }
 }

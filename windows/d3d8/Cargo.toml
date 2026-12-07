@@ -19,5 +19,8 @@ mtld3d-core = { workspace = true }
 mtld3d-shared = { workspace = true }
 mtld3d-types = { workspace = true }
 
+[target.'cfg(windows)'.dependencies]
+mtld3d-hookable = { workspace = true }
+
 [lints]
 workspace = true
