@@ -100,15 +100,15 @@ fn assert_paced_at(intervals: &[Duration], period: Duration, what: &str) {
     );
 }
 
-/// Under `mode`, a 50 Hz mode's `Present` returns every 20 ms, whatever the panel's rate.
+/// Under `game`, a 50 Hz mode's `Present` returns every 20 ms, whatever the panel's rate.
 #[test]
 fn a_fullscreen_mode_paces_present_at_its_own_refresh_rate() {
-    let h = fullscreen_at("present.clock=mode", 50);
+    let h = fullscreen_at("present.clock=game", 50);
     let intervals = present_intervals(&h, 60);
     assert_paced_at(
         &intervals,
         Duration::from_millis(20),
-        "present.clock=mode at 50 Hz",
+        "present.clock=game at 50 Hz",
     );
 }
 

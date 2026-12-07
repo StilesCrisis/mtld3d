@@ -191,9 +191,9 @@ pub(super) const fn drains(drain: &Drain, period_ns: u64, slow_ns: u64) -> bool 
 /// render queue, and what the choice of frames a slower display shows keeps.
 pub struct ClockPresent {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Signalled by a frame's copy into its slot, with the frame's sequence.
+    /// Signaled by a frame's copy into its slot, with the frame's sequence.
     copied: Retained<ProtocolObject<dyn MTLEvent>>,
-    /// Signalled by a present once it has read its slot, with its sequence.
+    /// Signaled by a present once it has read its slot, with its sequence.
     shown: Retained<ProtocolObject<dyn MTLEvent>>,
     /// The first refresh no frame presented has taken ([`next_free`]; 0: none was presented).
     free_ns: AtomicU64,

@@ -172,7 +172,7 @@ fn present_max_frame_latency_out_of_range_or_garbage_keeps_the_value() {
     }
 }
 
-const MODE: PresentClockSetting = PresentClockSetting::Mode;
+const GAME: PresentClockSetting = PresentClockSetting::Game;
 
 fn clock(value: &str) -> PresentClockSetting {
     parse(None, &format!("present.clock = {value}\n"), None).present_clock
@@ -184,11 +184,11 @@ fn period(num: u64, den: u64) -> PresentClockSetting {
 
 #[test]
 fn present_clock_takes_display_and_mode_in_any_case() {
-    assert_eq!(clock("MODE"), MODE);
+    assert_eq!(clock("GAME"), GAME);
     assert_eq!(
         parse(
             None,
-            "present.clock = mode\npresent.clock = Display\n",
+            "present.clock = game\npresent.clock = Display\n",
             None
         )
         .present_clock,
@@ -224,13 +224,13 @@ fn present_clock_garbage_or_out_of_range_keeps_the_value() {
         "59.9999999",
         ".5",
         "vsync",
-        "mode, 5ms",
+        "game, 5ms",
         "60, 4ms",
     ] {
-        let body = format!("present.clock = mode\npresent.clock = {invalid}\n");
+        let body = format!("present.clock = game\npresent.clock = {invalid}\n");
         assert_eq!(
             parse(None, &body, None).present_clock,
-            MODE,
+            GAME,
             "{invalid:?} is refused"
         );
     }
@@ -239,7 +239,7 @@ fn present_clock_garbage_or_out_of_range_keeps_the_value() {
 #[test]
 fn present_clock_label_names_the_rate() {
     assert_eq!(PresentClockSetting::Display.label(), "display");
-    assert_eq!(MODE.label(), "mode");
+    assert_eq!(GAME.label(), "game");
     assert_eq!(clock("60000/1001").label(), "59.940 Hz");
 }
 
@@ -713,7 +713,7 @@ fn env_override_supports_all_keys() {
         ;memory.vbibRetentionCapMB=256\
         ;memory.pageboxPoolCapMB=96\
         ;present.maxFps=72\
-        ;present.clock=mode\
+        ;present.clock=game\
         ;render.scale=0.5";
     let cfg = parse(None, "", Some(env));
     assert!(cfg.caps_all);
@@ -728,7 +728,7 @@ fn env_override_supports_all_keys() {
     assert_eq!(cfg.vbib_retention_cap_bytes, 256 * 1024 * 1024);
     assert_eq!(cfg.pagebox_pool_cap_bytes, 96 * 1024 * 1024);
     assert_eq!(cfg.present_max_fps, 72);
-    assert_eq!(cfg.present_clock, PresentClockSetting::Mode);
+    assert_eq!(cfg.present_clock, PresentClockSetting::Game);
     assert_eq!(cfg.render_scale_percent, 50);
 }
 

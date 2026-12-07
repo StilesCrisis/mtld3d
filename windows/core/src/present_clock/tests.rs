@@ -162,7 +162,7 @@ fn a_present_a_little_late_keeps_its_tick() {
     assert_eq!(next.release_ns, period.tick(start, 2), "the schedule holds");
 }
 
-/// A frame later than the queue absorbs takes the first tick not before it; the schedule stays.
+/// A frame later than the queue absorbs skips to the next tick still to come; the schedule stays.
 #[test]
 fn a_late_frame_takes_the_first_tick_not_before_now() {
     let period = ntsc();
@@ -173,7 +173,7 @@ fn a_late_frame_takes_the_first_tick_not_before_now() {
     let late = period.tick(start, 10) + 1;
     let tick = clock.next(late, 3);
     assert_eq!(tick.release_ns, late, "its return tick passed: at once");
-    // It took tick 11, the first not before `late`; its return tick is 9.
+    // It took tick 11, the first still to come at `late`; its return tick is 9.
     assert_eq!(tick.tick_ns, period.tick(start, 9));
     // The next takes tick 12 and returns on tick 10, already past, so at once;
     // the one after takes 13 and returns on tick 11, on the original schedule.
@@ -210,29 +210,29 @@ fn a_queue_of_one_returns_on_each_frames_own_tick() {
 
 #[test]
 fn the_clock_paces_only_a_fullscreen_device_on_vertical_blanks() {
-    let mode = PresentClockSetting::Mode;
+    let game = PresentClockSetting::Game;
     assert_eq!(
-        device_clock(mode, &fullscreen(0, D3DPRESENT_INTERVAL_DEFAULT)),
+        device_clock(game, &fullscreen(0, D3DPRESENT_INTERVAL_DEFAULT)),
         ClockPeriod::from_hz(u64::from(DEFAULT_MODE_HZ), 1),
         "0 Hz is 60"
     );
     assert_eq!(
-        device_clock(mode, &fullscreen(120, D3DPRESENT_INTERVAL_ONE)),
+        device_clock(game, &fullscreen(120, D3DPRESENT_INTERVAL_ONE)),
         ClockPeriod::from_hz(120, 1)
     );
     assert_eq!(
-        device_clock(mode, &fullscreen(120, D3DPRESENT_INTERVAL_TWO)),
+        device_clock(game, &fullscreen(120, D3DPRESENT_INTERVAL_TWO)),
         ClockPeriod::from_hz(60, 1),
         "a divided interval returns on every second tick"
     );
     assert_eq!(
-        device_clock(mode, &fullscreen(120, D3DPRESENT_INTERVAL_IMMEDIATE)),
+        device_clock(game, &fullscreen(120, D3DPRESENT_INTERVAL_IMMEDIATE)),
         None,
         "IMMEDIATE waits for no refresh"
     );
     let mut windowed = fullscreen(120, D3DPRESENT_INTERVAL_ONE);
     windowed.windowed = 1;
-    assert_eq!(device_clock(mode, &windowed), None, "windowed");
+    assert_eq!(device_clock(game, &windowed), None, "windowed");
     assert_eq!(
         device_clock(
             PresentClockSetting::Display,
