@@ -48,6 +48,7 @@ use mtld3d_core::{
         is_dxt_format, linear_mip_size, linear_row_pitch, map_d3d_format, resolve_mip_levels,
     },
     ids::{BufferId, ProgramId, TextureId},
+    native_host::{PresentParamsCall, PresentParamsSite, around_present_params},
     page_box::PageBox,
     passes::BackbufferContents,
     perf::{
@@ -5474,6 +5475,27 @@ extern "system" fn device_create_additional_swap_chain(
     swap_chain: *mut *mut c_void,
 ) -> i32 {
     let _api = device_api_lock(this);
+    let site = PresentParamsSite {
+        kind: PresentParamsCall::CreateAdditionalSwapChain,
+        device: this,
+        pp9: present_params,
+        mode: None,
+    };
+    around_present_params(
+        site,
+        || creation_focus_window(this),
+        |_| create_additional_swap_chain_body(this, present_params, swap_chain),
+    )
+}
+
+/// `CreateAdditionalSwapChain` past the host's present-parameters hook.
+///
+/// The caller holds the API lock.
+fn create_additional_swap_chain_body(
+    this: *mut c_void,
+    present_params: *mut c_void,
+    swap_chain: *mut *mut c_void,
+) -> i32 {
     let _timer = device_timer(this, DeviceSubCategory::Misc);
     // Nowhere to hand the chain to: refused before it is made, since a chain
     // nobody holds would keep its device reference for good.
@@ -5664,9 +5686,34 @@ extern "system" fn device_get_number_of_swap_chains(this: *mut c_void) -> u32 {
 
 extern "system" fn device_reset(this: *mut c_void, present_params: *mut c_void) -> i32 {
     let _api = device_api_lock(this);
-    let _timer = device_timer(this, DeviceSubCategory::Misc);
-    let hr = reset_impl(this, present_params, ResetCall::Reset);
-    reported_state_code(this, hr)
+    let site = PresentParamsSite {
+        kind: PresentParamsCall::Reset,
+        device: this,
+        pp9: present_params,
+        mode: None,
+    };
+    around_present_params(
+        site,
+        || creation_focus_window(this),
+        |_| {
+            let _timer = device_timer(this, DeviceSubCategory::Misc);
+            let hr = reset_impl(this, present_params, ResetCall::Reset);
+            reported_state_code(this, hr)
+        },
+    )
+}
+
+/// The focus window the device behind `this` was created with; null for a null device.
+///
+/// What the host's present-parameters hook is told for a `Reset` or an
+/// additional swap chain. Set at creation and never changed, so it is read
+/// without the API lock.
+pub fn creation_focus_window(this: *mut c_void) -> *mut c_void {
+    // SAFETY: vtable thunk argument; `this` is null or *mut Direct3DDevice9
+    // per the IDirect3DDevice9 ABI.
+    unsafe { InPtr::<Direct3DDevice9>::opt(this) }.map_or(core::ptr::null_mut(), |obj| {
+        obj.inner().creation_focus_window as *mut c_void
+    })
 }
 
 /// Whether the last `Reset` of the device behind `this` was refused for the resources still held.
