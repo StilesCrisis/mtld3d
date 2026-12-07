@@ -11,6 +11,7 @@ use core::ffi::c_void;
 
 use mtld3d_core::{
     extended::{ex_create_usage_valid, frame_latency},
+    native_host::{PresentParamsCall, PresentParamsSite, around_present_params},
     perf::DeviceSubCategory,
 };
 use mtld3d_shared::{InPtr, InPtrMut, OutPtr};
@@ -337,6 +338,23 @@ pub extern "system" fn reset_ex(
     mode: *mut c_void,
 ) -> i32 {
     let _api = device_api_lock(this);
+    let site = PresentParamsSite {
+        kind: PresentParamsCall::Reset,
+        device: this,
+        pp9: present_params,
+        mode: Some(mode),
+    };
+    around_present_params(
+        site,
+        || super::creation_focus_window(this),
+        |mode| reset_ex_body(this, present_params, mode),
+    )
+}
+
+/// `ResetEx` past the host's present-parameters hook, on the mode it left.
+///
+/// The caller holds the API lock.
+fn reset_ex_body(this: *mut c_void, present_params: *mut c_void, mode: *mut c_void) -> i32 {
     let _timer = device_timer(this, DeviceSubCategory::Misc);
     if present_params.is_null() {
         mtld3d_shared::log_once_warn!(

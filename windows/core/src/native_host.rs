@@ -280,3 +280,106 @@ pub fn get() -> Option<&'static NativeHost> {
     unsafe { host.as_ref() }
 }
 
+/// Which call a present-parameters hook runs around, its `kind` argument.
+#[repr(i32)]
+pub enum PresentParamsCall {
+    /// `IDirect3D9::CreateDevice` or `IDirect3D9Ex::CreateDeviceEx`.
+    CreateDevice = 0,
+    /// `IDirect3DDevice9::Reset` or `IDirect3DDevice9Ex::ResetEx`.
+    Reset = 1,
+    /// `IDirect3DDevice9::CreateAdditionalSwapChain`.
+    CreateAdditionalSwapChain = 2,
+}
+
+/// A host's hook on the present parameters of every device and swap chain made or reset.
+///
+/// `d3d9metal_set_present_params_hook` in `include/d3d9metal.h`:
+/// `hook(user, kind, device, pp9, focus, mode, after)`, with `after` 0 just
+/// before the call, where the host may change `*pp9` and replace `*mode`, and
+/// 1 just after it returns, where the host puts back what it changed. `mode`
+/// is the address of the Ex calls' display-mode pointer, null for the others.
+pub type PresentParamsHookFn = unsafe extern "C" fn(
+    user: *mut c_void,
+    kind: i32,
+    device: *mut c_void,
+    pp9: *mut c_void,
+    focus: *mut c_void,
+    mode: *mut *mut c_void,
+    after: i32,
+);
+
+/// The installed present-parameters hook and its `user`, as an address.
+///
+/// A static on the process-wide argument, as [`HOST`]: one process has one
+/// host application, which sets the hook once for every device the process
+/// makes, through Direct3D 9 or the Direct3D 8 frontend on it.
+static PRESENT_PARAMS_HOOK: std::sync::Mutex<Option<(PresentParamsHookFn, usize)>> =
+    std::sync::Mutex::new(None);
+
+/// Install the host's present-parameters hook, or remove it with `None`.
+///
+/// # Safety
+///
+/// `hook`, when not `None`, must stay callable with `user` from any thread
+/// that creates or resets a device or creates a swap chain, until it is
+/// replaced or removed.
+pub unsafe fn set_present_params_hook(hook: Option<PresentParamsHookFn>, user: *mut c_void) {
+    *PRESENT_PARAMS_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) =
+        hook.map(|hook| (hook, user as usize));
+}
+
+/// What a present-parameters call hands the hook.
+pub struct PresentParamsSite {
+    pub kind: PresentParamsCall,
+    /// The `IDirect3DDevice9` the call is on; null for `CreateDevice`.
+    pub device: *mut c_void,
+    /// The caller's `D3DPRESENT_PARAMETERS`.
+    pub pp9: *mut c_void,
+    /// The display-mode pointer of an Ex call, which may be null; `None` for the others.
+    pub mode: Option<*mut c_void>,
+}
+
+/// Run `call` between the host hook's two calls, handing it the display mode the hook left.
+///
+/// `call` gets the mode pointer an Ex call goes on with, null for the others.
+///
+/// Without a hook, which every build but the host-table one has, or for null
+/// parameters, `call` runs alone with the caller's mode and `focus` is not
+/// asked for. The hook runs on the calling thread, inside a device's API lock
+/// for the calls on a device, as every device entry point holds it.
+pub fn around_present_params(
+    site: PresentParamsSite,
+    focus: impl FnOnce() -> *mut c_void,
+    call: impl FnOnce(*mut c_void) -> i32,
+) -> i32 {
+    let installed = *PRESENT_PARAMS_HOOK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let Some((hook, user)) = installed.filter(|_| !site.pp9.is_null()) else {
+        return call(site.mode.unwrap_or(core::ptr::null_mut()));
+    };
+    let user = user as *mut c_void;
+    let focus = focus();
+    let kind = site.kind as i32;
+    let mut mode = site.mode.unwrap_or(core::ptr::null_mut());
+    // Only an Ex call has a mode to replace, null or not; the others hand the
+    // hook no slot, which is how it tells them apart.
+    let slot = if site.mode.is_some() {
+        &raw mut mode
+    } else {
+        core::ptr::null_mut()
+    };
+    // SAFETY: `set_present_params_hook`'s contract keeps the hook callable
+    // with `user`; `pp9` is the caller's live parameters and `slot` null or a
+    // live local.
+    unsafe { hook(user, kind, site.device, site.pp9, focus, slot, 0) };
+    let hr = call(mode);
+    // SAFETY: as above.
+    unsafe { hook(user, kind, site.device, site.pp9, focus, slot, 1) };
+    hr
+}
+
+#[cfg(test)]
+mod tests;

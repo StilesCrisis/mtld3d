@@ -214,6 +214,55 @@ pub unsafe extern "C" fn d3d9metal_take_presented(
     u32::try_from(mtld3d_shared::present_clock::take_shown(out)).unwrap_or(u32::MAX)
 }
 
+/// `d3d9metal_d3d8_device9`: the `IDirect3DDevice9` under a D3D8 device, with a reference.
+///
+/// `D3D_OK` and the device in `*out`, which the host releases. A null `out`,
+/// and a `device8` that is null or no D3D8 device of this library, are
+/// `D3DERR_INVALIDCALL`, the latter with `*out` set to null. The D3D8 device
+/// shares the D3D9 device's count, so the reference keeps both alive.
+///
+/// # Safety
+///
+/// `device8` is null or a live COM object; `out` is null or writable.
+#[unsafe(export_name = "d3d9metal_d3d8_device9")]
+pub unsafe extern "C" fn d3d9metal_d3d8_device9(
+    device8: *mut c_void,
+    out: *mut *mut c_void,
+) -> i32 {
+    if out.is_null() {
+        return D3DERR_INVALIDCALL;
+    }
+    let device9 = d3d8::device9_of(device8);
+    // SAFETY: `out` is non-null and, per the caller's contract, writable.
+    unsafe { out.write(device9.unwrap_or(core::ptr::null_mut())) };
+    if device9.is_some() {
+        D3D_OK
+    } else {
+        D3DERR_INVALIDCALL
+    }
+}
+
+/// `d3d9metal_set_present_params_hook`: the host's hook on every device's present parameters.
+///
+/// The hook runs around every `CreateDevice`, `CreateDeviceEx`, `Reset`,
+/// `ResetEx` and `CreateAdditionalSwapChain`, those the Direct3D 8 frontend
+/// makes included ([`mtld3d_core::native_host::around_present_params`]). A
+/// null `hook` removes it.
+///
+/// # Safety
+///
+/// `hook`, when not null, must stay callable with `user` from any thread that
+/// creates or resets a device or creates a swap chain, until it is replaced
+/// or removed.
+#[unsafe(export_name = "d3d9metal_set_present_params_hook")]
+pub unsafe extern "C" fn d3d9metal_set_present_params_hook(
+    hook: Option<mtld3d_core::native_host::PresentParamsHookFn>,
+    user: *mut c_void,
+) {
+    // SAFETY: the caller's contract is the setter's.
+    unsafe { mtld3d_core::native_host::set_present_params_hook(hook, user) };
+}
+
 /// Where Lock memory comes from: the host's source once named, else the global allocator.
 pub fn lock_pages() -> PageSource {
     if mtld3d_lock_memory::has_source() {
