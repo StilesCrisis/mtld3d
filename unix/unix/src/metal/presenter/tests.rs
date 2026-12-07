@@ -422,6 +422,144 @@ fn a_full_queue_drains_by_one_frame_a_second() {
     }));
 }
 
+/// A frame is late once it reaches the screen over a refresh and a half after its time.
+#[test]
+fn a_frame_a_refresh_and_a_half_past_its_time_was_shown_late() {
+    const REFRESH_120_NS: u64 = 8_333_333;
+    let due = 1_000_000_000;
+    assert!(
+        !clock::shown_late(due, due + 3_000_000, REFRESH_120_NS),
+        "on its refresh"
+    );
+    assert!(
+        !clock::shown_late(due, due + 12_000_000, REFRESH_120_NS),
+        "a refresh after its time, as the clock's phase drifts against the panel's"
+    );
+    assert!(
+        clock::shown_late(due, due + 15_900_000, REFRESH_120_NS),
+        "behind a frame the display still had to show"
+    );
+    assert!(
+        !clock::shown_late(due, due - 1_000_000, REFRESH_120_NS),
+        "early"
+    );
+}
+
+/// A run of late frames drops one, at most once an interval, and not after futile drops.
+#[test]
+fn a_late_queue_drains_after_a_run_of_late_frames() {
+    const S: u64 = 1_000_000_000;
+    let due = || clock::LateDrain {
+        run: clock::LATE_RUN,
+        futile: 0,
+        now_ns: 10 * S,
+        dropped_at_ns: 0,
+        interval_ns: S,
+    };
+    assert!(clock::late_queue_drains(&due()));
+    assert!(
+        !clock::late_queue_drains(&clock::LateDrain {
+            run: clock::LATE_RUN - 1,
+            ..due()
+        }),
+        "too short a run"
+    );
+    assert!(
+        !clock::late_queue_drains(&clock::LateDrain {
+            dropped_at_ns: 10 * S - S / 2,
+            ..due()
+        }),
+        "within the interval of the last drop"
+    );
+    assert!(clock::late_queue_drains(&clock::LateDrain {
+        dropped_at_ns: 9 * S,
+        ..due()
+    }));
+    assert!(
+        !clock::late_queue_drains(&clock::LateDrain {
+            futile: clock::MAX_FUTILE_DROPS,
+            ..due()
+        }),
+        "drops in a row that left frames as late"
+    );
+}
+
+/// A drop that left frames as late doubles the next wait, to a cap; one that helped resets it.
+#[test]
+fn a_drop_that_did_not_help_waits_longer_for_the_next() {
+    const S: u64 = 1_000_000_000;
+    assert_eq!(clock::next_interval(S, true), 2 * S);
+    assert_eq!(
+        clock::next_interval(16 * S, true),
+        clock::MAX_LATE_DRAIN_INTERVAL_NS
+    );
+    assert_eq!(
+        clock::next_interval(clock::MAX_LATE_DRAIN_INTERVAL_NS, true),
+        clock::MAX_LATE_DRAIN_INTERVAL_NS
+    );
+    assert_eq!(clock::next_interval(8 * S, false), S);
+}
+
+/// Shown frames `from..from + n`, all late or all on time; the sequence after them.
+fn note_run(late: &clock::LateQueue, from: u64, n: u32, is_late: bool) -> u64 {
+    for seq in from..from + u64::from(n) {
+        late.note_shown(seq, is_late);
+    }
+    from + u64::from(n)
+}
+
+/// The late queue counts its runs from presented handlers and judges a drop by the frame after it.
+#[test]
+fn the_late_queue_counts_a_run_and_judges_its_drops() {
+    const S: u64 = 1_000_000_000;
+    let late = clock::LateQueue::new();
+    let next = note_run(&late, 1, clock::LATE_RUN - 1, true);
+    assert!(!late.drains(next, 10 * S), "one frame short of a run");
+    late.note_shown(next, false);
+    let next = note_run(&late, next + 1, clock::LATE_RUN, true);
+    assert!(late.drains(next, 10 * S), "a whole run of late frames");
+    assert!(!late.drains(next + 1, 10 * S), "the drop restarted the run");
+    // A frame committed before the drop says nothing of it.
+    late.note_shown(next - 1, true);
+    // The first frame after it, still late: the drop did not help.
+    let after = note_run(&late, next + 1, clock::LATE_RUN + 1, true);
+    assert!(
+        !late.drains(after, 11 * S),
+        "a second after a drop that did not help"
+    );
+    assert!(late.drains(after, 12 * S), "two seconds after it");
+    // The first frame after this one on time: the wait is a second again.
+    late.note_shown(after + 1, false);
+    let next = note_run(&late, after + 2, clock::LATE_RUN, true);
+    assert!(late.drains(next, 13 * S));
+}
+
+/// Drops that leave frames as late stop until a run of frames is on time again.
+#[test]
+fn futile_drops_stop_until_frames_are_on_time() {
+    let late = clock::LateQueue::new();
+    let mut seq = 1;
+    let mut now = 10_000_000_000;
+    for _ in 0..clock::MAX_FUTILE_DROPS {
+        seq = note_run(&late, seq, clock::LATE_RUN, true);
+        assert!(late.drains(seq, now));
+        // The frame after the drop, and a run behind it: all still late.
+        seq = note_run(&late, seq + 1, clock::LATE_RUN, true);
+        now += clock::MAX_LATE_DRAIN_INTERVAL_NS;
+    }
+    assert!(
+        !late.drains(seq, now),
+        "a latency no drop shortens costs only a few frames"
+    );
+    // A short spell on time is not enough; a whole run is.
+    seq = note_run(&late, seq, clock::LATE_RUN - 1, false);
+    seq = note_run(&late, seq, clock::LATE_RUN, true);
+    assert!(!late.drains(seq, now));
+    seq = note_run(&late, seq, clock::LATE_RUN, false);
+    seq = note_run(&late, seq, clock::LATE_RUN, true);
+    assert!(late.drains(seq, now), "frames were on time again");
+}
+
 /// A packet carries its schedule, and a state makes no clock queue before a clocked frame.
 #[test]
 fn a_schedule_rides_the_packet_and_marks_it_clocked() {

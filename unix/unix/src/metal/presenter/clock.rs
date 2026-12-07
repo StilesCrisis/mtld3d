@@ -27,6 +27,12 @@
 //!   empty a queue of presents that stays full ([`drains`]). A game held to
 //!   the display's rate never has two frames waiting, so nothing else would
 //!   ever drop one and the queue would stay full.
+//! * On a display that shows every frame of the clock, a frame is dropped
+//!   when frames keep reaching the screen over a refresh and a half after
+//!   their time ([`LateQueue`]). The display shows one frame a refresh, so a
+//!   burst of late frames (a game catching up after a load) leaves its queue
+//!   a frame deeper than its time needs, and a game at the display's rate
+//!   never lets it empty: every frame after it is shown a refresh late.
 //!
 //! A frame is shown a fixed headroom after the tick its `Present` returned
 //! on, room for its GPU work ([`ClockSchedule::for_frame`]).
@@ -40,7 +46,7 @@
 use std::{
     sync::{
         Arc, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -72,6 +78,18 @@ use crate::{
         record::DeviceRecord,
     },
 };
+
+/// At most one frame is dropped to empty the display's queue in this long.
+const DRAIN_INTERVAL_NS: u64 = 1_000_000_000;
+
+/// Frames in a row shown late ([`shown_late`]) before one is dropped: a quarter second at 120 Hz.
+pub(super) const LATE_RUN: u32 = 30;
+
+/// The longest a drop that left frames as late as before puts off the next ([`next_interval`]).
+pub(super) const MAX_LATE_DRAIN_INTERVAL_NS: u64 = 32 * DRAIN_INTERVAL_NS;
+
+/// Drops in a row that left frames as late, after which none is tried until frames are on time.
+pub(super) const MAX_FUTILE_DROPS: u32 = 3;
 
 /// When a clocked frame is shown, its tick, and the period of the clock that named it.
 ///
@@ -110,8 +128,142 @@ impl ClockSchedule {
     }
 }
 
-/// At most one frame is dropped to empty the display's queue in this long.
-const DRAIN_INTERVAL_NS: u64 = 1_000_000_000;
+/// Whether a frame due at `due_ns` and shown at `shown_ns` reached the screen late.
+///
+/// Later than a refresh and a half after its time: a frame with nothing
+/// ahead of it in the display's queue is shown on the first refresh its
+/// time and its GPU work allow, within a refresh of its time, and one waiting
+/// behind a frame the display still has to show takes a refresh more.
+pub(super) const fn shown_late(due_ns: u64, shown_ns: u64, refresh_ns: u64) -> bool {
+    shown_ns > due_ns.saturating_add(refresh_ns / 2 * 3)
+}
+
+/// What the choice to drop a frame for a late display queue goes by.
+pub(super) struct LateDrain {
+    /// Frames shown late in a row.
+    pub run: u32,
+    /// Drops in a row that left frames as late as before.
+    pub futile: u32,
+    pub now_ns: u64,
+    /// When a frame was last dropped for it (0: never).
+    pub dropped_at_ns: u64,
+    /// How long a drop waits after the one before ([`next_interval`]).
+    pub interval_ns: u64,
+}
+
+/// Whether a frame is dropped to take one out of the display's queue.
+///
+/// The last [`LATE_RUN`] frames shown were all late, no frame was dropped
+/// for it in the last interval, and the drops before it did not all leave
+/// frames as late ([`MAX_FUTILE_DROPS`]): a latency no drop shortens (a
+/// compositor's, or a panel held below its rate) costs a few frames, not
+/// one every interval for as long as it lasts.
+pub(super) const fn late_queue_drains(drain: &LateDrain) -> bool {
+    drain.run >= LATE_RUN
+        && drain.futile < MAX_FUTILE_DROPS
+        && (drain.dropped_at_ns == 0
+            || drain.now_ns.saturating_sub(drain.dropped_at_ns) >= drain.interval_ns)
+}
+
+/// How long the next drop for a late queue waits, after one that left the next frame `still_late`.
+///
+/// A drop that helped keeps the wait at a second, for the frames a long
+/// burst queued. One that did not doubles it, up to
+/// [`MAX_LATE_DRAIN_INTERVAL_NS`].
+pub(super) const fn next_interval(interval_ns: u64, still_late: bool) -> u64 {
+    if !still_late {
+        return DRAIN_INTERVAL_NS;
+    }
+    let doubled = interval_ns.saturating_mul(2);
+    if doubled < MAX_LATE_DRAIN_INTERVAL_NS {
+        doubled
+    } else {
+        MAX_LATE_DRAIN_INTERVAL_NS
+    }
+}
+
+/// What dropping frames to empty a display's late queue keeps, between presents.
+///
+/// Presented handlers write the runs of late and on-time frames on Metal's
+/// threads; the presenter reads them, drops, and records the drop.
+pub(super) struct LateQueue {
+    /// Frames shown late in a row, as their presented handlers ran.
+    run: AtomicU32,
+    /// Frames shown on time in a row; a whole [`LATE_RUN`] of them clears `futile`.
+    on_time: AtomicU32,
+    /// Drops in a row whose next frame was still late.
+    futile: AtomicU32,
+    /// When a frame was last dropped for it (0: never).
+    dropped_at_ns: AtomicU64,
+    /// How long a drop waits after the one before ([`next_interval`]).
+    interval_ns: AtomicU64,
+    /// The frame last dropped, until the first frame shown after it judges the drop (0: none).
+    judged_after: AtomicU64,
+}
+
+impl LateQueue {
+    pub(super) const fn new() -> Self {
+        Self {
+            run: AtomicU32::new(0),
+            on_time: AtomicU32::new(0),
+            futile: AtomicU32::new(0),
+            dropped_at_ns: AtomicU64::new(0),
+            interval_ns: AtomicU64::new(DRAIN_INTERVAL_NS),
+            judged_after: AtomicU64::new(0),
+        }
+    }
+
+    /// Count frame `seq`, shown `late` or not, and judge the last drop by the first frame after it.
+    pub(super) fn note_shown(&self, seq: u64, late: bool) {
+        if late {
+            self.run.fetch_add(1, Ordering::Relaxed);
+            self.on_time.store(0, Ordering::Relaxed);
+        } else {
+            self.run.store(0, Ordering::Relaxed);
+            if self.on_time.fetch_add(1, Ordering::Relaxed) + 1 >= LATE_RUN {
+                self.futile.store(0, Ordering::Relaxed);
+            }
+        }
+        let dropped = self.judged_after.load(Ordering::Relaxed);
+        if dropped != 0
+            && seq > dropped
+            && self
+                .judged_after
+                .compare_exchange(dropped, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+        {
+            let interval = self.interval_ns.load(Ordering::Relaxed);
+            self.interval_ns
+                .store(next_interval(interval, late), Ordering::Relaxed);
+            if late {
+                self.futile.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Forget the frames counted so far: they were shown on a display that drops its own.
+    pub(super) fn forget_run(&self) {
+        self.run.store(0, Ordering::Relaxed);
+        self.on_time.store(0, Ordering::Relaxed);
+    }
+
+    /// Whether the presenter drops frame `seq` at `now_ns`; recorded as the last drop when it does.
+    pub(super) fn drains(&self, seq: u64, now_ns: u64) -> bool {
+        if !late_queue_drains(&LateDrain {
+            run: self.run.load(Ordering::Relaxed),
+            futile: self.futile.load(Ordering::Relaxed),
+            now_ns,
+            dropped_at_ns: self.dropped_at_ns.load(Ordering::Relaxed),
+            interval_ns: self.interval_ns.load(Ordering::Relaxed),
+        }) {
+            return false;
+        }
+        self.run.store(0, Ordering::Relaxed);
+        self.dropped_at_ns.store(now_ns, Ordering::Relaxed);
+        self.judged_after.store(seq, Ordering::Relaxed);
+        true
+    }
+}
 
 /// Slots a present-bearing frame copies into under a present clock.
 pub const CLOCK_SLOTS: usize = 4;
@@ -208,6 +360,8 @@ pub struct ClockPresent {
     last_present_ns: Arc<AtomicU64>,
     /// When a frame was last dropped to empty the display's queue (0: never).
     last_drain_ns: AtomicU64,
+    /// The frames shown late, and the drops that empty the display's queue ([`LateQueue`]).
+    late: Arc<LateQueue>,
 }
 
 // SAFETY: Apple documents command queues as thread-safe (any thread creates
@@ -258,6 +412,7 @@ impl ClockPresent {
             free_ns: AtomicU64::new(0),
             last_present_ns: Arc::new(AtomicU64::new(0)),
             last_drain_ns: AtomicU64::new(0),
+            late: Arc::new(LateQueue::new()),
         })
     }
 
@@ -384,6 +539,11 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
         drop_all(state);
         return true;
     };
+    let refresh = attachment.as_deref().map_or(0, refresh_ns);
+    // Before a drawable is taken, so the drop leaves the pool as it was.
+    if drop_for_late_queue(record, clock, refresh) {
+        return true;
+    }
     let screen = attachment
         .as_deref()
         .map_or(ScreenPixels::UNKNOWN, attachment::Attachment::screen_pixels);
@@ -467,12 +627,12 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
         },
     );
     cb.encodeSignalEvent_value(&clock.shown, seq);
+    watch_lateness(clock, &drawable, schedule, seq, refresh);
     #[cfg(native_host)]
     note_for_host_when_shown(record, &drawable, schedule);
     if let Some(slot) = inner.slots[index].as_mut() {
         slot.shown = seq;
     }
-    let refresh = attachment.as_deref().map_or(0, refresh_ns);
     super::super::upscale::retire_evicted(&cb, record.upscale());
     let present_ptr = state.present_retired_ptr();
     let committed_ns = host_clock::now_ns();
@@ -608,6 +768,79 @@ fn unshowable(
     }
     clock.last_drain_ns.store(now_ns, Ordering::Relaxed);
     true
+}
+
+/// Drop the oldest frame waiting if the display's queue stays a frame deep ([`LateQueue`]).
+///
+/// Only a clocked frame on a display that shows every frame of the clock,
+/// its refresh known: a slower one drops its own ([`unshowable`]).
+fn drop_for_late_queue(record: &DeviceRecord, clock: &ClockPresent, refresh_ns: u64) -> bool {
+    let state = record.present();
+    let mut inner = state.lock();
+    let now_ns = host_clock::now_ns();
+    // A newer frame already due: the older gives way anyway, and dropping it
+    // here would take nothing more out of the display's queue.
+    let newer_due = inner
+        .pending
+        .get(1)
+        .is_some_and(|next| next.schedule.at_ns <= now_ns);
+    let dropped = inner
+        .pending
+        .front()
+        .map(|front| (front.seq, front.schedule))
+        .filter(|&(seq, schedule)| {
+            refresh_ns != 0
+                && schedule.clocked()
+                && slow_present_ns(schedule.period_ns, refresh_ns).is_none()
+                && !newer_due
+                && clock.late.drains(seq, now_ns)
+        });
+    let Some((seq, _)) = dropped else {
+        drop(inner);
+        return false;
+    };
+    mtld3d_shared::crumb!("clock:late-queue", seq);
+    #[cfg(native_host)]
+    if let Some((_, schedule)) = dropped {
+        note_for_host(record, schedule, 0.0);
+    }
+    pop_and_drop(&mut inner, state);
+    true
+}
+
+/// Count, when the display shows `drawable`, whether its frame reached the screen late.
+fn watch_lateness(
+    clock: &ClockPresent,
+    drawable: &ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
+    schedule: ClockSchedule,
+    seq: u64,
+    refresh_ns: u64,
+) {
+    use objc2_metal::MTLDrawable as _;
+    if !schedule.clocked() || refresh_ns == 0 {
+        return;
+    }
+    // A display slower than the clock shows its frames late by design.
+    if slow_present_ns(schedule.period_ns, refresh_ns).is_some() {
+        clock.late.forget_run();
+        return;
+    }
+    let late = Arc::clone(&clock.late);
+    let handler = RcBlock::new(
+        move |drawable: core::ptr::NonNull<ProtocolObject<dyn objc2_metal::MTLDrawable>>| {
+            // SAFETY: Metal invokes the block with the presented drawable;
+            // the pointer is valid for the handler's duration.
+            let presented_s = unsafe { drawable.as_ref() }.presentedTime();
+            // A drawable never shown (0) says nothing about the queue.
+            if presented_s > 0.0 {
+                let shown_ns = super::super::layer::host_seconds_to_ns(presented_s);
+                late.note_shown(seq, shown_late(schedule.at_ns, shown_ns, refresh_ns));
+            }
+        },
+    );
+    // SAFETY: objc2 typed binding; Metal copies (retains) the block on
+    // registration, so the local `handler` may drop when this returns.
+    unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
 }
 
 /// Drop every frame waiting: its window shows nothing, or no drawable came.
