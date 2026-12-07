@@ -112,6 +112,16 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   `TWO`, `THREE` and `FOUR` at the reported mode's refresh rate over two,
   three and four, and `IMMEDIATE` runs free. `present.maxFps` lowers any of
   them.
+- A present clock for fullscreen devices: under `present.clock = mode`, or a
+  rate in hertz, a fullscreen device presenting on vertical blanks returns
+  from `Present` on a steady clock at its mode's refresh rate (or the rate
+  named), whatever the panel's rate, and each frame is shown at the time its
+  tick names with `presentDrawable:atTime:`, a headroom after its tick
+  that leaves room for the frame's GPU work: learned from when frames finish
+  (from 1 ms, rising at once on persistent lateness, drifting down slowly),
+  or pinned in the value (`mode, 5ms`). A divided interval returns on every second,
+  third or fourth tick, and a `Reset` that changes the mode, the interval or
+  windowed starts the clock again.
 - A maximum frame latency: `Present` returns only once the frame the
   device's latency counts back from has finished, so at most that many
   presented frames are outstanding: 3 by default, what an extended device's
@@ -468,6 +478,10 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   has returned `D3D_OK`, so the refusal is logged and the texture samples as
   opaque black, where D3D9 answers the create with an out-of-memory error.
   No knob.
+- A fullscreen device's `Present` with vsync returns at the panel's refresh,
+  not at the refresh rate of the mode the game set, so a game that times
+  itself by its presents runs at the panel's rate. `present.clock`, `display`
+  by default; `mode` returns at the mode's rate.
 - `D3DRS_MULTISAMPLEANTIALIAS = FALSE` is ignored. No knob.
 - A `D3DSAMP_BORDERCOLOR` other than transparent black, opaque black or
   opaque white reads as opaque black under `D3DTADDRESS_BORDER`; D3D9

@@ -64,6 +64,7 @@ use mtld3d_shared::{
     CopyBufferToTextureInfo, CopyTextureSubRectInfo, ExtraColorDesc, MetalHandle, PassDescriptor,
     TextureCreateDesc,
     encoder_protocol::EncoderSubmitMode,
+    frame_metadata::{PresentSchedule, ScheduleFlags},
     mtl::{
         BufferKind, ClearQuadFlags, CullMode, DestroyKind, LoadAction, PRESENT_PIPELINE_DEPTH,
         PixelFormat, PresentWaitPolicy, PrimitiveType, StorageMode, StoreAction, Swizzle,
@@ -1278,6 +1279,11 @@ pub struct FrameEncoder {
     /// emits when the counts have been stable + nonzero for ≥1 second of TSC
     /// cycles.
     compile_stats: CompileStats,
+    /// Whether a shader library or pipeline was installed since the last presenting frame.
+    ///
+    /// A build delays the frame it lands in, so a present clock's headroom
+    /// governor leaves that frame out ([`ScheduleFlags::STALLED`]).
+    built_since_present: bool,
     /// The builds waiting for a compile worker, shared with this encoder's workers.
     compile_queue: Arc<compile::CompileQueue>,
     /// Finished builds coming back from the workers, installed by `drain_compile_results`.
@@ -1821,6 +1827,7 @@ impl FrameEncoder {
             fan_index_buffer: FanIndexBuffer::EMPTY,
             visibility: VisibilityQueryState::new(gpu_caps.visibility_buffer_slots()),
             compile_stats: CompileStats::new(),
+            built_since_present: false,
             compile_queue,
             compile_results,
             pending_libs: FxHashMap::default(),
@@ -10397,6 +10404,15 @@ fn finalize_submit(
             MetalHandle::NULL
         } else {
             frame.view_handle()
+        },
+        present_schedule: if no_present {
+            PresentSchedule::NONE
+        } else {
+            let mut schedule = frame.header().present_schedule;
+            if core::mem::take(&mut enc.built_since_present) {
+                schedule.flags |= ScheduleFlags::STALLED;
+            }
+            schedule
         },
         submit_seq: frame.header().submit_seq,
         // SAFETY: the device retains these atomics through encoder/submit joins,
