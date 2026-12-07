@@ -118,8 +118,7 @@ impl ClockPeriod {
 
 /// `present.clock`: what a fullscreen device's `Present` is paced by.
 ///
-/// How long after its tick a clocked frame is shown, its headroom, the
-/// presenter learns from how long after their ticks frames finish.
+/// A clocked frame is shown a fixed headroom after its tick, room for its GPU work.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PresentClockSetting {
     /// The display: `Present` returns at the panel's refresh, capped by `present.maxFps`.
@@ -273,8 +272,6 @@ pub struct Tick {
     pub tick_ns: u64,
     /// When the `Present` came.
     pub presented_ns: u64,
-    /// Whether this is the clock's first tick.
-    pub first: bool,
 }
 
 /// One device's present clock: its period and the ticks its presents have taken.
@@ -324,7 +321,6 @@ impl TickClock {
                 release_ns: now,
                 tick_ns: now,
                 presented_ns: now,
-                first: true,
             };
         };
         let mut k = self.k + 1;
@@ -341,7 +337,6 @@ impl TickClock {
             release_ns: returns_on.max(now),
             tick_ns: returns_on,
             presented_ns: now,
-            first: false,
         }
     }
 }

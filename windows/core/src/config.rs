@@ -278,8 +278,8 @@ pub struct Mtld3dConfig {
     /// the time its tick names, so a game that times itself by its presents
     /// runs at its own speed on any panel. A rate in hertz, decimal or a
     /// ratio of integers (`59.94`, `60000/1001`), paces at that rate
-    /// whatever the mode. How long after its tick a frame is shown, its
-    /// headroom, the presenter learns. Only a fullscreen device whose
+    /// whatever the mode. A frame is shown 6.25 ms after its tick, its
+    /// headroom. Only a fullscreen device whose
     /// interval waits for vertical blanks is paced by a clock. Default: `display`. File key:
     /// `present.clock`.
     pub present_clock: PresentClockSetting,
