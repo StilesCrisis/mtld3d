@@ -201,6 +201,43 @@ pub struct ClockPresent {
     last_drain_ns: AtomicU64,
     /// The headroom learned from when frames finish, fed by their completion handlers.
     governor: Arc<Mutex<HeadroomGovernor>>,
+    /// TRACE (test builds only): every finished clocked frame, one CSV line each,
+    /// to the file `MTLD3D_CLOCK_TRACE` names with the process id appended.
+    trace: Option<Arc<Mutex<ClockTrace>>>,
+}
+
+/// TRACE: the CSV writer behind `MTLD3D_CLOCK_TRACE`.
+struct ClockTrace {
+    out: std::io::BufWriter<std::fs::File>,
+    lines: u32,
+}
+
+impl ClockTrace {
+    fn open() -> Option<Arc<Mutex<Self>>> {
+        use std::io::Write as _;
+        let base = std::env::var_os("MTLD3D_CLOCK_TRACE")?;
+        let mut path = std::path::PathBuf::from(base);
+        path.as_mut_os_string().push(format!(".{}.csv", std::process::id()));
+        let file = std::fs::File::create(&path).ok()?;
+        let mut out = std::io::BufWriter::new(file);
+        writeln!(
+            out,
+            "tick_ns,presented_ns,at_ns,gpu_start_ns,finish_ns,period_ns,cap_ns,queue_frames,stalled,restart"
+        )
+        .ok()?;
+        log::info!(target: LOG_TARGET, "presenter: clock trace to {}", path.display());
+        Some(Arc::new(Mutex::new(Self { out, lines: 0 })))
+    }
+
+    fn record(&mut self, fields: [u64; 10]) {
+        use std::io::Write as _;
+        let [a, b, c, d, e, f, g, h, i, j] = fields;
+        let _ = writeln!(self.out, "{a},{b},{c},{d},{e},{f},{g},{h},{i},{j}");
+        self.lines += 1;
+        if self.lines % 120 == 0 {
+            let _ = self.out.flush();
+        }
+    }
 }
 
 // SAFETY: Apple documents command queues as thread-safe (any thread creates
@@ -252,6 +289,7 @@ impl ClockPresent {
             last_present_ns: Arc::new(AtomicU64::new(0)),
             last_drain_ns: AtomicU64::new(0),
             governor: Arc::new(Mutex::new(HeadroomGovernor::new())),
+            trace: ClockTrace::open(),
         })
     }
 
@@ -289,6 +327,7 @@ impl ClockPresent {
         cap: u64,
     ) {
         let governor = Arc::clone(&self.governor);
+        let trace = self.trace.clone();
         let handler = RcBlock::new(
             move |cb_ptr: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
                 // SAFETY: Metal invokes the block with the buffer it ended; the
@@ -310,6 +349,29 @@ impl ClockPresent {
                 } else {
                     host_clock::now_ns()
                 };
+                if let Some(trace) = &trace {
+                    let start = cb.GPUStartTime();
+                    let start_ns = if start > 0.0 {
+                        Duration::try_from_secs_f64(start)
+                            .ok()
+                            .and_then(|start| u64::try_from(start.as_nanos()).ok())
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    trace.lock().unwrap_or_else(PoisonError::into_inner).record([
+                        wire.tick_ns,
+                        wire.presented_ns,
+                        at_ns,
+                        start_ns,
+                        finish_ns,
+                        wire.period_ns,
+                        cap,
+                        u64::from(wire.queue_frames),
+                        u64::from(wire.flags.contains(ScheduleFlags::STALLED)),
+                        u64::from(wire.flags.contains(ScheduleFlags::RESTART)),
+                    ]);
+                }
                 let mut governor = governor.lock().unwrap_or_else(PoisonError::into_inner);
                 let raise = governor.observe(&Finished {
                     tick_ns: wire.tick_ns,
