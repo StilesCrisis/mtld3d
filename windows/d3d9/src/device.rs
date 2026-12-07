@@ -17561,7 +17561,7 @@ pub fn warn_present_params_fields_once(pp: &mtld3d_types::D3DPRESENT_PARAMETERS)
                  device asks user32 for this rate unless the display runs at it already, and \
                  takes a rate user32 lists for the size when it lists no such rate; a \
                  fullscreen vsync device presents at this rate when the display's rate is a \
-                 whole multiple of it, otherwise at the display's, unless present.clock is mode"
+                 whole multiple of it, otherwise at the display's, unless present.clock is game"
             );
         }
     }

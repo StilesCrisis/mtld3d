@@ -65,7 +65,7 @@ impl KernelQueue {
         };
         let mut fired = timer;
         // SAFETY: the queue is open, and both event pointers name one live,
-        // initialised kevent each for the call.
+        // initialized kevent each for the call.
         let n = unsafe {
             libc::kevent(
                 self.0,

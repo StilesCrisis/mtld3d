@@ -273,7 +273,7 @@ pub struct Mtld3dConfig {
     /// What paces a fullscreen device's `Present`: the display, or a clock at the mode's rate.
     ///
     /// `display` returns from `Present` at the panel's refresh, whatever
-    /// refresh rate the game's mode asked for. `mode` returns at the mode's
+    /// refresh rate the game's mode asked for. `game` returns at the game's
     /// `FullScreen_RefreshRateInHz` (`0` read as 60) and shows each frame at
     /// the time its tick names, so a game that times itself by its presents
     /// runs at its own speed on any panel. A rate in hertz, decimal or a
@@ -868,7 +868,7 @@ fn assign_present_clock(source: &str, value: &str, slot: &mut PresentClockSettin
     } else {
         log_once_warn!(
             target: crate::LOG_TARGET,
-            "{source}: 'present.clock = {value}' is not 'display', or 'mode' or a rate from 1 \
+            "{source}: 'present.clock = {value}' is not 'display', or 'game' or a rate from 1 \
              to 1000 Hz (decimal or n/d) with an optional ', <headroom>ms' above zero and below \
              one period → kept {kept}",
             kept = slot.label()

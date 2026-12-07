@@ -124,7 +124,7 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   refresh when the display's rate is N times that rate, N of 2 or more,
   within 1 Hz per refresh; on any other display it follows the display's
   rate. `present.maxFps` lowers any of them.
-- A present clock for fullscreen devices: under `present.clock = mode`, or a
+- A present clock for fullscreen devices: under `present.clock = game`, or a
   rate in hertz, a fullscreen device presenting on vertical blanks returns
   from `Present` on a steady clock at its mode's refresh rate (or the rate
   named), whatever the panel's rate, and each frame is shown at the time its
@@ -519,7 +519,7 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
 - A fullscreen device's `Present` with vsync returns at the panel's refresh,
   not at the refresh rate of the mode the game set, so a game that times
   itself by its presents runs at the panel's rate. `present.clock`, `display`
-  by default; `mode` returns at the mode's rate.
+  by default; `game` returns at the rate the game's mode asked for.
 - `D3DRS_MULTISAMPLEANTIALIAS = FALSE` is ignored. No knob.
 - A `D3DSAMP_BORDERCOLOR` other than transparent black, opaque black or
   opaque white reads as opaque black under `D3DTADDRESS_BORDER`; D3D9

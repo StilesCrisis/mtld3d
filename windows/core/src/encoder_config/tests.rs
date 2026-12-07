@@ -97,7 +97,7 @@ fn invalid_enum_tags_are_rejected() {
 fn every_present_clock_setting_round_trips() {
     for value in [
         PresentClockSetting::Display,
-        PresentClockSetting::parse("mode").unwrap(),
+        PresentClockSetting::parse("game").unwrap(),
         PresentClockSetting::parse("60000/1001").unwrap(),
         PresentClockSetting::parse("59.94").unwrap(),
     ] {

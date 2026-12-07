@@ -9,13 +9,13 @@
 //!
 //! Ticks are counted from the first `Present`, tick `k` at `start + k * num /
 //! den` nanoseconds from a rational period, so no rate drifts. The swap
-//! chain's queue is modelled rather than a wait for every tick: each frame
+//! chain's queue is modeled rather than a wait for every tick: each frame
 //! takes the next free tick, and `Present` returns once no more than the
 //! device's frame latency of frames are queued, on the tick that many before
 //! its own. A game a little ahead keeps the queue full and returns on every
 //! tick, and a `Present` a little late still finds its tick free. A frame
-//! later than the queue can absorb takes the first tick not before it, as a
-//! missed vertical blank does, and the schedule never shifts.
+//! later than the queue can absorb skips the ticks already past and takes
+//! the next one still to come, as a missed vertical blank does, and the schedule never shifts.
 
 use mtld3d_types::D3DPRESENT_PARAMETERS;
 
@@ -24,7 +24,7 @@ use crate::present::{DisplaySync, display_sync_for, interval_divisor};
 /// Nanoseconds in a second.
 const NS_PER_SEC: u64 = 1_000_000_000;
 
-/// The refresh rate `present.clock = mode` reads a mode's `0` (the adapter default) as.
+/// The refresh rate `present.clock = game` reads a mode's `0` (the adapter default) as.
 pub const DEFAULT_MODE_HZ: u32 = 60;
 
 /// The period of a clock, `num / den` nanoseconds.
@@ -124,8 +124,8 @@ impl ClockPeriod {
 pub enum PresentClockSetting {
     /// The display: `Present` returns at the panel's refresh, capped by `present.maxFps`.
     Display,
-    /// A clock at the refresh rate of the device's mode, `0` read as [`DEFAULT_MODE_HZ`].
-    Mode,
+    /// A clock at the refresh rate the game's mode asked for, `0` read as [`DEFAULT_MODE_HZ`].
+    Game,
     /// A clock at this period, whatever the device's mode.
     Period(ClockPeriod),
 }
@@ -142,15 +142,15 @@ const MAX_DECIMALS: usize = 6;
 impl PresentClockSetting {
     /// Parse a `present.clock` value; `None` for one that names no setting.
     ///
-    /// `display`; or `mode` or a rate in hertz from 1 to 1000, as a decimal
+    /// `display`; or `game` or a rate in hertz from 1 to 1000, as a decimal
     /// (`50`, `59.94`) or a ratio of integers (`60000/1001`).
     #[must_use]
     pub fn parse(value: &str) -> Option<Self> {
         if value.eq_ignore_ascii_case("display") {
             return Some(Self::Display);
         }
-        if value.eq_ignore_ascii_case("mode") {
-            return Some(Self::Mode);
+        if value.eq_ignore_ascii_case("game") {
+            return Some(Self::Game);
         }
         let (hz_num, hz_den) = match value.split_once('/') {
             Some((num, den)) => (whole(num)?, whole(den)?),
@@ -165,12 +165,12 @@ impl PresentClockSetting {
         ClockPeriod::from_hz(hz_num, hz_den).map(Self::Period)
     }
 
-    /// How the setting reads in the log: `display`, `mode`, or the clock's rate.
+    /// How the setting reads in the log: `display`, `game`, or the clock's rate.
     #[must_use]
     pub fn label(self) -> String {
         match self {
             Self::Display => "display".to_owned(),
-            Self::Mode => "mode".to_owned(),
+            Self::Game => "game".to_owned(),
             Self::Period(period) => rate_label(period),
         }
     }
@@ -225,7 +225,7 @@ pub fn device_clock(
     }
     let rate_period = match setting {
         PresentClockSetting::Display => return None,
-        PresentClockSetting::Mode => {
+        PresentClockSetting::Game => {
             let hz = match pp.full_screen_refresh_rate_in_hz {
                 0 => DEFAULT_MODE_HZ,
                 hz => hz,
@@ -308,8 +308,9 @@ impl TickClock {
     ///
     /// The first `Present` takes tick 0 at `now` and returns at once. Every
     /// later one takes the tick after the last one taken, or, once that has
-    /// passed, the first tick not before `now`; it returns on the tick
-    /// `queue_frames - 1` before its own, or at once when that has passed.
+    /// passed, skips the missed ticks and takes the next one still to come
+    /// at `now`; it returns on the tick `queue_frames - 1` before its own, or
+    /// at once when that has passed.
     /// Its frame is shown a headroom after the tick it returns on: the time
     /// is what decides which frames a slower display shows, and a frame shown
     /// from when its `Present` came instead would flip that choice back and
