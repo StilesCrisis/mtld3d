@@ -119,7 +119,77 @@ The D3D9 cursor is an `NSCursor` that claims the metal subview through an `NSTra
 
 A host that needs `Lock` pointers in a range of its own names a source with `mtld3d_set_lock_memory_source` before the first `Direct3DCreate9`; [`NATIVE.md`](../NATIVE.md#lock-memory) gives the host's contract. Every `PageBox` `d3d9` creates then comes from a second snmalloc instance, `mtld3d-lock-memory` (`unix/lock-memory/src/heap.cc`), compiled under its own namespace with a configuration of its own; `d3d9` reads the source through `platform::lock_pages`, and a box frees to the instance it came from (`mtld3d_core::page_box::PageSource`). The instance's object range asks the host's `reserve` for address space where the global instance maps it: a buddy range whose refills are powers of two of 16 MiB or more, aligned to their length, behind a `FlagLock` rather than snmalloc's combining lock, so a refill and its `reserve` run on the allocating thread. Its commit layer only calls `madvise` on that memory. Its allocator metadata and pagemap come from `mmap`, so creating a thread's allocator, which a free can do, never calls `reserve`. The encoder's page boxes and every other allocation stay on the global allocator. The first `Direct3DCreate9` or `Direct3DCreate9Ex` seals the source, so no box exists before it is final. Under Wine `lock_pages` is always the global allocator and the crate is not linked.
 
-## CRT calls
+### The host-table build
+
+`make native-host` builds the same library a second way, as
+`libd3d9metal.dylib`, for a host that owns its window and its `CAMetalLayer`
+and wants the library to present into that layer rather than add a subview of
+its own: a recompiler that runs a game's code natively and bridges its COM
+calls, say. `MTLD3D_NATIVE_HOST=1` beside `MTLD3D_NATIVE_D3D=1` gives the unix
+crate `cfg(native_host)`, which in `metal.rs` takes the attach, detach, retire,
+re-pace and present-client-surface entry points from `metal/host_layer.rs`
+instead of `macdrv`; everything else is the native build's.
+
+What the NSView build reads from `AppKit`, the host provides through one table
+of callbacks, `D3D9MetalHost` in [`include/d3d9metal.h`](../include/d3d9metal.h),
+installed once by `d3d9metal_init` (`mtld3d_core::native_host` holds it, a
+process-wide static: one process has one host application). `platform/native`
+reads it at run time, so the d3d9 side is one build for both:
+
+- `metal_layer` answers the `CAMetalLayer` behind a window handle, which is
+  the host's opaque pointer, and the size its back buffer defaults to.
+  `host_layer` configures the layer on the attaching thread inside a
+  transaction of its own, keys the attachment record by an identity of each
+  attach's own (a box holding that attach's layer retain, whose address is the
+  view handle), so two devices on one window share its layer and either can go
+  first, and leaves the window, its screen and the cursor to the host. No
+  `AppKit` object is touched and nothing hops to the main thread. A
+  layer-keyed lookup (Reset's pacing) finds the newest record on the layer,
+  and the gamma ramp, which belongs to the layer, is followed by every record
+  on it. Unlike the other builds, the layer's `displaySyncEnabled` follows the
+  guest's vsync request (attach, and the `SetDisplaySyncEnabled` of a Reset):
+  the host owns its window, so a vsync'd present goes out on a display refresh
+  as on Windows, and the frame-latency bound waits on the display's own
+  cadence. With no frame cap such a present carries no minimum duration
+  (`Attachment::display_paces_presents`): with display sync on, one of exactly
+  a refresh period can only cost a refresh, when a frame's earliest allowed
+  time lands just past one.
+- The Lock memory source is `mtld3d_set_lock_memory_source`'s (above), which
+  a host-table host calls as any native host does.
+- `blocking_begin` and `blocking_end` bracket every thunk but the logger's,
+  which is where the API side waits (backpressure and the frame-latency bound
+  at `Present`, read-backs, `Reset`, teardown). Native threads keep reading
+  and writing application memory meanwhile (uploads, query results), so the
+  host's application memory has to stay mapped across the bracket.
+- The PCI ids, the shader cache directory and the display modes, which the
+  adapter and `GetClientRect` report in place of the screen's.
+- `performance_counter`, optional, answers the application's
+  `QueryPerformanceCounter` at a `CACurrentMediaTime` time, which is what
+  `D3DPRESENTSTATS::SyncQPCTime` reports (below).
+- `key_down`, optional, answers the keyboard for the Ctrl+Shift+P frame dump
+  (below), once a `Present`. Without it every key reads as up and the chord
+  never fires.
+
+Beside the table, the library exports:
+
+- `d3d9metal_set_overlay` (`mtld3d_shared::host_overlay`): a callback the
+  presenter runs for every frame it presents, in `encode_present` after the
+  frame is scaled onto the drawable (or the drawable cleared) and before
+  `presentDrawable`, with the present's command buffer and the drawable's
+  texture. A host draws its own interface there, at the size the screen
+  shows, rather than into the game's back buffer, where a 640x480 game would
+  make it a few pixels tall and the present would enlarge it with the game.
+- The present clock (`mtld3d_shared::present_clock`,
+  `metal/presenter/clock.rs`): `d3d9metal_set_present_clock` names a period
+  the host returns each `Present` on. A device created afterwards commits its
+  presents to a queue of their own, each reading a copy of its frame's back
+  buffer, so a present waiting for its drawable holds nothing on the render
+  queue, and `Present` has no frame-latency bound. `d3d9metal_present_at`
+  names when the calling thread's next `Present` is shown
+  (`FrameMetadata::present_at_ns`, `presentDrawable:atTime:`), and
+  `d3d9metal_take_presented` hands back what the display did with each frame
+  the host timed. On a display slower than the clock, frames it has no refresh
+  for are dropped by the display's refreshes rather than queued.
 
 **Present statistics.** `IDirect3DSwapChain9Ex::GetLastPresentCount` and
 `GetPresentStats` read the device's `PresentStatsSink`
@@ -135,8 +205,11 @@ reader from seeing half a publication). The refresh count advances by the
 refreshes between two shown presents at the panel's period, so a present
 shown a refresh late moves it one further than the present count, which is
 how a game counts missed refreshes. The time comes from the host's
-`performance_counter`; the Wine build has no such clock and reports 0 there,
-and counts refreshes at the shortest period of the panel under the window.
+`performance_counter`; the Wine and NSView builds have no such clock and
+report 0 there, and count refreshes at the shortest period of the panel under
+the window.
+
+## CRT calls
 
 Every PE build calls the CRT's memory routines (`memcpy`, `memmove`, `memset`, `memcmp`) for the copies, fills and comparisons the compiler does not inline. The i686 `d3d9.dll` runs in a 32-bit process, which loads i386 builtins that the translator runs like the game's own code, so a CRT call leaves no emulated code. The ARM64X build's own code is native, and so is the arm64 Wine's ARM64X CRT it calls. The PE side writes a product and a sum where it would write `mul_add`, since no x86 PE baseline has FMA and each `mul_add` would be an `fmaf` call into the CRT (`ff_state.rs`, `process_vertices.rs`, `depth_texture.rs`). `mtld3d.dll`'s per-call path is a forward to Wine's unix-call dispatcher, which makes no CRT call, and it copies memory only while it loads.
 
