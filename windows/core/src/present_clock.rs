@@ -227,10 +227,11 @@ pub fn device_clock(
     let rate_period = match setting {
         PresentClockSetting::Display => return None,
         PresentClockSetting::Game => {
-            let hz = match pp.full_screen_refresh_rate_in_hz {
-                0 => DEFAULT_MODE_HZ,
-                hz => hz,
-            };
+            // 0 and 1 both ask for any rate, as Win32 reads them.
+            let hz = crate::display_mode::effective_refresh(
+                pp.full_screen_refresh_rate_in_hz,
+                DEFAULT_MODE_HZ,
+            );
             ClockPeriod::from_hz(u64::from(hz), 1)?
         }
         PresentClockSetting::Period(period) => period,
@@ -261,7 +262,8 @@ pub const fn restarts(previous: &D3DPRESENT_PARAMETERS, next: &D3DPRESENT_PARAME
     previous.windowed != next.windowed
         || previous.back_buffer_width != next.back_buffer_width
         || previous.back_buffer_height != next.back_buffer_height
-        || previous.full_screen_refresh_rate_in_hz != next.full_screen_refresh_rate_in_hz
+        || crate::display_mode::effective_refresh(previous.full_screen_refresh_rate_in_hz, 0)
+            != crate::display_mode::effective_refresh(next.full_screen_refresh_rate_in_hz, 0)
         || previous.presentation_interval != next.presentation_interval
 }
 

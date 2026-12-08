@@ -52,7 +52,7 @@ and no game breaks, speed wins. Those trades are listed in
   refresh, which a game that times itself by its presents needs.
   A present clock, also off by default,
   keeps a fullscreen game at the refresh rate of the mode it set rather than
-  the panel's: a 60 Hz game on a 120 Hz panel, or a 59.94 Hz one on a 60 Hz
+  the panel's: a 60 Hz game on a 144 Hz panel, or a 59.94 Hz one on a 60 Hz
   panel, returns from `Present` at its own rate, and each frame is shown at
   the time it would have been, plus a fixed headroom of 6.25 ms for its GPU
   work.

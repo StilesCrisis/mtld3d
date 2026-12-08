@@ -161,7 +161,8 @@ reads it at run time, so the d3d9 side is one build for both:
   guest's vsync request (attach, and the `SetDisplaySyncEnabled` of a Reset):
   the host owns its window, so a vsync'd present goes out on a display refresh
   as on Windows, and the frame-latency bound waits on the display's own
-  cadence. With no frame cap such a present carries no minimum duration
+  cadence. With no frame cap, and no fullscreen mode rate the display shows
+  every Nth refresh of, such a present carries no minimum duration
   (`Attachment::display_paces_presents`): with display sync on, one of exactly
   a refresh period can only cost a refresh, when a frame's earliest allowed
   time lands just past one.

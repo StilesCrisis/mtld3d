@@ -524,10 +524,12 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   has returned `D3D_OK`, so the refusal is logged and the texture samples as
   opaque black, where D3D9 answers the create with an out-of-memory error.
   No knob.
-- A fullscreen device's `Present` with vsync returns at the panel's refresh,
-  not at the refresh rate of the mode the game set, so a game that times
-  itself by its presents runs at the panel's rate. `present.clock`, `display`
-  by default; `game` returns at the rate the game's mode asked for.
+- A fullscreen device's `Present` with vsync returns at the panel's refresh
+  when the panel's rate is no whole multiple of the mode's (60 Hz on a
+  144 Hz panel, 59.94 Hz on a 60 Hz one) and the mode's rate was not set,
+  so a game that times itself by its presents runs at the panel's rate.
+  `present.clock`, `display` by default; `game` returns at the rate the
+  game's mode asked for.
 - `D3DRS_MULTISAMPLEANTIALIAS = FALSE` is ignored. No knob.
 - A `D3DSAMP_BORDERCOLOR` other than transparent black, opaque black or
   opaque white reads as opaque black under `D3DTADDRESS_BORDER`; D3D9
