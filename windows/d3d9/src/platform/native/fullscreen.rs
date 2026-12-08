@@ -30,6 +30,11 @@ impl SavedWindow {
     }
 }
 
+/// No display mode is held: the native build sets none.
+pub const fn held_mode(_saved: &SavedWindow) -> Option<ModeRequest> {
+    None
+}
+
 /// A native host's mode list (`NativeHost::display_modes`), its current mode first.
 fn host_modes() -> Option<Vec<DisplayModeInfo>> {
     let host = mtld3d_core::native_host::get()?;
@@ -104,7 +109,12 @@ pub const fn is_maximized(_view: *mut c_void) -> bool {
 pub const fn activate_focus_window(_focus: *mut c_void) {}
 
 /// Record a session on `view` without touching it; the shared guard keeps this unreached.
-pub fn enter(view: *mut c_void, _manage_window: bool, _mode: Option<ModeRequest>) -> SavedWindow {
+pub fn enter(
+    view: *mut c_void,
+    _manage_window: bool,
+    _mode: Option<ModeRequest>,
+    _held: Option<ModeRequest>,
+) -> SavedWindow {
     mtld3d_shared::log_once_warn!(
         target: LOG_TARGET,
         "fullscreen requested on view {view:p} in the native build, which offers none; the view \

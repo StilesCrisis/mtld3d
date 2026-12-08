@@ -74,6 +74,7 @@ fn latches(
         pacing_bits: pack_pacing(&PresentPacing {
             vsync_requested: true,
             max_fps: 60,
+            mode_hz: 0,
         }),
         backing_scale,
         backing_scale_sink,
@@ -247,6 +248,7 @@ fn each_record_seeds_its_own_defaults() {
     let pacing = PresentPacing {
         vsync_requested: false,
         max_fps: 144,
+        mode_hz: 0,
     };
     let att = register(
         view,
@@ -324,6 +326,7 @@ fn derived_state_is_per_record() {
     a.set_pacing_bits(pack_pacing(&PresentPacing {
         vsync_requested: false,
         max_fps: 0,
+        mode_hz: 0,
     }));
 
     assert!(!b.hdr_active());
@@ -338,6 +341,7 @@ fn derived_state_is_per_record() {
         pack_pacing(&PresentPacing {
             vsync_requested: true,
             max_fps: 60,
+            mode_hz: 0,
         }),
     );
     assert!(a.hdr_active() && a.window_occluded());
@@ -613,6 +617,7 @@ fn a_reset_repaces_one_record_only() {
     let immediate = pack_pacing(&PresentPacing {
         vsync_requested: false,
         max_fps: 0,
+        mode_hz: 0,
     });
     a.set_pacing_bits(immediate);
     assert!(a.request_refresh(), "A's Reset queues A's refresh");
@@ -622,6 +627,7 @@ fn a_reset_repaces_one_record_only() {
         pack_pacing(&PresentPacing {
             vsync_requested: true,
             max_fps: 60,
+            mode_hz: 0,
         }),
         "B keeps the pacing its own attach latched"
     );
@@ -1185,6 +1191,7 @@ fn only_an_uncapped_display_synced_layer_is_paced_by_the_display_alone() {
     att.set_pacing_bits(pack_pacing(&PresentPacing {
         vsync_requested: true,
         max_fps: 0,
+        mode_hz: 0,
     }));
     assert!(
         !att.display_paces_presents(),
@@ -1198,10 +1205,27 @@ fn only_an_uncapped_display_synced_layer_is_paced_by_the_display_alone() {
     att.set_pacing_bits(pack_pacing(&PresentPacing {
         vsync_requested: true,
         max_fps: 60,
+        mode_hz: 0,
     }));
     assert!(
         !att.display_paces_presents(),
         "a frame cap keeps its minimum duration"
+    );
+    att.set_refresh_period(1.0 / 120.0);
+    att.set_pacing_bits(pack_pacing(&PresentPacing {
+        vsync_requested: true,
+        max_fps: 0,
+        mode_hz: 60,
+    }));
+    att.set_min_present_duration(1.0 / 60.0);
+    assert!(
+        !att.display_paces_presents(),
+        "a mode rate the display shows every second refresh of keeps its minimum duration"
+    );
+    att.set_min_present_duration(1.0 / 120.0);
+    assert!(
+        att.display_paces_presents(),
+        "a mode rate the display is no multiple of paces at the display's rate"
     );
     unregister(view);
 }

@@ -56,7 +56,8 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   pool, lock at a byte per texel (pitch `align(W, 4)`) and sample red and
   green as D3D9 reads them. Render-target, sRGB and mip-autogeneration usages
   are unavailable; ATI2 volumes and offscreen plain surfaces are
-  SCRATCH-only. A level of a default-pool ATI2 texture locks without
+  SCRATCH-only, D3D8's system-memory image surfaces aside, which D3D8
+  makes in ATI2. A level of a default-pool ATI2 texture locks without
   `D3DUSAGE_DYNAMIC`, as D3D9 lets it.
 - Compressed (DXT1 to DXT5, ATI1, ATI2), integer and float formats, cube and
   volume textures, auto-generated mipmaps, `StretchRect` with format
@@ -110,8 +111,19 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   function, not part of the image the game drew.
 - Every presentation interval: `DEFAULT` and `ONE` pace at the display rate,
   `TWO`, `THREE` and `FOUR` at the reported mode's refresh rate over two,
-  three and four, and `IMMEDIATE` runs free. `present.maxFps` lowers any of
-  them.
+  three and four, and `IMMEDIATE` runs free. A fullscreen device whose mode
+  names a refresh rate asks user32 for it, at the desktop's size too, and a
+  rate user32 does not list leaves the mode as it is; without Wine's
+  `EmulateModeset` the display then runs at that rate and vsync paces at it.
+  A `Reset` at the desktop's size that drops a rate the device set, or names
+  one user32 does not list after it, puts the registry mode back, as focus
+  loss and leaving fullscreen do; a rate is restored only when the device
+  set one. A rate this device set counts as in place when user32 reads it
+  back within 1 Hz, so a device holding 59 Hz stays at a 60 Hz desktop rate
+  after a focus round trip. With vsync the device also presents every Nth
+  refresh when the display's rate is N times that rate, N of 2 or more,
+  within 1 Hz per refresh; on any other display it follows the display's
+  rate. `present.maxFps` lowers any of them.
 - A present clock for fullscreen devices: under `present.clock = game`, or a
   rate in hertz, a fullscreen device presenting on vertical blanks returns
   from `Present` on a steady clock at its mode's refresh rate (or the rate
@@ -512,10 +524,12 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   has returned `D3D_OK`, so the refusal is logged and the texture samples as
   opaque black, where D3D9 answers the create with an out-of-memory error.
   No knob.
-- A fullscreen device's `Present` with vsync returns at the panel's refresh,
-  not at the refresh rate of the mode the game set, so a game that times
-  itself by its presents runs at the panel's rate. `present.clock`, `display`
-  by default; `game` returns at the rate the game's mode asked for.
+- A fullscreen device's `Present` with vsync returns at the panel's refresh
+  when the panel's rate is no whole multiple of the mode's (60 Hz on a
+  144 Hz panel, 59.94 Hz on a 60 Hz one) and the mode's rate was not set,
+  so a game that times itself by its presents runs at the panel's rate.
+  `present.clock`, `display` by default; `game` returns at the rate the
+  game's mode asked for.
 - `D3DRS_MULTISAMPLEANTIALIAS = FALSE` is ignored. No knob.
 - A `D3DSAMP_BORDERCOLOR` other than transparent black, opaque black or
   opaque white reads as opaque black under `D3DTADDRESS_BORDER`; D3D9
@@ -638,6 +652,3 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   `D3DVSD_TESSUV`, a tessellator stream) is refused by
   `CreateVertexShader`, warned once: the N-patch and RT-patch tessellation
   they feed is not implemented. No knob.
-- D3D8's `CreateImageSurface` of ATI2 is refused: a D3D8 image surface is a
-  system-memory offscreen plain surface, and ATI2 offscreen plains are
-  scratch-only in the D3D9 device. No knob.

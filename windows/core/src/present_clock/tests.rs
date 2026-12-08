@@ -215,6 +215,11 @@ fn the_clock_paces_only_a_fullscreen_device_on_vertical_blanks() {
         "0 Hz is 60"
     );
     assert_eq!(
+        device_clock(game, &fullscreen(1, D3DPRESENT_INTERVAL_ONE)),
+        ClockPeriod::from_hz(60, 1),
+        "1 Hz asks for any rate, as 0 does"
+    );
+    assert_eq!(
         device_clock(game, &fullscreen(120, D3DPRESENT_INTERVAL_ONE)),
         ClockPeriod::from_hz(120, 1)
     );
@@ -267,6 +272,10 @@ fn a_reset_that_changes_the_mode_restarts_the_clock() {
     changed = before;
     changed.back_buffer_count = 2;
     assert!(!restarts(&before, &changed), "the swap chain alone");
+    let any = fullscreen(0, D3DPRESENT_INTERVAL_ONE);
+    let mut also_any = any;
+    also_any.full_screen_refresh_rate_in_hz = 1;
+    assert!(!restarts(&any, &also_any), "0 and 1 both ask for any rate");
 }
 
 /// The refresh count is the tick number, from a raster look before any `Present` too.

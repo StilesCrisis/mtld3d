@@ -110,7 +110,7 @@ pub struct AttachLatches {
     /// Reconfiguring the layer for a new screen has to pick the colorspace
     /// family attach would have picked for it.
     pub color_space: ColorSpacePolicy,
-    /// The guest's vsync ask and the user's frame cap, as `pack_pacing` folds them.
+    /// The guest's vsync ask, the frame cap and the mode rate, as `pack_pacing` folds them.
     pub pacing_bits: u64,
     /// The layer's contents scale as attach read it, rounded and clamped.
     pub backing_scale: u32,
@@ -255,11 +255,14 @@ pub struct Attachment {
     presents_since_headroom_refresh: AtomicU64,
     /// Minimum seconds between presents, as `f64::to_bits`; `0.0` = no throttle.
     ///
-    /// The longer of the vsync-equivalent cap (`1 / panel_max_hz`) and the
-    /// user's `present.maxFps` cap. Set at attach from the panel under the
-    /// window, and after that written only by the main-thread
-    /// reconciliation, which re-derives it for the panel the window is on
-    /// now whenever the display or the pacing a Reset latched moved.
+    /// What [`min_present_duration`](crate::metal::layer::min_present_duration)
+    /// derives from the vsync request, the panel's rate, the frame-rate
+    /// ceiling the PE side folds (a divided interval, `present.maxFps`) and
+    /// a fullscreen request's rate where the panel's rate is a whole multiple
+    /// of it. Set at attach from the panel under the window, and after that
+    /// written only by the main-thread reconciliation, which re-derives it
+    /// for the panel the window is on now whenever the display or the pacing
+    /// a Reset latched moved.
     min_present_duration_bits: AtomicU64,
     /// When the presenter last released a paced present the compositor did not show.
     ///
@@ -282,9 +285,9 @@ pub struct Attachment {
     ///
     /// Attach and the D3D9 Reset path both write it, and the display-follow
     /// reconciliation reads it back so a re-derivation on another panel
-    /// still honours the guest's vsync request and the user's ceiling. One
-    /// packed word rather than two atomics, so a Reset landing between two
-    /// reads cannot hand the reconciliation half of each.
+    /// still honours the guest's vsync request, the ceiling and the mode
+    /// rate. One packed word rather than three atomics, so a Reset landing
+    /// between two reads cannot hand the reconciliation parts of each.
     present_pacing_bits: AtomicU64,
     /// Backing scale last published to the PE side.
     ///
@@ -386,15 +389,21 @@ impl Attachment {
 
     /// Whether the display alone paces this window's presents, with no minimum duration.
     ///
-    /// True when the layer is display-synced and no frame cap is set: each
-    /// present goes out on the first refresh after it is ready, and a minimum
-    /// duration of one refresh period would only cost refreshes, since a
-    /// present whose earliest allowed time lands a hair after a refresh waits
-    /// for the next one and the frame before it is shown twice.
+    /// True when the layer is display-synced and nothing paces it below the
+    /// display's rate: no frame cap, and no fullscreen mode rate the display
+    /// shows every Nth refresh of (a minimum duration over a refresh and a
+    /// half). Each present then goes out on the first refresh after it is
+    /// ready, and a minimum duration of one refresh period would only cost
+    /// refreshes, since a present whose earliest allowed time lands a hair
+    /// after a refresh waits for the next one and the frame before it is
+    /// shown twice.
     #[must_use]
     pub fn display_paces_presents(&self) -> bool {
+        let pacing = unpack_pacing(self.present_pacing_bits.load(Ordering::Relaxed));
+        let one_refresh = self.min_present_duration_sec() <= self.refresh_period_sec() * 1.5;
         self.display_synced.load(Ordering::Relaxed)
-            && unpack_pacing(self.present_pacing_bits.load(Ordering::Relaxed)).max_fps == 0
+            && pacing.max_fps == 0
+            && (pacing.mode_hz == 0 || one_refresh)
     }
 
     /// Whether this layer's present pass applies a gamma ramp.

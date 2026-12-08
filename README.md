@@ -43,13 +43,16 @@ and no game breaks, speed wins. Those trades are listed in
 - **Frame pacing.** Vsync and the frame cap both use Metal's minimum-duration
   present. Unlike pacing the game's thread or enabling display sync on the
   Metal layer, this works with ProMotion: the panel follows whatever rate the
-  game sustains below its maximum. Vsync follows the game's present interval;
-  the frame cap is off by default. The native host build (`native/`) turns
+  game sustains below its maximum. Vsync follows the game's present interval,
+  and in fullscreen the refresh rate the game asked for: it is set as the
+  display mode's rate, and where the display keeps its own, frames land on
+  every Nth refresh when the display's rate is a whole multiple of it; the
+  frame cap is off by default. The native host build (`native/`) turns
   display sync on for a vsync'd present instead, so each frame goes out on a
   refresh, which a game that times itself by its presents needs.
   A present clock, also off by default,
   keeps a fullscreen game at the refresh rate of the mode it set rather than
-  the panel's: a 60 Hz game on a 120 Hz panel, or a 59.94 Hz one on a 60 Hz
+  the panel's: a 60 Hz game on a 144 Hz panel, or a 59.94 Hz one on a 60 Hz
   panel, returns from `Present` at its own rate, and each frame is shown at
   the time it would have been, plus a fixed headroom of 6.25 ms for its GPU
   work.
@@ -83,10 +86,10 @@ yet, what never will be, and the divergences from D3D9 kept on purpose.
 - A Mac with Apple Silicon. On any other Metal device `CreateDevice` fails
   with `D3DERR_NOTAVAILABLE`.
 - macOS 26.4 or later, the oldest macOS Mach9 v0.4.0 and CrossOver Preview
-  run on. Mach9 v0.6.0, the release CI pins, needs macOS 27.
+  run on. Mach9 v0.7.0, the release CI pins, needs macOS 27.
 - An arm64 Wine, which runs x86 games through FEX and loads an ARM64X build
   of mtld3d into 64-bit games. The primary target is the Wine engine of
-  [Mach9](https://github.com/athei/mach9) v0.6.0, the release CI pins. An
+  [Mach9](https://github.com/athei/mach9) v0.7.0, the release CI pins. An
   arm64 bottle of CrossOver Preview also works. An x86_64 Wine cannot load
   mtld3d.
 - A 64-bit prefix or bottle. 32-bit games run in it through WoW64.
@@ -159,13 +162,16 @@ readable. If mtld3d does not seem to load at all, start with the
 ## Building from source
 
 ```sh
-make setup        # once: toolchains and SDKs, but not Wine
+make setup        # once: toolchains and the pinned Mach9 Wine
 make              # build every shipped binary
 make install      # install into the Wine tree WINE_SDK names
 ```
 
 `WINE_SDK` names the Wine the build installs into and builds against: the
-arm64 Wine of a Mach9 release. The ARM64X build also needs
+arm64 Wine of a Mach9 release. Unset, it is the one of the release the
+Makefile pins, which the Makefile fetches into the repository's git
+directory; `make install` then writes into that tree, so name the Wine you
+play from in `WINE_INSTALL_DIR`. The ARM64X build also needs
 [llvm-mingw](https://github.com/mstorsjo/llvm-mingw) 20260826 or newer
 (`LLVM_MINGW`) and LLD 23 or newer (`ARM64X_LLD`).
 [`docs/BUILDING.md`](docs/BUILDING.md) covers the prerequisites, the tests,

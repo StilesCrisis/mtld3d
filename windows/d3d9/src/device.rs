@@ -3619,7 +3619,7 @@ impl DeviceInner {
             != self.render_scale
     }
 
-    /// Queue a `PresentationInterval` change unless the layer paces that way already.
+    /// Queue a pacing change unless the layer paces that way already.
     ///
     /// A queued change is drained by `stamp_and_swap` onto the frame it hands
     /// over, which is the spec-compliant timing: a synchronous layer-property
@@ -3628,8 +3628,9 @@ impl DeviceInner {
     /// the device already runs on off that path entirely: the thunk, the
     /// store on the attachment record and the main-thread walk it queues
     /// would all write the pacing the layer holds. A flip between `ONE` and a
-    /// divided interval keeps the vsync request and moves the ceiling, so the
-    /// comparison is over the pair.
+    /// divided interval keeps the vsync request and moves the ceiling, and a
+    /// fullscreen `Reset` that changes only the requested refresh rate moves
+    /// the mode rate alone, so the comparison is over all three.
     pub const fn queue_pacing_change(&mut self, pacing: LayerPacing) {
         self.pending_pacing = mtld3d_core::present::queued_pacing(self.layer_pacing, pacing);
     }
@@ -3676,6 +3677,13 @@ impl DeviceInner {
             .map(crate::platform::fullscreen::SavedWindow::window)
     }
 
+    /// The display mode the fullscreen session holds, `None` when it holds none or is windowed.
+    pub fn fullscreen_mode(&self) -> Option<mtld3d_core::display_mode::ModeRequest> {
+        self.fullscreen
+            .as_ref()
+            .and_then(crate::platform::fullscreen::held_mode)
+    }
+
     /// Take `hwnd` fullscreen: set `mode`, then borderless, covering the monitor.
     ///
     /// The z-order is left alone. The mode-set keeps the client rect and the
@@ -3684,16 +3692,19 @@ impl DeviceInner {
     /// window untouched, which is what the flag asks for, and still sets the
     /// mode. Called on a device that is already fullscreen it moves the
     /// session onto `hwnd`, leaving the window it was on covering the
-    /// monitor.
+    /// monitor, and the new session sets its mode against the mode the old
+    /// one held.
     pub fn enter_fullscreen(
         &mut self,
         hwnd: *mut c_void,
         mode: Option<mtld3d_core::display_mode::ModeRequest>,
     ) {
+        let held = self.fullscreen_mode();
         self.fullscreen = Some(crate::platform::fullscreen::enter(
             hwnd,
             self.manages_window(),
             mode,
+            held,
         ));
     }
 
@@ -5108,6 +5119,7 @@ extern "system" fn device_query_interface(
             "IDirect3DDevice9",
             PrivateOps {
                 reset_was_blocked,
+                create_image_surface,
                 ..PrivateOps::child(device_api_lock)
             },
         )
@@ -6415,13 +6427,14 @@ fn reset_impl(this: *mut c_void, present_params: *mut c_void, call: ResetCall) -
     }
     dev.flags.remove(DeviceFlags::NOT_RESET);
 
-    // 9. On the existing attachment, defer the PresentationInterval change
-    //    to a later frame's first `nextDrawable`. Mutating the attachment
-    //    synchronously here races the encoder's in-flight submission. A
-    //    retarget's fresh attach already latched these presentation params.
-    //    A Reset that leaves the interval where it was queues nothing: the
-    //    layer would be written the value it holds, and the write costs a
-    //    thunk, a store on the attachment record and a main-thread walk.
+    // 9. On the existing attachment, defer the pacing change (interval or
+    //    requested refresh rate) to a later frame's first `nextDrawable`.
+    //    Mutating the attachment synchronously here races the encoder's
+    //    in-flight submission. A retarget's fresh attach already latched these
+    //    presentation params. A Reset that leaves the pacing where it was
+    //    queues nothing: the layer would be written the value it holds, and
+    //    the write costs a thunk, a store on the attachment record and a
+    //    main-thread walk.
     if !retargeted && !dev.layer_handle.is_null() {
         dev.queue_pacing_change(resolve_layer_pacing(&pp, &dev.config));
     }
@@ -11672,6 +11685,71 @@ extern "system" fn device_create_offscreen_plain_surface(
 ) -> i32 {
     let _api = device_api_lock(this);
     let _timer = device_timer(this, DeviceSubCategory::Misc);
+    create_offscreen_plain(&OffscreenPlainArgs {
+        this,
+        width,
+        height,
+        format,
+        pool,
+        surface,
+        shared_handle,
+        image_surface: false,
+    })
+}
+
+/// D3D8's `CreateImageSurface` on the device behind `this`, for `d3d8.dll`'s private interface.
+///
+/// A system-memory offscreen plain surface, made in every format the scratch
+/// pool takes ([`OffscreenPlainArgs::image_surface`]).
+fn create_image_surface(
+    this: *mut c_void,
+    width: u32,
+    height: u32,
+    format: u32,
+    surface: *mut *mut c_void,
+) -> i32 {
+    let _api = device_api_lock(this);
+    let _timer = device_timer(this, DeviceSubCategory::Misc);
+    create_offscreen_plain(&OffscreenPlainArgs {
+        this,
+        width,
+        height,
+        format,
+        pool: D3DPOOL_SYSTEMMEM,
+        surface,
+        shared_handle: core::ptr::null_mut(),
+        image_surface: true,
+    })
+}
+
+/// Vtable-shaped args bundle for [`create_offscreen_plain`].
+struct OffscreenPlainArgs {
+    this: *mut c_void,
+    width: u32,
+    height: u32,
+    format: u32,
+    pool: u32,
+    surface: *mut *mut c_void,
+    shared_handle: *mut c_void,
+    /// A D3D8 image surface, which D3D8 makes in every format D3D9's scratch pool takes.
+    ///
+    /// D3D9 makes an ATI2 offscreen plain in the scratch pool alone; D3D8's
+    /// image surface is a system-memory one, made in ATI2 all the same.
+    image_surface: bool,
+}
+
+/// `CreateOffscreenPlainSurface`, or D3D8's `CreateImageSurface` with `image_surface` set.
+fn create_offscreen_plain(args: &OffscreenPlainArgs) -> i32 {
+    let &OffscreenPlainArgs {
+        this,
+        width,
+        height,
+        format,
+        pool,
+        surface,
+        shared_handle,
+        image_surface,
+    } = args;
     if surface.is_null() || width == 0 || height == 0 {
         null_out(surface);
         return D3DERR_INVALIDCALL;
@@ -11711,7 +11789,7 @@ extern "system" fn device_create_offscreen_plain_surface(
     let device_inner = obj.inner_ptr();
     // An ATI2 plain exists in the scratch pool alone: D3D9 refuses one in the
     // default and system-memory pools, and the query answers no for it.
-    if format == D3DFMT_ATI2 && pool != D3DPOOL_SCRATCH {
+    if format == D3DFMT_ATI2 && pool != D3DPOOL_SCRATCH && !image_surface {
         mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
             "reject CreateOffscreenPlainSurface(format=ATI2, pool={pool}) → INVALIDCALL (an ATI2 \
              plain surface is a D3DPOOL_SCRATCH resource only)");
@@ -17591,20 +17669,32 @@ pub fn warn_present_params_fields_once(pp: &mtld3d_types::D3DPRESENT_PARAMETERS)
             pp.flags, unhandled_present_flags
         );
     }
-    if pp.full_screen_refresh_rate_in_hz != 0 {
-        // When the size of a settable mode is not already current, a fullscreen
-        // device asks user32 for it at this rate and retries without it
-        // (`mode_set_attempts`); a size that is already current, or no
-        // settable mode, sets nothing. Either way the display keeps its own
-        // rate: presentation paces to it, capped by `present.maxFps`, unless
-        // `present.clock` paces it at the requested rate instead.
-        mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
-            "present parameters: FullScreen_RefreshRateInHz={} requested; when the size is not \
-             already current the mode-set asks user32 for it and falls back to any rate user32 \
-             lists for the size, and presentation follows the display's current rate unless \
-             present.clock is mode",
-            pp.full_screen_refresh_rate_in_hz
-        );
+    // A fullscreen device at a settable size asks user32 for this rate
+    // unless the current mode runs at it already: at another size with a
+    // retry without the rate, at the current size alone (`mode_set_plan`).
+    // Win32 reads a rate of 1 as any rate, as it does 0, so it sets and
+    // paces nothing. Any other rate a fullscreen vsync device also hands to
+    // the unix side (`resolve_layer_pacing`), which presents at it when the
+    // rate of the display the window is on is a whole multiple of it and at
+    // the display's rate otherwise, capped by `present.maxFps`, unless
+    // `present.clock` paces it at the requested rate instead.
+    match pp.full_screen_refresh_rate_in_hz {
+        0 => {}
+        hz if mtld3d_core::display_mode::effective_refresh(hz, 0) == 0 => {
+            mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
+                "present parameters: FullScreen_RefreshRateInHz={hz} requested, read as any rate, \
+                 as 0 is, so presents follow the display's rate"
+            );
+        }
+        hz => {
+            mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
+                "present parameters: FullScreen_RefreshRateInHz={hz} requested; a fullscreen \
+                 device asks user32 for this rate unless the display runs at it already, and \
+                 takes a rate user32 lists for the size when it lists no such rate; a \
+                 fullscreen vsync device presents at this rate when the display's rate is a \
+                 whole multiple of it, otherwise at the display's, unless present.clock sets a clock"
+            );
+        }
     }
     // presentation_interval is honoured at the AttachMetalLayer call site via
     // resolve_layer_pacing, which fires its own log_once_warn_by! for a value
@@ -17618,6 +17708,11 @@ pub fn warn_present_params_fields_once(pp: &mtld3d_types::D3DPRESENT_PARAMETERS)
 /// rate over two, three and four, folded with `present.maxFps` into the one
 /// ceiling that crosses the PE/Unix boundary. The rate divided is the one
 /// `GetDisplayMode` reports for `pp`, which is the one the application saw.
+/// A fullscreen vsync device also hands on the refresh rate its request
+/// names, apart from the ceiling ([`mtld3d_core::present::requested_mode_rate`]):
+/// the unix side presents every Nth refresh where the display's rate is N
+/// times it, N of 2 or more, so a game that counts presents runs at the rate
+/// it asked for, and keeps the display's pacing everywhere else.
 ///
 /// Pure mapping lives in `mtld3d_core::present`; this wrapper supplies the
 /// reported mode and layers the project's logging policy on top so the
@@ -17626,13 +17721,15 @@ pub fn resolve_layer_pacing(
     pp: &mtld3d_types::D3DPRESENT_PARAMETERS,
     cfg: &Mtld3dConfig,
 ) -> LayerPacing {
-    use mtld3d_core::present::{DisplaySync, display_sync_for, interval_divisor, layer_pacing_for};
+    use mtld3d_core::present::{
+        DisplaySync, display_sync_for, interval_divisor, layer_pacing_for, requested_mode_rate,
+    };
     let interval = pp.presentation_interval;
     if matches!(display_sync_for(interval), DisplaySync::Fallthrough) {
         mtld3d_shared::log_once_warn_by!(
             target: crate::LOG_TARGET,
             key: u64::from(interval),
-            "PresentationInterval={interval:#x} names no interval; falling through to display-rate vsync"
+            "PresentationInterval={interval:#x} names no interval; falling through to ONE's pacing"
         );
     }
     // The reported mode of a windowed device is a Win32 query, so only an
@@ -17650,5 +17747,10 @@ pub fn resolve_layer_pacing(
     } else {
         0
     };
-    layer_pacing_for(interval, refresh_hz, cfg.present_max_fps)
+    layer_pacing_for(
+        interval,
+        refresh_hz,
+        cfg.present_max_fps,
+        requested_mode_rate(pp),
+    )
 }

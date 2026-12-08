@@ -10,9 +10,9 @@ source repository's `docs/BUILDING.md`. An older bundle installs by the
 - A Mac with Apple Silicon. On any other Metal device `CreateDevice` fails
   with `D3DERR_NOTAVAILABLE`.
 - macOS 26.4 or later, the oldest macOS Mach9 v0.4.0 and CrossOver Preview
-  run on. Mach9 v0.6.0, the release CI pins, needs macOS 27.
+  run on. Mach9 v0.7.0, the release CI pins, needs macOS 27.
 - An arm64 Wine, which brings its own x86 translation: the Wine engine of
-  [Mach9](https://github.com/athei/mach9) v0.6.0, the release CI pins, or an
+  [Mach9](https://github.com/athei/mach9) v0.7.0, the release CI pins, or an
   arm64 bottle of CrossOver Preview. An x86_64 Wine cannot load mtld3d.
 - A 64-bit prefix or bottle. 32-bit games run in it through WoW64.
 
@@ -72,7 +72,8 @@ cp mtld3d.conf "/path/to/MyGame/"
 ## Stock Wine, builtin route
 
 After the shared steps, replace the `d3d9.dll` in `T`. After any Wine update or
-reinstall, run the shared steps and this block again.
+reinstall, run the shared steps, this block and, if installed, the `d3d8.dll`
+copy below again.
 
 ```sh
 cp wine/i386-windows/d3d9.dll "$T/i386-windows/"
@@ -80,12 +81,22 @@ cp wine/aarch64-windows/d3d9.dll "$T/aarch64-windows/"
 ```
 
 For Direct3D 8 games, also copy `d3d8.dll`, which is built for 32-bit games
-alone and runs on mtld3d's `d3d9.dll`. It then serves every 32-bit D3D8
-game of that Wine in place of Wine's d3d8:
+alone and runs on mtld3d's `d3d9.dll`, into `T8`:
 
 ```sh
-cp wine/i386-windows/d3d8.dll "$T/i386-windows/"
+T8="$WINE/lib/wine/d3d8/mtld3d"; [ -d "$WINE/lib/wine/d3d8" ] || T8="$T"
+cp wine/i386-windows/d3d8.dll "$T8/i386-windows/"
 ```
+
+A Mach9 Wine from v0.7.0 on keeps D3D8 in trees of its own under
+`lib/wine/d3d8`, and its bundle already holds the `d3d8.dll` of the mtld3d
+release it pins in the mtld3d one, which the copy replaces. Its compatdb
+gives that tree only to a game a rule sets `d3d8=mtld3d` for, such as
+`WINE_COMPATDB='exe=game.exe;d3d8=mtld3d'`, and only beside mtld3d's d3d9;
+every other D3D8 game keeps Wine's d3d8. A Mach9 built without that mtld3d
+tree has `lib/wine/d3d8` but no `T8`: the copy fails, and its D3D8 games
+stay on Wine's d3d8. In any other Wine `T8` is `T`, and the copy serves
+every 32-bit D3D8 game of that Wine in place of Wine's d3d8.
 
 ## Stock Wine, native-override route
 
@@ -143,8 +154,8 @@ the placeholder, which `native` refuses, so d3d9 fails to load in it. A prefix
 that runs both 32-bit and 64-bit d3d9 games needs both copies.
 
 After an mtld3d upgrade or a Wine update or reinstall, run the shared steps and
-this route's first block again and re-copy `d3d9.dll` into the prefix, all from
-one build.
+this route's first block again and re-copy `d3d9.dll`, and `d3d8.dll` if
+installed, into the prefix, all from one build.
 
 On a Mach9 Wine, a process that a per-game compatdb rule gives another
 d3d9 does not search `T`, finds no `mtld3d.dll` and fails to load the native
@@ -190,8 +201,8 @@ from `win10_64` or another 64-bit template:
 ```
 
 Set `GAME_DIR` to the directory holding the game `.exe`. The builtin-marked
-`d3d9.dll` that `cp -R` brings along is inert: it can never shadow
-CrossOver's own builtin.
+`d3d9.dll` and `d3d8.dll` that `cp -R` brings along are inert: they can never
+shadow CrossOver's own builtins.
 
 ```sh
 tar -xf mtld3d.tar.xz
@@ -230,6 +241,16 @@ Then set the DLL override:
 
 ```sh
 "$CX/bin/wine" --bottle "$NAME" reg add 'HKCU\Software\Wine\DllOverrides' /v d3d9 /d native /f
+```
+
+For a Direct3D 8 game, which is 32-bit, also copy `d3d8.dll` into
+`syswow64` and override it the same way. It imports `d3d9.dll` and
+`mtld3d.dll`, so it needs the 32-bit `d3d9.dll` copy and the `d3d9` override
+above, and the launch below:
+
+```sh
+cp native/i386-windows/d3d8.dll "$WIN/syswow64/"
+"$CX/bin/wine" --bottle "$NAME" reg add 'HKCU\Software\Wine\DllOverrides' /v d3d8 /d native /f
 ```
 
 ### Launching the game
@@ -339,16 +360,18 @@ A 32-bit game prints the same `system32` path, which WoW64 maps to
 
 - Any Graphics setting is fine, including *Auto*: the switch and the database
   *Auto* consults only redirect Wine's builtin search, which `d3d9=native`
-  bypasses. Other Direct3D versions follow the bottle's backend selection.
+  bypasses. Other Direct3D versions follow the bottle's backend selection,
+  except Direct3D 8 once its step above has set `d3d8=native`.
 - CrossOver's compatibility database can ship per-game DLL overrides that
   outrank the bottle's, though no game is known to carry one for d3d9. The sign
   is wined3d `GLSL` fixme lines in the log and no `mtld3d` lines. Adding
   `--cx-log "$HOME/cx.log" --debugmsg +cxcompatdb` to the launch names any
   applied rule in that file.
 - CrossOver updates keep bottles. If one migrates the bottle and refreshes
-  `drive_c/windows`, re-copy the two prefix markers and `d3d9.dll`.
-- To upgrade mtld3d, re-copy `d3d9.dll` and `$BOTTLE/mtld3d`, all from one
-  build.
+  `drive_c/windows`, re-copy the two prefix markers, `d3d9.dll` and, if
+  installed, `d3d8.dll`.
+- To upgrade mtld3d, re-copy `d3d9.dll`, `d3d8.dll` if installed, and
+  `$BOTTLE/mtld3d`, all from one build.
 
 ## Configuration and logging
 
@@ -441,6 +464,12 @@ for then fills only the top-left part of the screen, and its resolution menu
 can come up empty for 4:3. The log names the key in the line that starts with
 `fullscreen device: requested`.
 
+A game that names a refresh rate has mtld3d ask user32 for it, at the
+desktop's own resolution too. Without `EmulateModeset` the display really
+switches to that rate. With it Wine only records the rate and the display keeps
+its own, and mtld3d presents every Nth refresh when the display's rate is a
+whole multiple of the game's.
+
 ### Sizes that end the game under `EmulateModeset`
 
 With `EmulateModeset` on, a mode-set can abort the game in Wine's `win32u` on
@@ -500,12 +529,13 @@ multiplies on top of it, rendering fewer pixels and upscaling.
 ```
 wine/                  lib/wine-shaped tree, every PE builtin-marked
   i386-windows/        d3d9.dll, Direct3D 9
+                       d3d8.dll, Direct3D 8 on d3d9.dll, 32-bit only
                        mtld3d.dll, PE half of the unix-call bridge
-  aarch64-windows/     the same two as ARM64X images, for x64 games
+  aarch64-windows/     d3d9.dll and mtld3d.dll as ARM64X images, for x64 games
   aarch64-unix/        mtld3d.so, Metal-side unix library
-native/                unmarked d3d9.dll for the DLL-override route
-  i386-windows/
-  aarch64-windows/     ARM64X
+native/                unmarked PEs for the DLL-override route
+  i386-windows/        d3d9.dll, d3d8.dll
+  aarch64-windows/     d3d9.dll, ARM64X
 prefix-markers/        mtld3d.dll stubs for a prefix wineboot never stamped
   syswow64/
   system32-arm64/
@@ -522,6 +552,9 @@ LICENSE
 - `native/<arch>/d3d9.dll` is an ordinary native PE, loaded through a
   `d3d9=native` override.
 
+`d3d8.dll` comes in the same two forms, for 32-bit games only; the native one
+loads through a `d3d8=native` override.
+
 `mtld3d.dll` has no native form: it reaches `mtld3d.so`, its custom-named
 builtin pair, only when loaded as a builtin.
 
@@ -535,6 +568,8 @@ builtin pair, only when loaded as a builtin.
 `mtld3d.so` goes from `wine/aarch64-unix` to the same directory of `T`,
 whatever the arch of the game. `T` is `$WINE/lib/wine/d3d9/mtld3d` in a Mach9
 Wine, whose subdirectories mirror `lib/wine`, and `$WINE/lib/wine` in any
+other Wine. The builtin `d3d8.dll` goes into `T8/i386-windows`: `T8` is
+`$WINE/lib/wine/d3d8/mtld3d` in a Mach9 Wine from v0.7.0 on, and `T` in any
 other Wine.
 
 - A Mach9 Wine's default `lib/wine` directories hold only placeholders.
@@ -543,7 +578,9 @@ other Wine.
 - An arm64 Wine loads x64 builtins from `aarch64-windows`, never from
   `x86_64-windows`, and runs the ARM64X pair's ARM64EC half as native code.
 - The source tree's `make install` does all of this for a Mach9 Wine and
-  re-stamps the placeholders (see `docs/BUILDING.md`).
+  re-stamps the placeholders (see `docs/BUILDING.md`). Into a Mach9 before
+  v0.7.0 it leaves `d3d8.dll` out, since `T` there would give it to every
+  32-bit D3D8 game.
 
 ### Prefix markers
 
