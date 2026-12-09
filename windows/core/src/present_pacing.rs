@@ -1186,6 +1186,8 @@ impl PresentPacer {
         let refresh = self.refresh_ns;
         let request_ns = frame.request_ns.max(ready_ns);
         let (latency_before, edge_before) = (self.display.latency_ns, self.display.edge());
+        let (grid_before, most_before) = (self.display.grid_ns, self.display.most_ns);
+        let previous_ns = self.last_shown_ns;
         self.display.learn(
             request_ns,
             frame.exact,
@@ -1194,6 +1196,29 @@ impl PresentPacer {
             shown_ns,
             refresh,
         );
+        // A frame shown a point of the grid or more past the one planned for it.
+        if self.adaptive
+            && frame.expect_ns != 0
+            && shown_ns > frame.expect_ns + self.display.grid(refresh) / 2
+        {
+            self.note(format!(
+                "past plan #{}: shown {} us past plan, {} us after its request, {} us after the frame before; exact {} free {} grid {} most {}",
+                watch.seq,
+                (shown_ns - frame.expect_ns) / 1000,
+                shown_ns.saturating_sub(request_ns) / 1000,
+                shown_ns.saturating_sub(previous_ns) / 1000,
+                frame.exact,
+                self.display.free(),
+                self.display.grid_ns,
+                self.display.most_ns,
+            ));
+        }
+        if self.display.grid_ns != grid_before || self.display.most_ns != most_before {
+            self.note(format!(
+                "grid #{}: {} (was {}), most {} (was {})",
+                watch.seq, self.display.grid_ns, grid_before, self.display.most_ns, most_before
+            ));
+        }
         if self.display.latency_ns != latency_before || self.display.edge() != edge_before {
             self.note(format!(
                 "latency #{}: {}..{} (was upper {} edge {}), edge {}",
