@@ -681,3 +681,42 @@ fn a_load_on_a_varying_compositor_keeps_what_was_learned() {
         }
     }
 }
+
+/// A compositor that holds the window for long costs a few frames, not a share of them.
+///
+/// A compositor that adds a few milliseconds to the latency puts frames
+/// whose time is close to a refresh on the refresh after it. The latency
+/// is learned grown, and the queue tests that find no queue each wait
+/// twice as long for the next, up to a cap: two minutes of it at 60 Hz
+/// cost a handful of frames a phase, not one in three; at 120 and 60 Hz.
+#[test]
+fn queue_tests_under_a_long_composite_back_off() {
+    for (clock, display) in at_the_display_rate() {
+        for phase in 0..8 {
+            for latency_ns in [2 * MS, 4 * MS, 6 * MS] {
+                let mut scenario = at_rate(clock, display, phase, 0);
+                scenario.latency_ns = 50_000;
+                scenario.frames = 9000;
+                scenario.disturbances = vec![Disturbance {
+                    frame: 1000,
+                    kind: Kind::Composite {
+                        latency_ns,
+                        frames: 7900,
+                    },
+                }];
+                let run = sim::run(&scenario);
+                let dropped = run
+                    .frames
+                    .iter()
+                    .skip(1000)
+                    .filter(|f| matches!(f.fate, sim::Fate::Dropped(_)))
+                    .count();
+                assert!(
+                    dropped <= 24,
+                    "phase {phase}/8, {latency_ns} ns: {dropped} frames dropped under the compositor\n{}",
+                    scenario.summary()
+                );
+            }
+        }
+    }
+}

@@ -413,7 +413,7 @@ struct Display {
     /// Whether the last frame seen close to the upper bound missed its refresh (`None`: none seen).
     edge_missed: Option<bool>,
     /// Frames learned from this edge window ([`EDGE_WINDOW`]).
-    edge_seen: u32,
+    edge_frames: u32,
     /// Frames in a row shown after the refresh the model made sure of.
     misses: u32,
     /// Frames seen off the grid of refreshes, counted up by two and down by one.
@@ -429,7 +429,7 @@ impl Display {
         edge_ns: [0; 2],
         edge_flips: [0; 2],
         edge_missed: None,
-        edge_seen: 0,
+        edge_frames: 0,
         misses: 0,
         off_grid: 0,
     };
@@ -461,7 +461,7 @@ impl Display {
     /// the clock's drift carries frames past the refresh, and one that grows
     /// once, as does a refresh the display lost and the frame after it.
     const fn edge(&self) -> u64 {
-        if self.free() || self.edge_flips[0] + self.edge_flips[1] < EDGE_FLIPS {
+        if self.free() || self.edge_flips[0].saturating_add(self.edge_flips[1]) < EDGE_FLIPS {
             return 0;
         }
         let edge = if self.edge_ns[0] > self.edge_ns[1] {
@@ -493,7 +493,10 @@ impl Display {
         self.edge_missed = Some(missed);
     }
 
-    /// The lower bound on the latency: the most seen in two windows, or a refresh under the upper.
+    /// The lower bound on the latency.
+    ///
+    /// What frames were seen to need while it varies ([`Self::edge`]), else
+    /// the most seen in two windows, or a refresh under the upper.
     const fn floor(&self, refresh_ns: u64) -> u64 {
         if self.free() {
             return self.latency_ns;
@@ -612,10 +615,14 @@ impl Display {
     /// `exact`: its request is when it reached the display, its commit and
     /// GPU work done well before, so a refresh it missed bounds the latency
     /// from below.
+    ///
+    /// `tested`: a queue test's drop came just before it, and the test,
+    /// not a refresh it missed, says whether the latency grew.
     const fn learn(
         &mut self,
         request_ns: u64,
         exact: bool,
+        tested: bool,
         previous_ns: u64,
         shown_ns: u64,
         refresh_ns: u64,
@@ -629,9 +636,9 @@ impl Display {
         // Misses that show the latency varies count within two windows of
         // frames; once enough have, what they showed is kept until the
         // latency is seen to grow or fall.
-        self.edge_seen += 1;
-        if self.edge_seen >= EDGE_WINDOW {
-            self.edge_seen = 0;
+        self.edge_frames += 1;
+        if self.edge_frames >= EDGE_WINDOW {
+            self.edge_frames = 0;
             if self.edge() == 0 {
                 self.edge_ns = [0, self.edge_ns[0]];
                 self.edge_flips = [0, self.edge_flips[0]];
@@ -682,14 +689,20 @@ impl Display {
             {
                 self.forget_edge();
             }
-        } else if sure != 0 && free_before && shown_ns > sure + refresh_ns / 2 {
+        } else if sure != 0 && free_before && !tested && shown_ns > sure + refresh_ns / 2 {
             self.misses += 1;
             if self.misses >= MISSES_TO_GROW {
                 self.misses = 0;
                 self.latency_ns = self.latency_ns.saturating_add(refresh_ns / 4);
                 self.forget_edge();
             }
-        } else {
+        } else if sure == 0 || shown_ns <= sure + refresh_ns / 2 {
+            // A frame on the refresh the model made sure of ends a run of
+            // misses. One shown later behind the frame before it, with no
+            // free refresh between, says nothing of the latency: a run of
+            // misses at the display's rate has only those between its drops.
+            // Nor does one a queue test is still judged on (`tested`): the
+            // test tells a queue from a slower display.
             self.misses = 0;
         }
         if exact && free_before && !self.free() {
@@ -849,6 +862,7 @@ impl PresentPacer {
                 self.futile = self.futile.saturating_add(1);
             }
             self.tested = true;
+            self.queued_run = 0;
             self.tested_took_ns = self.took_ns;
             self.since_test = 0;
             self.probe = true;
@@ -1021,6 +1035,7 @@ impl PresentPacer {
         self.display.learn(
             request_ns,
             frame.exact,
+            self.since_test <= PROBE_FRAMES,
             self.last_shown_ns,
             shown_ns,
             refresh,
@@ -1093,7 +1108,7 @@ impl PresentPacer {
             self.tested,
             self.futile,
             self.display.floor(refresh),
-            self.display.latency_ns,
+            self.display.upper(),
             self.display.edge_ns,
             self.display.edge_flips,
         );
@@ -1312,6 +1327,8 @@ impl PresentPacer {
         self.futile = 0;
         self.queued_run = 0;
         self.soonest_took_ns = u64::MAX;
+        self.took_ns = 0;
+        self.since_test = PROBE_FRAMES + 1;
         self.probe = false;
         self.display = Display::UNKNOWN;
         self.last_shown_ns = 0;
