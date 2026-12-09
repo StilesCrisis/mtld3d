@@ -643,3 +643,41 @@ fn frames_close_to_a_refresh_keep_pace_on_a_varying_compositor() {
         }
     }
 }
+
+/// A load on a compositor whose latency varies keeps what the pacer learned of the variance.
+///
+/// The frames the load holds miss their refreshes by far more than the
+/// latency varies; after it, frames close to a refresh are handed the
+/// later one at once, not after seconds of drops while it is learned again,
+/// at 120 and 60 Hz.
+#[test]
+fn a_load_on_a_varying_compositor_keeps_what_was_learned() {
+    for (clock, display) in at_the_display_rate() {
+        for phase in 0..32 {
+            let mut scenario = at_rate(clock, display, 0, 0);
+            scenario.display = Display::Fixed {
+                period: display,
+                phase_ns: display.whole_ns() * phase / 32,
+            };
+            scenario.latency_ns = 50_000;
+            scenario.latency_jitter_ns = MS;
+            scenario.frames = 3000;
+            scenario.disturbances = vec![Disturbance {
+                frame: 1500,
+                kind: Kind::Stall { ms: 1500 },
+            }];
+            let run = sim::run(&scenario);
+            let dropped = run
+                .frames
+                .iter()
+                .skip(1500 + 60)
+                .filter(|f| matches!(f.fate, sim::Fate::Dropped(_)))
+                .count();
+            assert!(
+                dropped <= 2,
+                "phase {phase}/32: {dropped} frames dropped after the load\n{}",
+                scenario.summary()
+            );
+        }
+    }
+}

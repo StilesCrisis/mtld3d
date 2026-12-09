@@ -690,7 +690,6 @@ impl Display {
             if self.misses >= MISSES_TO_GROW {
                 self.misses = 0;
                 self.latency_ns = self.latency_ns.saturating_add(refresh_ns / 4);
-                self.forget_edge();
             }
         } else {
             self.misses = 0;
@@ -1072,6 +1071,20 @@ impl PresentPacer {
         let emptied =
             self.since_test <= PROBE_FRAMES && took_own + refresh / 2 <= self.tested_took_ns;
         self.took_ns = took_own;
+        log::trace!(
+            "pacer: #{} shown {} after its time, {} after its request; late {} queued {} tested {} futile {}; latency {}..{} edge {:?} turns {:?}",
+            watch.seq,
+            took_own,
+            shown_ns.saturating_sub(request_ns),
+            self.late_run,
+            self.queued_run,
+            self.tested,
+            self.futile,
+            self.display.floor(refresh),
+            self.display.latency_ns,
+            self.display.edge_ns,
+            self.display.edge_flips,
+        );
         if shown_ns <= request_ns + refresh / 8 || emptied {
             self.tested = false;
             self.futile = 0;
