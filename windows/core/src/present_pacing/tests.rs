@@ -248,6 +248,7 @@ fn at_rate(clock: ClockPeriod, display: ClockPeriod, phase: u64, hitch_ticks: u3
         gpu_ns: MS,
         wake_ns: 50_000,
         shown_jitter_ns: 0,
+        latency_jitter_ns: 0,
         disturbances: if hitch_ticks == 0 {
             Vec::new()
         } else {
@@ -426,6 +427,7 @@ fn replay(clock: ClockPeriod, display: Display, work_ns: Vec<u64>) -> Scenario {
         gpu_ns: 2 * MS,
         wake_ns: 100_000,
         shown_jitter_ns: 50_000,
+        latency_jitter_ns: 0,
         disturbances: Vec::new(),
         work_ns,
     }
@@ -552,9 +554,11 @@ fn played_one() {
     }
 }
 
-/// A window the compositor takes over mid-play (a system dialog over it) for a few seconds,
-/// its latency from a direct panel's to most of a refresh or more, comes back to its slots once
-/// the dialog is gone, at every phase of the display against the clock, at 120 and 60 Hz.
+/// A window the compositor takes over mid-play for a few seconds comes back to its slots.
+///
+/// A system dialog over it takes the latency from a direct panel's to most
+/// of a refresh or more; once it is gone the frames are back on their
+/// slots, at every phase of the display against the clock, at 120 and 60 Hz.
 #[test]
 fn a_window_back_from_the_compositor_keeps_pace() {
     for (clock, display) in at_the_display_rate() {
@@ -568,7 +572,10 @@ fn a_window_back_from_the_compositor_keeps_pace() {
                 scenario.frames = 9000;
                 scenario.disturbances = vec![Disturbance {
                     frame: 7000,
-                    kind: Kind::Composite { latency_ns, frames: 400 },
+                    kind: Kind::Composite {
+                        latency_ns,
+                        frames: 400,
+                    },
                 }];
                 assert_paced(&scenario);
             }
@@ -576,8 +583,10 @@ fn a_window_back_from_the_compositor_keeps_pace() {
     }
 }
 
-/// A refresh the display loses (a notification sends the window to the compositor) leaves the
-/// frames behind it a refresh late; the pacer finds the queue and empties it, at 120 and 60 Hz.
+/// A refresh the display loses leaves a queue the pacer finds and empties.
+///
+/// A notification sends the window to the compositor and the frames
+/// behind it are a refresh late, at 120 and 60 Hz.
 #[test]
 fn a_lost_refresh_is_recovered() {
     for (clock, display) in at_the_display_rate() {
@@ -587,9 +596,50 @@ fn a_lost_refresh_is_recovered() {
             scenario.frames = 3000;
             scenario.disturbances = [600, 1400, 1401, 2200]
                 .into_iter()
-                .map(|frame| Disturbance { frame, kind: Kind::LostRefresh })
+                .map(|frame| Disturbance {
+                    frame,
+                    kind: Kind::LostRefresh,
+                })
                 .collect();
             assert_paced(&scenario);
+        }
+    }
+}
+
+/// A compositor whose latency varies by up to a millisecond keeps frames on pace at every phase.
+///
+/// Frames whose time falls close to a refresh make it now and then and
+/// miss it now and then, each miss queuing those behind it. The pacer
+/// learns the latency varies and hands those frames the refresh after:
+/// a few drops a phase while it learns, not one every few frames, at 120
+/// and 60 Hz.
+#[test]
+fn frames_close_to_a_refresh_keep_pace_on_a_varying_compositor() {
+    for (clock, display) in at_the_display_rate() {
+        for phase in 0..32 {
+            let mut scenario = at_rate(clock, display, 0, 0);
+            scenario.display = Display::Fixed {
+                period: display,
+                phase_ns: display.whole_ns() * phase / 32,
+            };
+            scenario.latency_ns = 50_000;
+            scenario.latency_jitter_ns = MS;
+            scenario.frames = 3000;
+            assert_paced_but(&scenario, |v| {
+                [sim::NOT_SHOWN, sim::OFF_SLOT, sim::CADENCE].contains(&v.invariant)
+            });
+            let run = sim::run(&scenario);
+            let dropped = run
+                .frames
+                .iter()
+                .skip(usize::try_from(sim::WARMUP).expect("small"))
+                .filter(|f| matches!(f.fate, sim::Fate::Dropped(_)))
+                .count();
+            assert!(
+                dropped <= 6,
+                "phase {phase}/32: {dropped} frames dropped\n{}",
+                scenario.summary()
+            );
         }
     }
 }

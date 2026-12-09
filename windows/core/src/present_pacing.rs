@@ -71,6 +71,38 @@ const MISSES_TO_GROW: u32 = 2;
 /// Lower bounds on the latency in a window: the most of this window and the last is the bound.
 const FLOOR_WINDOW: u32 = 64;
 
+/// How far past a refresh's edge a frame is sure of the next, when the latency varies.
+///
+/// Frames at the edge both make the refresh and miss it: this is the
+/// variance the compositor's latency is seen to have at the least.
+const EDGE_MARGIN_NS: u64 = 250_000;
+
+/// The most past the upper bound a missed refresh may need and still show the latency varies.
+///
+/// More is the latency grown, as when the compositor takes the window.
+const fn edge_limit(refresh_ns: u64) -> u64 {
+    if 2_000_000 < refresh_ns / 4 {
+        2_000_000
+    } else {
+        refresh_ns / 4
+    }
+}
+
+/// Turns between frames that made a refresh and ones that missed one that show the latency varies.
+///
+/// Counted in two edge windows: more than a drift past the refresh, a
+/// lost refresh and the frame after it, and a growth give.
+const EDGE_FLIPS: u32 = 4;
+
+/// How close a frame that made its refresh and one that missed one count as a turn.
+///
+/// Frames of a clock drifting against the display come a microsecond or
+/// so apart.
+const EDGE_TOLERANCE_NS: u64 = 10_000;
+
+/// Frames in a window that misses showing the latency varies are counted in: a second at 120 Hz.
+const EDGE_WINDOW: u32 = 120;
+
 /// How far ahead of its commit a frame's time is for its request to be when the display got it.
 const EXACT_AHEAD_NS: u64 = 2_000_000;
 
@@ -95,15 +127,20 @@ const QUEUE_RUN_SURE: u32 = 3;
 /// Doubled for each such drop in a row, to [`MAX_RETEST_DOUBLINGS`]: a
 /// compositor that is slow drops a frame that seldom, and a queue left once
 /// it no longer is (a system dialog gone) is emptied.
-pub(crate) const RETEST_RUN: u32 = 60;
+const RETEST_RUN: u32 = 60;
 
 /// Frames reported after a queue test's drop that show whether it emptied a refresh of a queue.
 const PROBE_FRAMES: u32 = 3;
 
+/// The doublings of the retest run while the latency is seen to vary.
+///
+/// A test every 64 runs, half a minute at 120 Hz.
+const MAX_EDGE_RETEST_DOUBLINGS: u32 = 6;
+
 /// The most times [`RETEST_RUN`] is doubled: a test every 8 of its runs, 4 s at 120 Hz.
 ///
 /// A queue a system dialog left is emptied this long after it closes at most.
-pub(crate) const MAX_RETEST_DOUBLINGS: u32 = 3;
+const MAX_RETEST_DOUBLINGS: u32 = 3;
 
 /// No latency seen yet.
 const NO_LATENCY: u64 = u64::MAX;
@@ -303,9 +340,11 @@ pub struct PresentPacer {
     took_ns: u64,
     /// The oldest frame waiting when the pacer last looked, and when it first saw it.
     seen: (u64, u64),
-    /// The last frame reported was shown half a refresh or more past the
-    /// first refresh [`Self::soonest_took_ns`] after its own time: a queue held it.
-    queued: bool,
+    /// Frames reported in a row that a queue held.
+    ///
+    /// Each was shown half a refresh or more past the first refresh
+    /// [`Self::soonest_took_ns`] after its own time.
+    queued_run: u32,
     /// The soonest after its own time any frame has been shown at this refresh.
     soonest_took_ns: u64,
     /// [`Self::took_ns`] at the last queue test's drop.
@@ -330,8 +369,10 @@ struct Followed {
     likely_ns: u64,
     /// Its time was well after its commit ([`EXACT_AHEAD_NS`]), so the display got it then.
     exact: bool,
-    /// Its own time, or its commit if later: a frame moved to a later refresh
-    /// by those ahead of it keeps the one it would have had alone.
+    /// Its own time, or its commit if later.
+    ///
+    /// A frame moved to a later refresh by those ahead of it keeps the one
+    /// it would have had alone.
     own_ns: u64,
 }
 
@@ -368,6 +409,14 @@ struct Display {
     floor_ns: [u64; 2],
     /// Lower bounds seen this window.
     floor_seen: u32,
+    /// The most a frame that missed a refresh close to the upper bound needed, in two windows.
+    edge_ns: [u64; 2],
+    /// Turns between frames that made a refresh and frames that missed one, in two windows.
+    edge_flips: [u32; 2],
+    /// Whether the last frame seen close to the upper bound missed its refresh (`None`: none seen).
+    edge_missed: Option<bool>,
+    /// Frames learned from this edge window ([`EDGE_WINDOW`]).
+    edge_seen: u32,
     /// Frames in a row shown after the refresh the model made sure of.
     misses: u32,
     /// Frames seen off the grid of refreshes, counted up by two and down by one.
@@ -380,6 +429,10 @@ impl Display {
         latency_ns: NO_LATENCY,
         floor_ns: [0; 2],
         floor_seen: 0,
+        edge_ns: [0; 2],
+        edge_flips: [0; 2],
+        edge_missed: None,
+        edge_seen: 0,
         misses: 0,
         off_grid: 0,
     };
@@ -402,6 +455,47 @@ impl Display {
         }
     }
 
+    /// The most a frame close to the upper bound needed, when the latency varies (0: it does not).
+    ///
+    /// Frames whose time puts them as far from a refresh as the latency
+    /// make it now and then and miss it now and then when the compositor's
+    /// time varies from frame to frame: they turn from one to the other
+    /// again and again ([`EDGE_FLIPS`]). A latency that holds turns once as
+    /// the clock's drift carries frames past the refresh, and one that grows
+    /// once, as does a refresh the display lost and the frame after it.
+    const fn edge(&self) -> u64 {
+        if self.free() || self.edge_flips[0] + self.edge_flips[1] < EDGE_FLIPS {
+            return 0;
+        }
+        let edge = if self.edge_ns[0] > self.edge_ns[1] {
+            self.edge_ns[0]
+        } else {
+            self.edge_ns[1]
+        };
+        if edge > self.latency_ns {
+            edge
+        } else {
+            self.latency_ns
+        }
+    }
+
+    /// Forget how far the latency was seen to vary.
+    const fn forget_edge(&mut self) {
+        self.edge_ns = [0; 2];
+        self.edge_flips = [0; 2];
+        self.edge_missed = None;
+    }
+
+    /// Count a frame that made its refresh in less than one that missed needed, or the reverse.
+    const fn edge_seen(&mut self, missed: bool) {
+        if let Some(was) = self.edge_missed
+            && was != missed
+        {
+            self.edge_flips[0] = self.edge_flips[0].saturating_add(1);
+        }
+        self.edge_missed = Some(missed);
+    }
+
     /// The lower bound on the latency: the most seen in two windows, or a refresh under the upper.
     const fn floor(&self, refresh_ns: u64) -> u64 {
         if self.free() {
@@ -412,10 +506,33 @@ impl Display {
         } else {
             self.floor_ns[1]
         };
-        if seen != 0 && seen < self.latency_ns {
+        let edge = self.edge();
+        if edge != 0 {
+            edge
+        } else if seen != 0 && seen < self.latency_ns {
             seen
         } else {
             self.latency_ns.saturating_sub(refresh_ns)
+        }
+    }
+
+    /// The upper bound on the latency: the least seen, or more when the latency varies.
+    ///
+    /// When it varies ([`Self::edge`]), a frame is sure of a refresh only
+    /// past the most a frame needed by as much as the latency was seen to
+    /// vary, and past the refresh's edge however little that is: frames whose
+    /// time falls there make it now and then and miss it now and then.
+    const fn upper(&self) -> u64 {
+        let edge = self.edge();
+        if edge != 0 && self.latency_ns != NO_LATENCY {
+            let spread = edge.saturating_sub(self.latency_ns);
+            edge + if spread > EDGE_MARGIN_NS {
+                spread
+            } else {
+                EDGE_MARGIN_NS
+            }
+        } else {
+            self.latency_ns
         }
     }
 
@@ -447,7 +564,7 @@ impl Display {
 
     /// The refresh a frame that goes to the display at `t` is sure to make (the upper bound).
     const fn sure(&self, t: u64, refresh_ns: u64) -> u64 {
-        let reached = t.saturating_add(self.latency_ns);
+        let reached = t.saturating_add(self.upper());
         if self.free() {
             return reached;
         }
@@ -478,7 +595,7 @@ impl Display {
     /// does not turn on the latency within its bounds; never before its own
     /// time.
     const fn request(&self, at_ns: u64, shows_ns: u64, refresh_ns: u64) -> u64 {
-        let sure = shows_ns.saturating_sub(self.latency_ns);
+        let sure = shows_ns.saturating_sub(self.upper());
         let mid = if self.free() {
             sure
         } else {
@@ -493,7 +610,7 @@ impl Display {
     /// The last moment to commit a frame sure to make the refresh at `shows_ns`.
     const fn deadline(&self, shows_ns: u64, refresh_ns: u64) -> u64 {
         shows_ns
-            .saturating_sub(self.latency_ns)
+            .saturating_sub(self.upper())
             .saturating_sub(commit_margin(refresh_ns))
     }
 
@@ -518,6 +635,17 @@ impl Display {
             self.sure(request_ns, refresh_ns)
         };
         self.place(shown_ns, refresh_ns);
+        // Misses that show the latency varies count within two windows of
+        // frames; once enough have, what they showed is kept until the
+        // latency is seen to grow or fall.
+        self.edge_seen += 1;
+        if self.edge_seen >= EDGE_WINDOW {
+            self.edge_seen = 0;
+            if self.edge() == 0 {
+                self.edge_ns = [0, self.edge_ns[0]];
+                self.edge_flips = [0, self.edge_flips[0]];
+            }
+        }
         // The report carries the display's jitter: the bounds are taken from
         // the refresh it marks, as a jittered report would push either bound
         // past the latency by the jitter.
@@ -529,17 +657,46 @@ impl Display {
         // The refresh before this frame's showed no newer frame: it was free.
         let free_before = previous_ns != 0 && previous_ns + refresh_ns + refresh_ns / 2 <= shown_ns;
         let took = shown_ns.saturating_sub(request_ns);
+        // A frame that made its refresh in no more than one that missed one
+        // needed: the latency it took is not the latency that one did.
+        let floor = if self.floor_ns[0] > self.floor_ns[1] {
+            self.floor_ns[0]
+        } else {
+            self.floor_ns[1]
+        };
+        let floor = if self.edge_ns[0] > floor {
+            self.edge_ns[0]
+        } else {
+            floor
+        };
+        let floor = if self.edge_ns[1] > floor {
+            self.edge_ns[1]
+        } else {
+            floor
+        };
+        if floor != 0 && took <= floor + EDGE_TOLERANCE_NS && floor < took + edge_limit(refresh_ns)
+        {
+            self.edge_seen(false);
+        }
         if took < self.latency_ns {
             self.latency_ns = took;
             self.misses = 0;
             if self.floor_ns[0] >= took || self.floor_ns[1] >= took {
                 self.floor_ns = [0; 2];
             }
+            // An edge a good part of a refresh above it was a latency that
+            // has since fallen, as when the compositor hands the layer back
+            // to the display; one within that is the latency varying.
+            if self.edge_ns[0] >= took + refresh_ns / 2 || self.edge_ns[1] >= took + refresh_ns / 2
+            {
+                self.forget_edge();
+            }
         } else if sure != 0 && free_before && shown_ns > sure + refresh_ns / 2 {
             self.misses += 1;
             if self.misses >= MISSES_TO_GROW {
                 self.misses = 0;
                 self.latency_ns = self.latency_ns.saturating_add(refresh_ns / 4);
+                self.forget_edge();
             }
         } else {
             self.misses = 0;
@@ -548,6 +705,19 @@ impl Display {
             let missed = shown_ns
                 .saturating_sub(refresh_ns)
                 .saturating_sub(request_ns);
+            if missed >= self.latency_ns + edge_limit(refresh_ns) {
+                // The latency grew (the compositor took the window, or the
+                // display lost a refresh): what it was seen to vary by is
+                // learned again, the misses that follow being of the growth.
+                self.forget_edge();
+            } else if took > refresh_ns && missed + EDGE_TOLERANCE_NS >= self.latency_ns {
+                // A frame that missed its refresh needing as much as one that
+                // made one took, or all but.
+                self.edge_seen(true);
+                if missed > self.edge_ns[0] {
+                    self.edge_ns[0] = missed;
+                }
+            }
             if missed < self.latency_ns && missed > self.floor_ns[0] {
                 self.floor_ns[0] = missed;
             }
@@ -624,7 +794,7 @@ impl PresentPacer {
             tested: false,
             futile: 0,
             took_ns: 0,
-            queued: false,
+            queued_run: 0,
             soonest_took_ns: u64::MAX,
             seen: (0, 0),
             tested_took_ns: 0,
@@ -757,7 +927,16 @@ impl PresentPacer {
         self.holding = 0;
         // A frame held to a later refresh than its own by those ahead of it
         // is handed a time inside that refresh; any other keeps its own.
+        // So is one the latency's variance leaves one of two refreshes: at
+        // its own time it would make the sooner now and then, and the frame
+        // after it would find its refresh taken.
         let own = self.display.likely(at, refresh);
+        let likely = if self.display.edge() != 0 {
+            let sure = self.display.sure(at, refresh);
+            if sure > likely { sure } else { likely }
+        } else {
+            likely
+        };
         let at_ns = if likely > own + refresh / 2 {
             self.display.request(schedule.at_ns, likely, refresh)
         } else {
@@ -862,11 +1041,23 @@ impl PresentPacer {
         // its own time, and one shown half a refresh past that refresh was
         // held by a queue, whatever its phase.
         let took_own = shown_ns.saturating_sub(frame.own_ns);
-        self.queued = frame.own_ns != 0 && {
+        let queued = frame.own_ns != 0 && {
             if took_own < self.soonest_took_ns {
                 self.soonest_took_ns = took_own;
             }
-            let alone = frame.own_ns + self.soonest_took_ns;
+            // No sooner than the refresh it was sure of when the latency
+            // varies: a frame that variance holds to the next is not queued.
+            let sure_took = if self.display.edge() != 0 {
+                self.display.upper()
+            } else {
+                0
+            };
+            let alone = frame.own_ns
+                + if sure_took > self.soonest_took_ns {
+                    sure_took
+                } else {
+                    self.soonest_took_ns
+                };
             let alone = if self.display.free() {
                 alone
             } else {
@@ -875,11 +1066,17 @@ impl PresentPacer {
             };
             shown_ns >= alone + refresh / 2
         };
+        self.queued_run = if queued {
+            self.queued_run.saturating_add(1)
+        } else {
+            0
+        };
         // A drop that brought the frames right after it a refresh sooner
         // emptied a refresh of a queue, which may be deeper: the next is
         // tested for. (Later frames come sooner for other reasons too.)
         self.since_test = self.since_test.saturating_add(1);
-        let emptied = self.since_test <= PROBE_FRAMES && took_own + refresh / 2 <= self.tested_took_ns;
+        let emptied =
+            self.since_test <= PROBE_FRAMES && took_own + refresh / 2 <= self.tested_took_ns;
         self.took_ns = took_own;
         if shown_ns <= request_ns + refresh / 8 || emptied {
             self.tested = false;
@@ -922,8 +1119,14 @@ impl PresentPacer {
             self.display.free(),
             self.len
         ) + &format!(
-            " late {} tested {} queued {} futile {} took {}",
-            self.late_run, self.tested, self.queued, self.futile, self.took_ns
+            " late {} tested {} queued {} futile {} took {} edge {:?} {:?}",
+            self.late_run,
+            self.tested,
+            self.queued_run,
+            self.futile,
+            self.took_ns,
+            self.display.edge_ns,
+            self.display.edge_flips
         )
     }
 
@@ -956,12 +1159,27 @@ impl PresentPacer {
             && (!self.adaptive || self.display.latency_ns <= refresh / 8)
             && schedule.clocked()
             && schedule.period_ns <= refresh + refresh / 8
-            && (!self.tested
-                || self.queued && self.late_run >= RETEST_RUN << (if self.futile < MAX_RETEST_DOUBLINGS {
-                    self.futile
-                } else {
-                    MAX_RETEST_DOUBLINGS
-                }))
+            && (!self.tested && (self.queued_run != 0 || self.display.edge() == 0)
+                || self.queued_run >= self.retest_run())
+    }
+
+    /// Late frames in a row after a drop that did not stay done before the next test.
+    ///
+    /// Frames the latency's variance holds at a refresh's edge look queued
+    /// for as long as their time stays there, which at a clock as fast as
+    /// the display is for good: tested for seldom.
+    const fn retest_run(&self) -> u32 {
+        let most = if self.display.edge() != 0 {
+            MAX_EDGE_RETEST_DOUBLINGS
+        } else {
+            MAX_RETEST_DOUBLINGS
+        };
+        RETEST_RUN
+            << if self.futile < most {
+                self.futile
+            } else {
+                most
+            }
     }
 
     /// Whether the pacer knows where the display's refreshes fall and how long frames take.
@@ -1073,7 +1291,7 @@ impl PresentPacer {
         self.late_run = 0;
         self.tested = false;
         self.futile = 0;
-        self.queued = false;
+        self.queued_run = 0;
         self.soonest_took_ns = u64::MAX;
         self.probe = false;
         self.display = Display::UNKNOWN;
