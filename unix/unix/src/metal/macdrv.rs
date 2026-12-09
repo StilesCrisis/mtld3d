@@ -291,6 +291,7 @@ fn finish_attach(
     att.set_min_present_duration(min_present_duration);
     warn_unpaced_mode_rate(hint.panel_max_hz, &request.pacing);
     att.set_refresh_period(refresh_period(hint.panel_max_hz));
+    att.set_refresh_adaptive(hint.adaptive);
     // One line per attach: the pace a present into this window is held to,
     // by the display when the window is shown and by the presenter when not.
     info!(
@@ -613,6 +614,14 @@ fn screen_max_hz(screen: &objc2_app_kit::NSScreen) -> f64 {
     f64::from(as_u32)
 }
 
+/// Whether a screen can refresh slower than its ceiling, as a `ProMotion` panel can.
+///
+/// Its longest refresh interval is then longer than its shortest; a panel of
+/// one rate reports the two the same.
+fn screen_adaptive(screen: &objc2_app_kit::NSScreen) -> bool {
+    screen.maximumRefreshInterval() > screen.minimumRefreshInterval() * 1.01
+}
+
 /// Which of the two `CAMetalLayer` configurations a display asks for.
 ///
 /// `Sdr` is `BGRA8Unorm` with a standard-range colorspace and no EDR opt-in;
@@ -705,6 +714,8 @@ struct DisplayHint {
     /// virtualised display). Drives the present-throttle duration computed
     /// at attach.
     panel_max_hz: f64,
+    /// The panel can refresh slower than its ceiling ([`screen_adaptive`]).
+    adaptive: bool,
     /// The native pixel size of the screen's panel, `None` = unknown.
     panel: Option<(u32, u32)>,
     /// The screen's frame in points, `None` = unknown.
@@ -988,6 +999,7 @@ fn view_display_caps(view: *mut c_void, mtm: objc2::MainThreadMarker) -> Display
     // The panel ceiling drives the present-throttle duration computed at
     // attach; a display move re-derives it from the same helper.
     let panel_max_hz = screen.as_deref().map_or(0.0_f64, screen_max_hz);
+    let adaptive = screen.as_deref().is_some_and(screen_adaptive);
     let panel = screen
         .as_deref()
         .and_then(screen_display_id)
@@ -1010,6 +1022,7 @@ fn view_display_caps(view: *mut c_void, mtm: objc2::MainThreadMarker) -> Display
         screen_profile_name,
         colorspace_flags,
         panel_max_hz,
+        adaptive,
         panel,
         frame,
     }
@@ -1546,6 +1559,7 @@ fn follow_screen_present_throttle(att: &Arc<Attachment>, screen: &objc2_app_kit:
     let panel_max_hz = screen_max_hz(screen);
     warn_unpaced_mode_rate(panel_max_hz, &pacing);
     att.set_refresh_period(refresh_period(panel_max_hz));
+    att.set_refresh_adaptive(screen_adaptive(screen));
     let applied = att.min_present_duration_sec();
     let Some(seconds) = min_present_duration_change(applied, panel_max_hz, &pacing) else {
         return;

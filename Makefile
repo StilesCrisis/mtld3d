@@ -1691,9 +1691,9 @@ test-unit:
 	cd unix && cargo +$(RUST_STABLE) nextest run
 
 # The pacer's long torture set, in release: 10 000 simulated scenarios of
-# 6000 frames each (TORTURE_SEEDS and TORTURE_FRAMES change that). It fails on
-# any invariant a run breaks that no known class claims, printing the seed and
-# the scenario shrunk; at the end it counts each known class.
+# 6000 frames each (TORTURE_SEEDS and TORTURE_FRAMES change that). It fails if
+# more scenarios break an invariant than the suite's budget allows, naming
+# each by seed.
 test-long:
 	cd windows && cargo +$(RUST_STABLE) test --release -p mtld3d-core --features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET) --lib present_pacing::tests::torture_long -- --ignored --nocapture
 

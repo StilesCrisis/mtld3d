@@ -310,9 +310,9 @@ fn a_schedule_rides_the_packet_and_marks_it_clocked() {
     assert!(!clocked.schedule.clocked());
     clocked.set_schedule(ClockSchedule {
         at_ns: 42,
-        arrived_ns: 42,
         tick: 40,
         period_ns: CLOCK_120_NS,
+        headroom_ns: 2,
     });
     assert!(clocked.schedule.clocked());
     assert_eq!(clocked.schedule.period_ns, CLOCK_120_NS);

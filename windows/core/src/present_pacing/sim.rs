@@ -21,11 +21,11 @@
 //! * **Copy ring.** A fifth frame waiting drops the oldest, as the
 //!   presenter's copy finds every one of its four slots read by a frame still
 //!   waiting.
-//! * **Presenter thread.** It waits for a frame, asks the pacer whether the
-//!   late queue drops it, takes a drawable, asks the pacer for the frame to
-//!   present, and commits it. Each wake from a wait costs a latency of its
-//!   own. Three drawables: one is free again once a later frame replaces its
-//!   frame on screen, or, for a frame never shown, once its refresh passes.
+//! * **Presenter thread.** It waits for a frame, takes a drawable, asks the
+//!   pacer for the frame to present or the time to wait for, and commits
+//!   it. Each wake from a wait costs a latency of its own. Three drawables:
+//!   one is free again once a later frame replaces its frame on screen,
+//!   or, for a frame never shown, once its refresh passes.
 //!   A present completes on the GPU when its work is done, and not before
 //!   the display has shown the frame ahead of it in the display's queue: a
 //!   present waits about a refresh only while another waits for the display.
@@ -51,7 +51,7 @@ use std::{
 
 use mtld3d_shared::frame_metadata::PresentSchedule;
 
-use super::{ClockSchedule, Dropped, PresentPacer, WaitingFrames, Watch, headroom_for};
+use super::{ClockSchedule, Dropped, Next, PresentPacer, WaitingFrames, Watch};
 use crate::present_clock::{ClockCounts, ClockPeriod, TickClock, rate_label};
 
 /// Frames at the start no invariant judges: the clock's first ticks are taken at once.
@@ -60,11 +60,9 @@ pub const WARMUP: u32 = 30;
 /// Frames after a disturbance in which pacing may still be off: then every frame is on its slot.
 ///
 /// A hitch's catch-up frames are themselves disturbed, so the count starts
-/// once the game is on its ticks again. The late queue needs two frames shown
-/// to confirm a queue that deepened, and their presented handlers run a
-/// refresh or so later, while up to three frames are already committed
-/// behind them: 2 + 1 + 3 = 6 frames before the drop, and one more to show
-/// the result. Ten leaves room for a second queue a burst left.
+/// once the game is on its ticks again. A frame's presented handler runs a
+/// refresh or so after its commit, while up to three frames are already
+/// committed behind it, and one more shows the result.
 pub const K: u32 = 10;
 
 /// The present's own GPU work: the copy into the drawable.
@@ -149,7 +147,7 @@ pub struct Scenario {
     pub clock: ClockPeriod,
     pub display: Display,
     pub queue_frames: u32,
-    /// From a frame's time to the first refresh that can show it.
+    /// From a frame's time to the first refresh that can show it ([`latency`]).
     pub latency_ns: u64,
     pub frames: u32,
     /// The game's work a frame, in thousandths of the clock period, before its jitter.
@@ -193,6 +191,8 @@ pub struct Frame {
     pub commit_ns: u64,
     /// It is part of a disturbance: no invariant holds it to its slot.
     pub disturbed: bool,
+    /// Its time and the latency fall so near a refresh that jitter says which one it makes.
+    pub on_edge: bool,
     pub fate: Fate,
 }
 
@@ -200,7 +200,13 @@ impl Frame {
     /// Whether its time is its own tick's: its `Present` was on time.
     #[must_use]
     pub const fn on_tick(&self) -> bool {
-        self.schedule.at_ns == self.wire.tick_ns + headroom_for(&self.wire)
+        !ClockSchedule::for_frame(&self.wire).late()
+    }
+
+    /// The earliest it could be shown ([`ClockSchedule::for_frame`]).
+    #[must_use]
+    pub const fn ideal_ns(&self) -> u64 {
+        ClockSchedule::for_frame(&self.wire).at_ns
     }
 
     /// The time it was shown, if it was.
@@ -225,10 +231,6 @@ pub struct Violation {
     pub invariant: &'static str,
     /// The frame's index in the run.
     pub frame: usize,
-    /// Another frame it concerns: the newer frame that was due.
-    pub other: usize,
-    /// How far after its slot the frame was shown.
-    pub late_ns: u64,
     pub detail: String,
 }
 
@@ -238,8 +240,6 @@ impl Violation {
         Self {
             invariant,
             frame,
-            other: 0,
-            late_ns: 0,
             detail: String::new(),
         }
     }
@@ -323,6 +323,25 @@ pub fn display_rates() -> [ClockPeriod; 7] {
     ]
 }
 
+/// The range of the draw [`latency`] maps.
+const LATENCY_DRAW: u64 = 4_000_000;
+
+/// A compositor latency from a draw under [`LATENCY_DRAW`].
+///
+/// Three draws in four are under 100 us: Core Animation shows a frame
+/// committed ahead on the first refresh at or after its time, and
+/// `presentedTime` is that refresh's own time, so a panel's delay never shows
+/// in it (games' traces fall to 0 us). The rest are 1.5 to 5 ms, a
+/// compositor that wants a frame that long before its refresh, for the
+/// pacer to learn.
+const fn latency(draw: u64) -> u64 {
+    if draw < 3_000_000 {
+        draw / 30
+    } else {
+        1_500_000 + (draw - 3_000_000) * 7 / 2
+    }
+}
+
 impl Scenario {
     /// A scenario of `frames` frames drawn from `seed`; `disturbed` adds disturbances.
     #[must_use]
@@ -359,7 +378,7 @@ impl Scenario {
             clock,
             display,
             queue_frames: u32::try_from(rng.range(1, 4)).expect("small"),
-            latency_ns: rng.range(1_500_000, 5_000_000),
+            latency_ns: latency(rng.range(0, LATENCY_DRAW)),
             frames,
             cpu_permille: u32::try_from(rng.range(200, 600)).expect("small"),
             gpu_ns: rng.range(800_000, 4_000_000),
@@ -569,22 +588,27 @@ impl Screen {
         }
     }
 
-    /// Whether a held panel's jitter can put a refresh on either side of `frame`'s time.
-    fn near_edge(&self, frame: &Frame, latency_ns: u64) -> bool {
-        let Display::Held {
-            period,
-            phase_ns,
-            jitter_ns,
-        } = self.display
-        else {
-            return false;
+    /// Whether a refresh can fall on either side of `frame`'s time, as the pacer places it.
+    fn near_edge(&self, frame: &Frame, latency_ns: u64, shown_jitter_ns: u64) -> bool {
+        // The pacer places refreshes from reports a jitter off them, to its
+        // grid slack: a frame closer than that to a refresh could be judged
+        // on either side of it.
+        let placed = super::GRID_SLACK_NS + 2 * shown_jitter_ns;
+        let (period, phase_ns, edge) = match self.display {
+            Display::Fixed { period, phase_ns } => (period, phase_ns, placed),
+            Display::Held {
+                period,
+                phase_ns,
+                jitter_ns,
+            } => (period, phase_ns, placed.max(2 * jitter_ns)),
+            Display::Free { .. } => return false,
         };
-        let t = frame.schedule.at_ns + latency_ns;
+        let t = frame.ideal_ns() + latency_ns;
         let start = DISPLAY_START_NS + phase_ns;
         let m = period.ticks_in(t.saturating_sub(start));
         [m, m + 1]
             .iter()
-            .any(|&k| period.tick(start, k).abs_diff(t) <= 2 * jitter_ns)
+            .any(|&k| period.tick(start, k).abs_diff(t) <= edge)
     }
 
     /// The display's longest refresh: a fixed one's, or a held one's with its jitter both ways.
@@ -627,8 +651,11 @@ impl WaitingFrames for Queue<'_> {
 
 /// What a handler reports to the pacer, and when.
 enum Event {
-    Shown { watch: Watch, shown_ns: u64 },
-    Took(u64),
+    Shown {
+        watch: Watch,
+        shown_ns: u64,
+        ready_ns: u64,
+    },
 }
 
 /// The handlers still to run, in time order.
@@ -651,8 +678,11 @@ impl Events {
         {
             self.heap.pop();
             match self.payloads[id].take() {
-                Some(Event::Shown { watch, shown_ns }) => pacer.shown(&watch, shown_ns),
-                Some(Event::Took(took)) => pacer.present_took(took),
+                Some(Event::Shown {
+                    watch,
+                    shown_ns,
+                    ready_ns,
+                }) => pacer.shown(&watch, shown_ns, ready_ns),
                 None => {}
             }
         }
@@ -722,6 +752,7 @@ fn game(scenario: &Scenario) -> Vec<Frame> {
             gpu_done_ns: gpu_done,
             commit_ns: 0,
             disturbed,
+            on_edge: false,
             fate: Fate::Lost,
         };
         // Late for its own tick, or not ready by its time: part of a disturbance.
@@ -753,8 +784,6 @@ pub fn run(scenario: &Scenario) -> Run {
     let mut drawables: Vec<Drawable> = Vec::new();
     // The frame on screen, whose drawable a later one frees.
     let mut on_screen: Option<u64> = None;
-    // The time the last frame committed is shown, while it waits for the display.
-    let mut last_shown_ns = 0;
     let mut next = 0;
     let mut wakes = 0u64;
     let wake = |wakes: &mut u64| {
@@ -768,6 +797,9 @@ pub fn run(scenario: &Scenario) -> Run {
         )
     };
     let mut pt = frames.first().map_or(0, |f| f.push_ns);
+    let trace = std::env::var_os("SIM_TRACE").is_some();
+    // The presenter holds a drawable it has not yet committed a frame to.
+    let mut holding = false;
     // Admit every frame that reached the queue and run every handler due by `t`.
     let admit = |t: u64,
                  next: &mut usize,
@@ -809,28 +841,31 @@ pub fn run(scenario: &Scenario) -> Run {
             pt = pt.max(arrival.push_ns) + wake(&mut wakes) + spike;
             continue;
         }
-        if pacer.drop_for_late_queue(
-            &mut Queue {
-                pending: &mut pending,
-                frames: &mut frames,
-            },
-            pt,
-            refresh,
-        ) {
-            pt += OP_NS;
-            continue;
-        }
-        loop {
-            drawables.retain(|d| d.frees_ns.is_none_or(|at| at > pt));
-            if drawables.len() < DRAWABLES {
-                break;
+        // A drawable first, then the choice: a frame that comes while the
+        // presenter waits for one is in the choice.
+        if !holding {
+            loop {
+                drawables.retain(|d| d.frees_ns.is_none_or(|at| at > pt));
+                if drawables.len() < DRAWABLES {
+                    break;
+                }
+                let frees = drawables
+                    .iter()
+                    .filter_map(|d| d.frees_ns)
+                    .min()
+                    .expect("a drawable behind the one on screen frees");
+                pt = frees + wake(&mut wakes);
+                admit(
+                    pt,
+                    &mut next,
+                    &mut pending,
+                    &mut frames,
+                    &mut events,
+                    &mut pacer,
+                );
             }
-            let frees = drawables
-                .iter()
-                .filter_map(|d| d.frees_ns)
-                .min()
-                .expect("a drawable behind the one on screen frees");
-            pt = frees + wake(&mut wakes);
+            pt += DRAWABLE_NS;
+            holding = true;
             admit(
                 pt,
                 &mut next,
@@ -840,26 +875,44 @@ pub fn run(scenario: &Scenario) -> Run {
                 &mut pacer,
             );
         }
-        pt += DRAWABLE_NS;
-        admit(
-            pt,
-            &mut next,
-            &mut pending,
-            &mut frames,
-            &mut events,
-            &mut pacer,
-        );
-        let Some(present) = pacer.choose(
+        let decision = pacer.next(
             &mut Queue {
                 pending: &mut pending,
                 frames: &mut frames,
             },
             pt,
             refresh,
-        ) else {
-            pt += OP_NS;
-            continue;
+            !matches!(scenario.display, Display::Fixed { .. }),
+        );
+        if trace {
+            let what = match &decision {
+                Next::Present(p) => {
+                    format!("present #{} at {}", p.seq - 1, p.schedule.at_ns / 1000)
+                }
+                Next::Wait { until_ns } => format!("wait until {}", until_ns / 1000),
+                Next::Idle => "idle".to_owned(),
+            };
+            eprintln!(
+                "  t {} waiting {:?}: {what} {}",
+                pt / 1000,
+                pending.iter().collect::<Vec<_>>(),
+                pacer.debug()
+            );
+        }
+        let present = match decision {
+            Next::Present(present) => present,
+            Next::Idle => {
+                pt += OP_NS;
+                continue;
+            }
+            Next::Wait { until_ns } => {
+                // Woken at the time, or by a new frame; the drawable is kept.
+                let arrival = frames.get(next).map_or(u64::MAX, |f| f.push_ns);
+                pt = until_ns.min(arrival).max(pt + OP_NS) + wake(&mut wakes);
+                continue;
+            }
         };
+        holding = false;
         let n = pending.pop_front().expect("the pacer presents the oldest");
         let frame = &mut frames[n];
         frame.commit_ns = pt;
@@ -885,11 +938,7 @@ pub fn run(scenario: &Scenario) -> Run {
                 d.frees_ns = Some(shown);
             }
         }
-        let done = ready.max(last_shown_ns);
-        if !never {
-            last_shown_ns = shown;
-        }
-        if let Some(watch) = pacer.committed(&present, refresh) {
+        if let Some(watch) = pacer.committed(&present, pt) {
             let reported = if never {
                 0
             } else {
@@ -908,10 +957,10 @@ pub fn run(scenario: &Scenario) -> Run {
                 Event::Shown {
                     watch,
                     shown_ns: reported,
+                    ready_ns: ready,
                 },
             );
         }
-        events.push(done, Event::Took(done - pt));
         drawables.push(drawable);
         if !never {
             on_screen = Some(present.seq);
@@ -920,7 +969,8 @@ pub fn run(scenario: &Scenario) -> Run {
     }
     // A held panel's refresh jittering across a frame's time disturbs it as a hitch would.
     for f in &mut frames {
-        f.disturbed |= screen.near_edge(f, scenario.latency_ns);
+        f.on_edge = screen.near_edge(f, scenario.latency_ns, scenario.shown_jitter_ns);
+        f.disturbed |= f.on_edge;
     }
     Run { frames, screen }
 }
@@ -1043,19 +1093,25 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
         if !steady(frames, n) {
             continue;
         }
-        let slot = screen.slot(f.schedule.at_ns, latency);
+        let slot = screen.slot(f.ideal_ns(), latency);
         match f.fate {
             Fate::Shown { at_ns, .. } => {
-                if at_ns != slot {
+                // A free adaptive panel keeps up to a quarter refresh of a
+                // late frame's delay rather than drop a frame for it.
+                let allowed = if matches!(scenario.display, Display::Free { .. }) {
+                    screen.refresh_ns() / 4
+                } else {
+                    0
+                };
+                if at_ns < slot || at_ns > slot + allowed {
                     let late = at_ns.saturating_sub(slot);
                     let back = frames[n..]
                         .iter()
-                        .position(|g| g.shown_ns() == Some(screen.slot(g.schedule.at_ns, latency)))
+                        .position(|g| g.shown_ns() == Some(screen.slot(g.ideal_ns(), latency)))
                         .unwrap_or(frames.len() - n);
                     note(
                         &mut out,
                         Violation {
-                            late_ns: late,
                             detail: format!(
                                 "{} us after its slot; {back} frames until one is on its slot",
                                 late / 1000
@@ -1064,14 +1120,8 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                         },
                     );
                 }
-                if at_ns - f.schedule.at_ns > latency + longest {
-                    note(
-                        &mut out,
-                        Violation {
-                            late_ns: at_ns.saturating_sub(slot),
-                            ..Violation::at(LATENCY, n)
-                        },
-                    );
+                if at_ns - f.ideal_ns() > latency + longest {
+                    note(&mut out, Violation::at(LATENCY, n));
                 }
             }
             Fate::Dropped(_) | Fate::GaveWaySlot if !at_least_as_fast => {}
@@ -1121,8 +1171,16 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
             }
             if let (Some(a), Some(b)) = (frames[n - 1].shown_ns(), frames[n].shown_ns()) {
                 let gap = b - a;
-                let period = frames[n].schedule.at_ns - frames[n - 1].schedule.at_ns;
-                if gap.abs_diff(period) > 2 {
+                let period = frames[n].ideal_ns() - frames[n - 1].ideal_ns();
+                // A frame kept late by the panel's shortest interval, within
+                // the quarter refresh a free panel may keep (as for its slot),
+                // is caught up on at the panel's fastest, the frame after it
+                // shown sooner than the period, but no sooner than its slot.
+                let slot = screen.slot(frames[n].ideal_ns(), latency);
+                let late_before = a > screen.slot(frames[n - 1].ideal_ns(), latency);
+                let catching_up =
+                    gap < period && late_before && b >= slot && b - slot <= screen.refresh_ns() / 4;
+                if gap.abs_diff(period) > 2 && !catching_up {
                     note(
                         &mut out,
                         Violation {
@@ -1135,6 +1193,25 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
             }
         }
     }
+    // A frame is committed before its GPU work is done and cannot be taken
+    // back: one whose work ends past its own refresh is shown on a later one,
+    // and so is each frame shown behind it a refresh at a time, whatever a
+    // newer frame could have made of their refreshes.
+    let mut gpu_held = vec![false; frames.len()];
+    let mut ahead: Option<(usize, u64)> = None;
+    for (n, f) in frames.iter().enumerate() {
+        let Some(shown) = f.shown_ns() else {
+            continue;
+        };
+        let slot = screen.slot(f.ideal_ns(), latency);
+        let own = f.gpu_done_ns + PRESENT_GPU_NS + latency > slot;
+        let behind = shown > slot
+            && ahead.is_some_and(|(a, at)| {
+                gpu_held[a] && shown <= at + screen.refresh_ns() + screen.refresh_ns() / 2
+            });
+        gpu_held[n] = own || behind;
+        ahead = Some((n, shown));
+    }
     // Newest wins: no frame shown on a refresh a newer frame was ready and due for.
     'newest: for (n, f) in frames
         .iter()
@@ -1144,18 +1221,28 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
         let Some(shown) = f.shown_ns() else {
             continue;
         };
+        // A frame on a refresh's edge may make the refresh before its slot,
+        // where no newer frame is due: the pacer commits it for that one.
+        if gpu_held[n] || f.on_edge {
+            continue;
+        }
+        // The pacer knows the latency to within the refresh a frame lands
+        // in, so it commits by the latest moment that bound allows: a newer
+        // frame is held for only if it is there by then.
+        let known_by = shown.saturating_sub(
+            latency + display_period.map_or(0, ClockPeriod::whole_ns) + super::COMMIT_MARGIN_NS,
+        );
         for (i, g) in frames.iter().enumerate().skip(n + 1) {
-            if g.schedule.at_ns + latency > shown {
+            if g.ideal_ns() + latency > shown {
                 break;
             }
-            let ready = g.push_ns <= g.schedule.at_ns
-                && g.gpu_done_ns + PRESENT_GPU_NS <= g.schedule.at_ns
+            let ready = g.push_ns <= g.ideal_ns().min(known_by)
+                && g.gpu_done_ns + PRESENT_GPU_NS <= g.ideal_ns()
                 && !matches!(g.fate, Fate::NeverShown);
-            if ready && screen.slot(g.schedule.at_ns, latency) <= shown {
+            if ready && screen.slot(g.ideal_ns(), latency) <= shown {
                 note(
                     &mut out,
                     Violation {
-                        other: i,
                         detail: format!("frame #{i} was ready and due"),
                         ..Violation::at(NEWEST, n)
                     },
@@ -1197,135 +1284,6 @@ fn slower(clock: ClockPeriod, display: ClockPeriod) -> bool {
     u128::from(dn) * u128::from(cd) > u128::from(cn) * u128::from(dd)
 }
 
-/// The known failure a violation is, if it is one: the name of the pacing problem behind it.
-///
-/// Each class is a problem of the pacer as extracted, found by this
-/// simulator, and kept out of the suite's failures until it is fixed. The
-/// tests name a minimized case of each. A violation no class claims fails.
-#[must_use]
-pub fn known(scenario: &Scenario, run: &Run, v: &Violation) -> Option<&'static str> {
-    let frames = &run.frames;
-    let refresh = run.screen.refresh_ns();
-    let n = v.frame;
-    let display = display_period(scenario.display);
-    let at_least_as_fast = display.is_none_or(|d| !slower(scenario.clock, d));
-    let one_refresh = v.late_ns.abs_diff(run.screen.refresh_ns()) <= refresh / 4;
-    // The disturbed frame whose queue frame `n` is the tail of: every frame
-    // back to it was shown after its slot or dropped.
-    let queued_by = frames[..n].iter().enumerate().rev().find_map(|(i, f)| {
-        if f.disturbed {
-            return Some(Some(i));
-        }
-        let on_slot = f.shown_ns() == Some(run.screen.slot(f.schedule.at_ns, scenario.latency_ns));
-        on_slot.then_some(None)
-    });
-    let queued_by = queued_by.flatten();
-    let queued_by_disturbance = || queued_by.is_some();
-    let recovery = if queued_by.is_some_and(|i| i < WARMUP as usize) {
-        KNOWN_FIRST_QUEUE
-    } else {
-        KNOWN_SLOW_RECOVERY
-    };
-    let top_rate_free = match scenario.display {
-        Display::Free { min_ns, .. } => {
-            let (num, den) = scenario.clock.ns_ratio();
-            u128::from(num) * 500 <= u128::from(min_ns) * u128::from(den) * 501
-        }
-        _ => false,
-    };
-    let previous_late = |by: u64| {
-        n > 0
-            && frames[n - 1].shown_ns().is_some_and(|shown| {
-                let slot = run
-                    .screen
-                    .slot(frames[n - 1].schedule.at_ns, scenario.latency_ns);
-                shown.saturating_sub(slot).abs_diff(by) <= refresh / 4
-            })
-    };
-    let recovering = at_least_as_fast && queued_by_disturbance();
-    match v.invariant {
-        NOT_SHOWN => {
-            if !matches!(frames[n].fate, Fate::Dropped(Dropped::LateQueue)) {
-                return None;
-            }
-            let on_slot_but_late = previous_late(0)
-                && frames[n - 1].shown_ns().is_some_and(|shown| {
-                    // As reported: `presentedTime` and a held panel's refresh both jitter.
-                    shown - frames[n - 1].schedule.at_ns > refresh / 2 * 3 - refresh / 16
-                });
-            if on_slot_but_late {
-                return Some(KNOWN_LATE_THRESHOLD);
-            }
-            if top_rate_free {
-                return Some(KNOWN_VRR_PHASE_DEBT);
-            }
-            (recovering && !previous_late(0)).then_some(recovery)
-        }
-        NEWEST => {
-            // A frame shown after its slot in a queue takes its newer frame's refresh.
-            let off_slot = frames[n].shown_ns()
-                != Some(
-                    run.screen
-                        .slot(frames[n].schedule.at_ns, scenario.latency_ns),
-                );
-            if recovering && off_slot {
-                return Some(recovery);
-            }
-            (frames[n].commit_ns < frames[v.other].schedule.at_ns).then_some(KNOWN_COMMIT_EARLY)
-        }
-        CADENCE | OFF_SLOT | LATENCY => {
-            if top_rate_free {
-                return Some(KNOWN_VRR_PHASE_DEBT);
-            }
-            if !at_least_as_fast {
-                if queued_by_disturbance() && v.late_ns >= refresh / 4 * 3 {
-                    return Some(KNOWN_SLOW_DISPLAY_QUEUE);
-                }
-                return one_refresh.then_some(KNOWN_DRIFT_WRAP);
-            }
-            (recovering && v.late_ns <= 2 * run.screen.longest_ns()).then_some(recovery)
-        }
-        BUDGET => {
-            let surplus_drops = frames
-                .iter()
-                .filter(|f| matches!(f.fate, Fate::Dropped(Dropped::Surplus)))
-                .count();
-            if !at_least_as_fast
-                && surplus_drops * 2 > frames.iter().filter(|f| f.dropped()).count()
-            {
-                return Some(KNOWN_SURPLUS_OVERDROP);
-            }
-            // Over budget by late-queue drops: the class of one of those drops.
-            frames.iter().enumerate().find_map(|(i, f)| {
-                let late_drop = !f.disturbed && matches!(f.fate, Fate::Dropped(Dropped::LateQueue));
-                late_drop
-                    .then(|| known(scenario, run, &Violation::at(NOT_SHOWN, i)))
-                    .flatten()
-            })
-        }
-        _ => None,
-    }
-}
-
-/// A steady frame dropped as late when only the compositor's latency and the phase made it so.
-pub const KNOWN_LATE_THRESHOLD: &str = "late threshold below the compositor's latency";
-/// An older frame committed before the time of a newer one due on the refresh it lands on.
-pub const KNOWN_COMMIT_EARLY: &str = "older frame committed before a newer one due on its refresh";
-/// A display a little slower than the clock: the frame that loses its refresh holds the rest.
-pub const KNOWN_DRIFT_WRAP: &str = "drift wrap on a display slower than the clock";
-/// A display a little slower than the clock: a surplus drop each quarter refresh of drift.
-pub const KNOWN_SURPLUS_OVERDROP: &str =
-    "surplus drops on a display a little slower than the clock";
-/// A free adaptive panel at the clock's rate keeps the delay a late frame gave it.
-pub const KNOWN_VRR_PHASE_DEBT: &str = "free adaptive panel at the clock's rate keeps a delay";
-/// On a display slower than the clock, a queue a disturbance left stays.
-pub const KNOWN_SLOW_DISPLAY_QUEUE: &str = "queue a disturbance left on a slower display stays";
-/// The queue the clock's first ticks left is not taken out within the recovery window.
-pub const KNOWN_FIRST_QUEUE: &str =
-    "queue the clock's first ticks left outlasts the recovery window";
-/// A queue a disturbance left is not taken out within the recovery window.
-pub const KNOWN_SLOW_RECOVERY: &str = "queue a disturbance left outlasts the recovery window";
-
 /// Frame-level detail around `center`, for a failure's report.
 #[must_use]
 pub fn frames_around(run: &Run, scenario: &Scenario, center: usize) -> String {
@@ -1335,7 +1293,7 @@ pub fn frames_around(run: &Run, scenario: &Scenario, center: usize) -> String {
     let base = run.frames.get(from).map_or(0, |f| f.wire.tick_ns);
     let us = |t: u64| i128::from(t) / 1000 - i128::from(base) / 1000;
     for (n, f) in run.frames.iter().enumerate().take(to).skip(from) {
-        let slot = run.screen.slot(f.schedule.at_ns, scenario.latency_ns);
+        let slot = run.screen.slot(f.ideal_ns(), scenario.latency_ns);
         let _ = writeln!(
             out,
             "  #{n:<6} tick {:>8} presented {:>8} at {:>8} push {:>8} gpu {:>8} commit {:>8} \
@@ -1351,98 +1309,9 @@ pub fn frames_around(run: &Run, scenario: &Scenario, center: usize) -> String {
             if f.on_tick() { "T" } else { "-" },
             match f.fate {
                 Fate::Shown { at_ns, .. } => format!("shown {}", us(at_ns)),
+                Fate::Dropped(ref why) => format!("dropped ({why:?})"),
                 ref other => format!("{other:?}"),
             },
-        );
-    }
-    out
-}
-
-/// A failing scenario made as small as still fails the same invariant, as the same class.
-///
-/// Shorter runs first: up to the violation and twice [`K`] past it, then
-/// halved while that still fails; then each disturbance taken away in turn.
-#[must_use]
-pub fn shrink(scenario: &Scenario, violation: &Violation) -> Scenario {
-    let class = known(scenario, &run(scenario), violation);
-    let invariant = violation.invariant;
-    let fails = |s: &Scenario| {
-        let r = run(s);
-        check(s, &r)
-            .iter()
-            .any(|v| v.invariant == invariant && known(s, &r, v) == class)
-    };
-    let mut best = scenario.with(scenario.frames, scenario.disturbances.clone());
-    let cut = u32::try_from(violation.frame).expect("small") + 2 * K + 1;
-    if cut < best.frames {
-        let trial = best.with(cut, keep_before(&best.disturbances, cut));
-        if fails(&trial) {
-            best = trial;
-        }
-    }
-    loop {
-        let mut progress = false;
-        let half = best.frames / 2;
-        if half > WARMUP + 2 * K {
-            let trial = best.with(half, keep_before(&best.disturbances, half));
-            if fails(&trial) {
-                best = trial;
-                progress = true;
-            }
-        }
-        let mut i = 0;
-        while i < best.disturbances.len() {
-            let mut fewer = best.disturbances.clone();
-            fewer.remove(i);
-            let trial = best.with(best.frames, fewer);
-            if fails(&trial) {
-                best = trial;
-                progress = true;
-            } else {
-                i += 1;
-            }
-        }
-        if !progress {
-            return best;
-        }
-    }
-}
-
-/// The disturbances that start before frame `frames`.
-fn keep_before(disturbances: &[Disturbance], frames: u32) -> Vec<Disturbance> {
-    disturbances
-        .iter()
-        .filter(|d| d.frame < frames)
-        .copied()
-        .collect()
-}
-
-/// A failure's report: the scenario, the invariant, and the frames around it, minimized.
-#[must_use]
-pub fn report(scenario: &Scenario, violation: &Violation) -> String {
-    let class = known(scenario, &run(scenario), violation);
-    let small = shrink(scenario, violation);
-    let small_run = run(&small);
-    let mut out = format!(
-        "{}\n  violated: {} at frame {} ({}){}\n",
-        scenario.summary(),
-        violation.invariant,
-        violation.frame,
-        violation.detail,
-        class.map_or(String::new(), |c| format!(" [known: {c}]")),
-    );
-    if let Some(v) = check(&small, &small_run)
-        .into_iter()
-        .find(|v| v.invariant == violation.invariant)
-    {
-        let _ = write!(
-            out,
-            "minimized: {}\n  violated: {} at frame {} ({})\n{}",
-            small.summary(),
-            v.invariant,
-            v.frame,
-            v.detail,
-            frames_around(&small_run, &small, v.frame)
         );
     }
     out

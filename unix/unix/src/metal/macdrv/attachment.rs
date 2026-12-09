@@ -170,6 +170,8 @@ pub struct Attachment {
     /// Set where the present throttle is derived from the panel; what the
     /// refresh count of the present statistics advances by.
     refresh_period_bits: AtomicU64,
+    /// The window's display can refresh slower than every [`Self::refresh_period_sec`].
+    refresh_adaptive: AtomicBool,
     /// When the display last showed a present of this view, `presentedTime` as `f64::to_bits`.
     ///
     /// `0` until the first one. Read and written only under the registry
@@ -352,6 +354,7 @@ impl Attachment {
             present_stats_sink: latches.present_stats_sink,
             presents_taken: AtomicU32::new(carried.present_count),
             refresh_period_bits: AtomicU64::new(0),
+            refresh_adaptive: AtomicBool::new(false),
             last_shown_bits: AtomicU64::new(0),
             shown_refresh_count: AtomicU32::new(carried.refresh_count),
             client_view_watch: AtomicUsize::new(0),
@@ -663,6 +666,16 @@ impl Attachment {
     pub fn set_refresh_period(&self, seconds: f64) {
         self.refresh_period_bits
             .store(seconds.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Whether the display under the window can refresh slower than its period (`ProMotion`).
+    #[must_use]
+    pub fn refresh_adaptive(&self) -> bool {
+        self.refresh_adaptive.load(Ordering::Relaxed)
+    }
+
+    pub fn set_refresh_adaptive(&self, adaptive: bool) {
+        self.refresh_adaptive.store(adaptive, Ordering::Relaxed);
     }
 
     /// When the next paced present into this window may go while the compositor shows none of it.

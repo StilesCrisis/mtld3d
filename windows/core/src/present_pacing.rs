@@ -1,51 +1,44 @@
 //! Frame pacing under a present clock: which clocked frames the display shows, and when.
 //!
 //! `Present` returns on a clock of its own ([`crate::present_clock`]), so
-//! nothing here paces the game: each frame names the time it is shown
-//! ([`ClockSchedule`]), the display shows what it has a refresh for, and the
-//! game's rendering never waits for the display. This module makes every
-//! choice the presenter makes for those frames and nothing else: it reads
-//! no clock, touches no Metal object and keeps no atomics. The presenter
-//! hands it the frames waiting ([`WaitingFrames`]), the time and the
-//! display's refresh, and the events "committed", "shown at" and "present
-//! took", and does what [`PresentPacer`] decides.
+//! nothing here paces the game: each frame names the earliest time it is
+//! shown ([`ClockSchedule`]), and the display shows one frame a refresh.
+//! This module makes every choice the presenter makes for those frames and
+//! nothing else: it reads no clock, touches no Metal object and keeps no
+//! atomics. The presenter hands it the frames waiting ([`WaitingFrames`]),
+//! the time and the display's refresh, and reports when each committed
+//! frame reached the screen; [`PresentPacer::next`] says what to do.
 //!
-//! * The presenter takes a drawable first, then a frame, and presents it at
-//!   its time, oldest first, an older frame giving way once a newer one is
-//!   already due. Which refresh shows a frame then follows the clock, not how
-//!   long the frame took, and the queue between the game and the display is
-//!   never deeper than the drawable pool.
-//! * A frame is also dropped when no newer one is waiting if the display has
-//!   no refresh for it ([`surplus_frame`]), at any rate: on a display slower
-//!   than the clock by design, and on one at its rate when a game catching up
-//!   after a hitch sends frames faster than the display shows them. The
-//!   display shows one frame a refresh, so each such frame presented would
-//!   hold every frame after it a refresh late, and a game at the display's
-//!   rate never lets that queue empty.
-//! * On a display slower than the clock a frame is also dropped to empty a
-//!   queue of presents that stays full ([`drains`]). A game held to the
-//!   display's rate never has two frames waiting, so nothing else would ever
-//!   drop one and the queue would stay full.
-//! * On a display that shows every frame of the clock, a frame is dropped
-//!   when the frames reaching the screen show a queue anyway ([`LateQueue`]):
-//!   at once when two frames in a row reach it a refresh later after their
-//!   times than the one before, and once an interval while frames keep
-//!   reaching it over a refresh and a half after their time.
+//! The pacer keeps a model of the display (`Display`), learned from when
+//! frames reach the screen: where its refreshes fall, how long a frame
+//! takes from its time to the screen (the compositor's latency), and which
+//! refresh each frame committed but not yet shown takes. With it every
+//! refresh is given to the newest frame that can be shown on it:
 //!
-//! A frame is shown a fixed headroom after the tick its `Present` returned
-//! on, room for its GPU work, or, for a `Present` later than that, the same
-//! headroom after the first later tick it leaves time for
-//! ([`ClockSchedule::for_frame`]); on a display with refreshes between the
-//! ticks, the headroom after it came, or dropped when that leaves no refresh
-//! before the next tick's frame ([`ClockSchedule::for_display`]).
+//! * A frame is shown on the first refresh its time and the latency reach,
+//!   and after the frames committed before it, one a refresh.
+//! * Of frames that would share a refresh, or where an older one would hold
+//!   a newer one past the refresh it could have, the older is dropped. That
+//!   one rule thins a clock faster than the display to its refreshes, takes
+//!   out the frames a game catching up after a hitch sends faster than the
+//!   display shows them, and drops the one frame that lets a queue behind a
+//!   late frame empty.
+//! * A frame a newer one could still take the refresh from is committed only
+//!   at the last moment that refresh allows, so the newer one has until then
+//!   to come; any other is committed at once.
 //!
-//! The headroom is fixed at [`HEADROOM_NS`], no more than the clock's queue,
+//! Until the display has shown a frame the pacer knows none of this: it
+//! presents the oldest frame at its time, and an older frame gives way once
+//! a newer one is due.
+//!
+//! A frame is shown a fixed headroom after its tick, room for its GPU work,
+//! or the same headroom after its `Present` when that came later. The
+//! headroom is fixed at [`HEADROOM_NS`], no more than the clock's queue,
 //! `queue frames` periods, where a frame would be shown after the next ones.
 //! Too little and frames finish after their time, so the display drops or
 //! holds them; too much only adds latency. A fixed time keeps the latency on
 //! screen the same from the first frame to the last, where a game's own
-//! timing offset can absorb it, and leaves no slow frame or change of scene a
-//! way to move it.
+//! timing offset can absorb it.
 
 use mtld3d_shared::frame_metadata::PresentSchedule;
 
@@ -57,23 +50,42 @@ use mtld3d_shared::frame_metadata::PresentSchedule;
 /// of a refresh after its tick adds little latency.
 pub const HEADROOM_NS: u64 = 6_250_000;
 
-/// At most one frame is dropped to empty the display's queue in this long.
-const DRAIN_INTERVAL_NS: u64 = 1_000_000_000;
+/// How long before a refresh's last moment the presenter commits a frame it held for it.
+///
+/// Room for the presenter's wake, its drawable and its present's GPU work;
+/// never more than a third of a refresh.
+const COMMIT_MARGIN_NS: u64 = 1_500_000;
 
-/// Frames in a row shown late ([`shown_late`]) before one is dropped: a quarter second at 120 Hz.
-const LATE_RUN: u32 = 30;
+/// How far before a frame's time and latency a refresh of the grid may fall and still show it.
+const GRID_SLACK_NS: u64 = 100_000;
 
-/// The longest a drop that left frames as late as before puts off the next ([`next_interval`]).
-const MAX_LATE_DRAIN_INTERVAL_NS: u64 = 32 * DRAIN_INTERVAL_NS;
+/// Frames committed and not yet reported shown that the pacer follows.
+const FOLLOWED: usize = 8;
 
-/// Drops in a row that left frames as late, after which none is tried until frames are on time.
-const MAX_FUTILE_DROPS: u32 = 3;
+/// Off-grid sightings, two for each and one off for each on, past which the display has no grid.
+const OFF_GRID_LIMIT: u32 = 8;
 
-/// Frames after one that missed its tick in which a queue that deepened is laid to it.
-const HITCH_FRAMES: u32 = 4;
+/// Refreshes in a row shown after the refresh the model gave them, after which its latency grows.
+const MISSES_TO_GROW: u32 = 2;
 
-/// No frame shown before: the late queue's offsets start here.
-const NO_OFFSET: u64 = u64::MAX;
+/// Lower bounds on the latency in a window: the most of this window and the last is the bound.
+const FLOOR_WINDOW: u32 = 64;
+
+/// How far ahead of its commit a frame's time is for its request to be when the display got it.
+const EXACT_AHEAD_NS: u64 = 2_000_000;
+
+/// The longest from a refresh to the report of the frame it showed.
+///
+/// Metal runs presented handlers on its own thread, a fraction of a
+/// millisecond after the refresh, later under load: a frame with no report
+/// this long after its expected refresh was not shown on it.
+const REPORT_GRACE_NS: u64 = 4_000_000;
+
+/// Frames reported late in a row before a queue is tested for ([`PresentPacer::queue_test`]).
+const QUEUE_RUN: u32 = 8;
+
+/// No latency seen yet.
+const NO_LATENCY: u64 = u64::MAX;
 
 /// The most headroom a clock of `period_ns` queueing `queue_frames` frames takes.
 #[must_use]
@@ -94,100 +106,69 @@ pub const fn headroom_for(wire: &PresentSchedule) -> u64 {
     if headroom == 0 { 1 } else { headroom }
 }
 
-/// When the frame `wire` describes is shown, `headroom_ns` after its tick.
-///
-/// Or, when its `Present` came later than the tick plus the headroom, on the
-/// first of the clock's later ticks plus the headroom that is at least the
-/// headroom after the `Present`: a time already past would leave the frame
-/// overdue before its GPU work is done. Keeping that time on the clock's
-/// grid of ticks keeps it a whole number of periods from every other frame's,
-/// as the display's refreshes are at the clock's rate, so a frame of a game
-/// catching up after a hitch either takes a refresh no other frame has or
-/// shares one with the frame on its tick, and the presenter drops the one
-/// that has none ([`surplus_frame`]). Times between two ticks would leave
-/// which refresh shows the frame to the display's phase, which the presenter
-/// does not know.
-#[must_use]
-pub const fn shown_at(wire: &PresentSchedule, headroom_ns: u64) -> u64 {
-    let on_tick = wire.tick_ns + headroom_ns;
-    if on_tick > wire.presented_ns {
-        return on_tick;
+/// [`COMMIT_MARGIN_NS`], at most a third of a refresh.
+const fn commit_margin(refresh_ns: u64) -> u64 {
+    if COMMIT_MARGIN_NS < refresh_ns / 3 {
+        COMMIT_MARGIN_NS
+    } else {
+        refresh_ns / 3
     }
-    let earliest = wire.presented_ns + headroom_ns;
-    if wire.period_ns == 0 {
-        return earliest;
-    }
-    on_tick + (earliest - on_tick).div_ceil(wire.period_ns) * wire.period_ns
 }
 
-/// When a clocked frame is shown, its tick, and the period of the clock that named it.
+/// Whether the frame after `schedule`'s may contend with it for a refresh.
 ///
-/// `at_ns` and `tick` are on the host clock, `at_ns` handed to
-/// `presentDrawable atTime:`; all 0 for a frame no present clock paces.
+/// Frames of a clock at least nearly as slow as the display, on their
+/// ticks, are a refresh or more apart, and which refresh each takes follows
+/// from the one before: two on one refresh is a drift's wrap, which the
+/// bound the model is sure of shows. A late frame, or one of a clock well
+/// faster than the display, can share a refresh with the next frame by
+/// where it falls in the latency's bounds; the newer is then shown.
+const fn contends(schedule: ClockSchedule, refresh_ns: u64) -> bool {
+    schedule.late() || schedule.period_ns < refresh_ns / 4 * 3
+}
+
+/// When a clocked frame can be shown, its tick, and the period of the clock that named it.
+///
+/// All on the host clock; all 0 for a frame no present clock paces.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockSchedule {
-    pub at_ns: u64,
-    /// The time a display with refreshes between ticks shows the frame at.
+    /// The earliest the frame is shown: the headroom after its tick, or after a later `Present`.
     ///
-    /// For a `Present` later than its tick plus the headroom, the headroom
-    /// after it came ([`Self::for_display`]); otherwise `at_ns`.
-    pub arrived_ns: u64,
-    /// The tick its `Present` returned on, host-clock nanoseconds.
+    /// Once the pacer presents the frame, the time handed to
+    /// `presentDrawable atTime:`, never earlier.
+    pub at_ns: u64,
+    /// The tick its `Present` returned on.
     pub tick: u64,
     pub period_ns: u64,
+    /// The headroom its time was given ([`headroom_for`]).
+    pub headroom_ns: u64,
 }
 
 impl ClockSchedule {
     /// No present clock: the frame is presented as soon as it is finished.
     pub const NONE: Self = Self {
         at_ns: 0,
-        arrived_ns: 0,
         tick: 0,
         period_ns: 0,
+        headroom_ns: 0,
     };
 
-    /// When the frame `wire` describes is shown: [`headroom_for`] after its tick ([`shown_at`]).
+    /// When the frame `wire` describes can be shown: [`headroom_for`] after its tick.
+    ///
+    /// A `Present` later than its tick plus the headroom leaves its frame
+    /// the headroom from when it came, room for its GPU work; which refresh
+    /// then shows it is the pacer's choice.
     #[must_use]
     pub const fn for_frame(wire: &PresentSchedule) -> Self {
-        let at_ns = shown_at(wire, headroom_for(wire));
+        let headroom = headroom_for(wire);
+        let on_tick = wire.tick_ns + headroom;
+        let came = wire.presented_ns + headroom;
         Self {
-            at_ns,
-            arrived_ns: if wire.tick_ns + headroom_for(wire) > wire.presented_ns {
-                at_ns
-            } else {
-                wire.presented_ns + headroom_for(wire)
-            },
+            at_ns: if on_tick > came { on_tick } else { came },
             tick: wire.tick_ns,
             period_ns: wire.period_ns,
+            headroom_ns: headroom,
         }
-    }
-
-    /// The frame's time on a display refreshing every `refresh_ns` (`None`: no refresh of its own).
-    ///
-    /// A late `Present`'s time is on the clock's grid of ticks ([`shown_at`]),
-    /// right for a display at the clock's rate, which has no refresh between
-    /// two ticks. A display with two or more refreshes a tick has refreshes
-    /// between them for a frame of a game catching up: there the frame keeps
-    /// the time it came at plus the headroom, since on the next tick it would
-    /// take the time of the newer frame due there, which the presenter would
-    /// then drop. A frame whose time leaves less than a refresh before that
-    /// tick's would share a refresh with the newer frame, depending on where
-    /// the display's refreshes fall, which the presenter does not know: it is
-    /// dropped (`None`), so the newer one is shown on its own time. A time
-    /// already chosen is kept (`arrived_ns` is then `at_ns`).
-    #[must_use]
-    pub const fn for_display(self, refresh_ns: u64) -> Option<Self> {
-        let room = refresh_ns != 0 && self.period_ns + refresh_ns / 100 >= 2 * refresh_ns;
-        if !room || self.arrived_ns >= self.at_ns {
-            return Some(self);
-        }
-        if self.arrived_ns + refresh_ns > self.at_ns {
-            return None;
-        }
-        Some(Self {
-            at_ns: self.arrived_ns,
-            ..self
-        })
     }
 
     /// Whether a present clock paces the frame.
@@ -196,10 +177,20 @@ impl ClockSchedule {
         self.at_ns != 0
     }
 
-    /// Whether the frame is shown on a later tick than its own: its `Present` was late.
+    /// Whether its `Present` came too late for its tick's time.
     #[must_use]
-    pub const fn caught_up(self) -> bool {
-        self.at_ns > self.tick.saturating_add(HEADROOM_NS)
+    pub const fn late(self) -> bool {
+        self.at_ns > self.tick.saturating_add(self.headroom_ns)
+    }
+
+    /// The earliest time the next frame of the same clock can be shown at, at `now_ns`.
+    ///
+    /// Its tick is at least a period after this one's, and its `Present`
+    /// comes no sooner than now; either way it takes a headroom more.
+    const fn next_at(self, now_ns: u64) -> u64 {
+        let tick = self.tick.saturating_add(self.period_ns);
+        let from = if tick > now_ns { tick } else { now_ns };
+        from.saturating_add(self.headroom_ns)
     }
 }
 
@@ -224,49 +215,345 @@ pub trait WaitingFrames {
 /// Why the pacer dropped a frame.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Dropped {
-    /// The display's queue showed a frame waiting behind another ([`LateQueue`]).
-    LateQueue,
-    /// Its time left no refresh before the next tick's frame ([`ClockSchedule::for_display`]).
-    Crowded,
-    /// A newer frame was already due.
-    GaveWay,
-    /// The display has no refresh for it ([`surplus_frame`]).
-    Surplus,
-    /// A display slower than the clock keeps a queue of presents full ([`drains`]).
-    Drained,
+    /// A newer frame takes its refresh, or would be held past its own refresh behind it.
+    Superseded,
+    /// No clock timed it, and a newer frame waits.
+    Unclocked,
+}
+
+/// What the presenter does next.
+pub enum Next {
+    /// Commit the oldest waiting frame, at the time its schedule now names.
+    Present(Present),
+    /// Commit nothing before `until_ns`, unless a new frame comes to take the oldest's refresh.
+    Wait { until_ns: u64 },
+    /// No frame waits.
+    Idle,
 }
 
 /// The frame the presenter commits: the oldest waiting, at its time.
 pub struct Present {
     pub seq: u64,
     pub schedule: ClockSchedule,
-    /// It missed its time: shown on a later tick ([`ClockSchedule::caught_up`]), or committed late.
-    pub hitch: bool,
+    /// When the model expects the display to show it (0: no model yet).
+    expect_ns: u64,
 }
 
-/// What the presented handler of a committed frame reports back ([`PresentPacer::shown`]).
+/// What a committed frame's presented handler reports back ([`PresentPacer::shown`]).
 pub struct Watch {
     seq: u64,
-    due_ns: u64,
-    refresh_ns: u64,
-    period_ns: u64,
-    hitch: bool,
 }
 
-/// The pacing of one device's clocked frames: what its choices remember between presents.
+/// The pacing of one device's clocked frames: its model of the display and the frames it follows.
 ///
 /// The presenter owns one per device and holds it in a lock that the
-/// handlers of committed frames take briefly to report what the display and
-/// the GPU did.
+/// presented handlers of committed frames take briefly to report when the
+/// display showed them.
 pub struct PresentPacer {
-    /// The first refresh no frame presented has taken ([`next_free`]; 0: none was presented).
-    free_ns: u64,
-    /// How long the last present to finish took, from its commit.
-    last_present_ns: u64,
-    /// When a frame was last dropped to empty the display's queue (0: never).
-    last_drain_ns: u64,
-    /// The frames shown late, and the drops that empty the display's queue.
-    late: LateQueue,
+    /// The refresh the model was learned at; another starts it again (0: unknown).
+    refresh_ns: u64,
+    display: Display,
+    /// Frames committed and not yet reported shown, oldest first.
+    followed: [Followed; FOLLOWED],
+    /// The first of `followed` in use.
+    head: usize,
+    /// How many of `followed` are in use.
+    len: usize,
+    /// When the display last showed a frame (0: none yet).
+    last_shown_ns: u64,
+    /// The refresh a frame is held for, a newer one to come (0: none).
+    holding: u64,
+    /// The display can vary its rate ([`Self::next`]).
+    adaptive: bool,
+    /// Frames reported in a row half a refresh or more after their request ([`Self::queue_test`]).
+    late_run: u32,
+    /// A queue was tested for since a frame was last shown close to its request.
+    ///
+    /// None is tested for again until one is.
+    tested: bool,
+    /// The next frame committed follows a queue test's drop.
+    ///
+    /// It goes to the display at once, as where it lands tells a queue from
+    /// a slow display.
+    probe: bool,
+}
+
+/// A committed frame the pacer follows until the display shows it.
+struct Followed {
+    seq: u64,
+    /// When it could first go to the display: its time, or its commit if later.
+    request_ns: u64,
+    /// When the model expects it shown (0: committed before the model knew).
+    expect_ns: u64,
+    /// When it is most likely shown ([`Display::likely`]; 0: committed before the model knew).
+    likely_ns: u64,
+    /// Its time was well after its commit ([`EXACT_AHEAD_NS`]), so the display got it then.
+    exact: bool,
+}
+
+impl Followed {
+    const EMPTY: Self = Self {
+        seq: 0,
+        request_ns: 0,
+        expect_ns: 0,
+        likely_ns: 0,
+        exact: false,
+    };
+}
+
+/// What the pacer has learned of the display from the frames it showed.
+///
+/// A frame goes to the display at its request (its time, or its commit if
+/// later) and is shown on the first refresh at least the compositor's latency
+/// after it, one frame a refresh. The latency is known only between bounds:
+/// no frame takes less, so the least time any took is the upper bound, and a
+/// frame that missed a refresh no other frame took had a latency longer than
+/// the time from its request to that refresh, the lower bound. Between them
+/// a frame's refresh is sure or one of two.
+struct Display {
+    /// A refresh the display showed a frame on (0: none yet).
+    anchor_ns: u64,
+    /// The least time from a frame's request to the screen seen ([`NO_LATENCY`]: none).
+    ///
+    /// Grows only when frames keep missing the refresh it makes sure of
+    /// ([`MISSES_TO_GROW`]), as when the compositor takes over from a direct
+    /// display.
+    latency_ns: u64,
+    /// The lower bound on the latency, this window and the last ([`FLOOR_WINDOW`]; 0: none).
+    floor_ns: [u64; 2],
+    /// Lower bounds seen this window.
+    floor_seen: u32,
+    /// Frames in a row shown after the refresh the model made sure of.
+    misses: u32,
+    /// Frames seen off the grid of refreshes, counted up by two and down by one.
+    off_grid: u32,
+}
+
+impl Display {
+    const UNKNOWN: Self = Self {
+        anchor_ns: 0,
+        latency_ns: NO_LATENCY,
+        floor_ns: [0; 2],
+        floor_seen: 0,
+        misses: 0,
+        off_grid: 0,
+    };
+
+    /// Whether the display starts a refresh for each frame, not on a grid (free adaptive).
+    const fn free(&self) -> bool {
+        self.off_grid >= OFF_GRID_LIMIT
+    }
+
+    /// The first refresh at or after `t`; `t` itself on a display with no grid.
+    const fn grid_up(&self, t: u64, refresh_ns: u64) -> u64 {
+        let anchor = self.anchor_ns;
+        if self.free() || anchor == 0 || refresh_ns == 0 {
+            return t;
+        }
+        if t >= anchor {
+            anchor + (t - anchor).div_ceil(refresh_ns) * refresh_ns
+        } else {
+            anchor - (anchor - t) / refresh_ns * refresh_ns
+        }
+    }
+
+    /// The lower bound on the latency: the most seen in two windows, or a refresh under the upper.
+    const fn floor(&self, refresh_ns: u64) -> u64 {
+        if self.free() {
+            return self.latency_ns;
+        }
+        let seen = if self.floor_ns[0] > self.floor_ns[1] {
+            self.floor_ns[0]
+        } else {
+            self.floor_ns[1]
+        };
+        if seen != 0 && seen < self.latency_ns {
+            seen
+        } else {
+            self.latency_ns.saturating_sub(refresh_ns)
+        }
+    }
+
+    /// The first refresh a frame that goes to the display at `t` can be shown on.
+    ///
+    /// The refresh after its request plus the lower bound, the bound being
+    /// strict; a refresh a hair past that ([`GRID_SLACK_NS`]) is not counted,
+    /// as the grid is learned from reports to the nanosecond.
+    const fn soonest(&self, t: u64, refresh_ns: u64) -> u64 {
+        if self.free() {
+            return t.saturating_add(self.latency_ns);
+        }
+        self.grid_up(
+            t.saturating_add(self.floor(refresh_ns)) + slack(refresh_ns) + 1,
+            refresh_ns,
+        )
+    }
+
+    /// The refresh a frame that goes to the display at `t` most likely makes: the soonest.
+    ///
+    /// A compositor hands a frame to the display within a fraction of a
+    /// millisecond of its request far more often than not, so a frame most
+    /// likely makes the first refresh the lower bound allows; the upper bound
+    /// is kept by the frames that came later, and plans only what must not be
+    /// missed ([`Self::show`]).
+    const fn likely(&self, t: u64, refresh_ns: u64) -> u64 {
+        self.soonest(t, refresh_ns)
+    }
+
+    /// The refresh a frame that goes to the display at `t` is sure to make (the upper bound).
+    const fn sure(&self, t: u64, refresh_ns: u64) -> u64 {
+        let reached = t.saturating_add(self.latency_ns);
+        if self.free() {
+            return reached;
+        }
+        self.grid_up(reached.saturating_sub(slack(refresh_ns)), refresh_ns)
+    }
+
+    /// The refresh a frame at `t` is sure to make, after one shown at `busy_ns` (0: none waits).
+    ///
+    /// Frames are planned on the refreshes they are sure of: one planned on
+    /// a sooner refresh it then missed would take a newer frame's.
+    const fn show(&self, t: u64, busy_ns: u64, refresh_ns: u64) -> u64 {
+        let own = self.sure(t, refresh_ns);
+        if busy_ns == 0 {
+            return own;
+        }
+        let after = if self.free() {
+            busy_ns + refresh_ns
+        } else {
+            self.grid_up(busy_ns + refresh_ns / 2, refresh_ns)
+        };
+        if own > after { own } else { after }
+    }
+
+    /// The time to hand `presentDrawable atTime:` for a frame held to the refresh at `shows_ns`.
+    ///
+    /// Midway between the latest time sure to make that refresh and the
+    /// earliest that could make the one before, so the refresh it lands on
+    /// does not turn on the latency within its bounds; never before its own
+    /// time.
+    const fn request(&self, at_ns: u64, shows_ns: u64, refresh_ns: u64) -> u64 {
+        let sure = shows_ns.saturating_sub(self.latency_ns);
+        let mid = if self.free() {
+            sure
+        } else {
+            let sooner = shows_ns
+                .saturating_sub(refresh_ns)
+                .saturating_sub(self.floor(refresh_ns));
+            sooner + sure.saturating_sub(sooner) / 2
+        };
+        if mid > at_ns { mid } else { at_ns }
+    }
+
+    /// The last moment to commit a frame sure to make the refresh at `shows_ns`.
+    const fn deadline(&self, shows_ns: u64, refresh_ns: u64) -> u64 {
+        shows_ns
+            .saturating_sub(self.latency_ns)
+            .saturating_sub(commit_margin(refresh_ns))
+    }
+
+    /// Learn from a frame requested at `request_ns` and shown at `shown_ns`.
+    ///
+    /// The frame before it was shown at `previous_ns` (0: none seen).
+    ///
+    /// `exact`: its request is when it reached the display, its commit and
+    /// GPU work done well before, so a refresh it missed bounds the latency
+    /// from below.
+    const fn learn(
+        &mut self,
+        request_ns: u64,
+        exact: bool,
+        previous_ns: u64,
+        shown_ns: u64,
+        refresh_ns: u64,
+    ) {
+        let sure = if self.latency_ns == NO_LATENCY {
+            0
+        } else {
+            self.sure(request_ns, refresh_ns)
+        };
+        self.place(shown_ns, refresh_ns);
+        // The report carries the display's jitter: the bounds are taken from
+        // the refresh it marks, as a jittered report would push either bound
+        // past the latency by the jitter.
+        let shown_ns = if self.free() {
+            shown_ns
+        } else {
+            self.grid_up(shown_ns.saturating_sub(refresh_ns / 2), refresh_ns)
+        };
+        // The refresh before this frame's showed no newer frame: it was free.
+        let free_before = previous_ns != 0 && previous_ns + refresh_ns + refresh_ns / 2 <= shown_ns;
+        let took = shown_ns.saturating_sub(request_ns);
+        if took < self.latency_ns {
+            self.latency_ns = took;
+            self.misses = 0;
+            if self.floor_ns[0] >= took || self.floor_ns[1] >= took {
+                self.floor_ns = [0; 2];
+            }
+        } else if sure != 0 && free_before && shown_ns > sure + refresh_ns / 2 {
+            self.misses += 1;
+            if self.misses >= MISSES_TO_GROW {
+                self.misses = 0;
+                self.latency_ns = self.latency_ns.saturating_add(refresh_ns / 4);
+            }
+        } else {
+            self.misses = 0;
+        }
+        if exact && free_before && !self.free() {
+            let missed = shown_ns
+                .saturating_sub(refresh_ns)
+                .saturating_sub(request_ns);
+            if missed < self.latency_ns && missed > self.floor_ns[0] {
+                self.floor_ns[0] = missed;
+            }
+            self.floor_seen += 1;
+            if self.floor_seen >= FLOOR_WINDOW {
+                self.floor_seen = 0;
+                self.floor_ns = [0, self.floor_ns[0]];
+            }
+        }
+    }
+
+    /// Move the grid of refreshes to a refresh seen at `shown_ns`; count it off the grid if it is.
+    const fn place(&mut self, shown_ns: u64, refresh_ns: u64) {
+        let anchor = self.anchor_ns;
+        if anchor == 0 || refresh_ns == 0 {
+            self.anchor_ns = shown_ns;
+            return;
+        }
+        let on_grid = if shown_ns >= anchor {
+            anchor + (shown_ns - anchor + refresh_ns / 2) / refresh_ns * refresh_ns
+        } else {
+            anchor - (anchor - shown_ns + refresh_ns / 2) / refresh_ns * refresh_ns
+        };
+        if shown_ns.abs_diff(on_grid) > refresh_ns / 4 {
+            self.off_grid = if self.off_grid + 2 < 2 * OFF_GRID_LIMIT {
+                self.off_grid + 2
+            } else {
+                2 * OFF_GRID_LIMIT
+            };
+        } else {
+            self.off_grid = self.off_grid.saturating_sub(1);
+        }
+        // Half way to what was seen: a report's jitter moves the grid little,
+        // a display's drift from its nominal rate is followed.
+        self.anchor_ns = if self.free() {
+            shown_ns
+        } else if shown_ns >= on_grid {
+            on_grid + (shown_ns - on_grid) / 2
+        } else {
+            on_grid - (on_grid - shown_ns) / 2
+        };
+    }
+}
+
+/// [`GRID_SLACK_NS`], at most a sixteenth of a refresh.
+const fn slack(refresh_ns: u64) -> u64 {
+    if GRID_SLACK_NS < refresh_ns / 16 {
+        GRID_SLACK_NS
+    } else {
+        refresh_ns / 16
+    }
 }
 
 impl Default for PresentPacer {
@@ -280,502 +567,429 @@ impl PresentPacer {
     #[must_use]
     pub const fn new() -> Self {
         Self {
-            free_ns: 0,
-            last_present_ns: 0,
-            last_drain_ns: 0,
-            late: LateQueue::new(),
+            refresh_ns: 0,
+            display: Display::UNKNOWN,
+            followed: [const { Followed::EMPTY }; FOLLOWED],
+            head: 0,
+            len: 0,
+            last_shown_ns: 0,
+            holding: 0,
+            adaptive: false,
+            late_run: 0,
+            tested: false,
+            probe: false,
         }
     }
 
-    /// Before a drawable is taken: whether the oldest waiting frame is dropped for a late queue.
+    /// What the presenter does next with the frames waiting, at `now_ns`.
     ///
-    /// Only a clocked frame on a display that shows every frame of the clock,
-    /// its refresh known: a slower one drops its own ([`Self::choose`]). A
-    /// newer frame already due takes nothing out of the display's queue: the
-    /// older gives way to it anyway. Asked before a drawable is taken, so the
-    /// drop leaves the pool as it was.
-    pub fn drop_for_late_queue(
+    /// The display refreshes every `refresh_ns` at its fastest (0: unknown),
+    /// and slower too if `adaptive`.
+    ///
+    /// Drops the frames the display has no refresh for ([`Dropped`]), and
+    /// names the oldest left to commit, or a time to wait for.
+    pub fn next(
         &mut self,
         frames: &mut impl WaitingFrames,
         now_ns: u64,
         refresh_ns: u64,
-    ) -> bool {
+        adaptive: bool,
+    ) -> Next {
+        self.set_refresh(refresh_ns, adaptive);
+        // A frame no clock timed (one queued before a `Reset` took the device
+        // to the clock) gives way to any newer one.
+        while frames.count() > 1 && !frames.frame(0).1.clocked() {
+            frames.drop_frame(0, Dropped::Unclocked);
+        }
         if frames.count() == 0 {
-            return false;
+            return Next::Idle;
         }
-        let newer_due = frames.count() > 1 && frames.frame(1).1.at_ns <= now_ns;
-        let (seq, schedule) = frames.frame(0);
-        let drops = refresh_ns != 0
-            && schedule.clocked()
-            && slow_present_ns(schedule.period_ns, refresh_ns).is_none()
-            && !newer_due
-            && self.late.drains(seq, now_ns);
-        if drops {
-            frames.drop_frame(0, Dropped::LateQueue);
+        if !frames.frame(0).1.clocked() || !self.modeled() {
+            return Self::next_unmodeled(frames, now_ns);
         }
-        drops
-    }
-
-    /// With a drawable: the frame to present, after dropping those the display cannot show.
-    ///
-    /// Each frame is timed for the display ([`ClockSchedule::for_display`]),
-    /// the crowded dropped. Frames are presented at their times, in order: an
-    /// older one gives way only once a newer frame is already due, as it could
-    /// no longer be shown at its own time. A frame no clock timed (one queued
-    /// before a `Reset` took the device to the clock) gives way to any newer
-    /// one. The oldest left is dropped when the display has no refresh for it
-    /// ([`surplus_frame`]), or, only on a display slower than the clock
-    /// ([`slow_present_ns`]), to empty a queue of presents ([`drains`]).
-    /// `None`: nothing to present, the drawable goes back unused.
-    pub fn choose(
-        &mut self,
-        frames: &mut impl WaitingFrames,
-        now_ns: u64,
-        refresh_ns: u64,
-    ) -> Option<Present> {
-        let mut k = 0;
-        while k < frames.count() {
-            if let Some(schedule) = frames.frame(k).1.for_display(refresh_ns) {
-                frames.retime(k, schedule);
-                k += 1;
+        let refresh = refresh_ns;
+        let test = self.queue_test(frames.frame(0).1);
+        if test && frames.count() > 1 {
+            frames.drop_frame(0, Dropped::Superseded);
+            self.late_run = 0;
+            self.tested = true;
+            self.probe = true;
+        }
+        self.overdue(now_ns);
+        let busy = self.busy_ns();
+        // Which refresh a frame takes from the one before is judged on where
+        // the frames before are most likely shown: judged on the refreshes
+        // they are sure of, a frame would be held for a newer one past its
+        // own refresh's moment whenever the latency's bounds are wide.
+        let likely_busy = self.likely_busy_ns();
+        // A frame committed now goes to the display no sooner than its commit's margin.
+        let soonest = now_ns + commit_margin(refresh);
+        // Newest first: a frame is kept only if the refresh it is sure of
+        // comes before the soonest the next kept one can have. Where the
+        // latency leaves the newer frame's refresh one of two, the newer is
+        // shown: where it lands then narrows the bounds.
+        let mut next_soonest = u64::MAX;
+        let mut i = frames.count();
+        while i > 0 {
+            i -= 1;
+            let at = frames.frame(i).1.at_ns.max(soonest);
+            let shows = self.display.show(at, likely_busy, refresh);
+            if next_soonest != u64::MAX && shows + refresh - refresh / 4 > next_soonest {
+                frames.drop_frame(i, Dropped::Superseded);
+                continue;
+            }
+            let (_, schedule) = frames.frame(i);
+            next_soonest = if contends(schedule, refresh) {
+                self.display
+                    .soonest(at, refresh)
+                    .max(self.display.show(0, likely_busy, refresh))
             } else {
-                frames.drop_frame(k, Dropped::Crowded);
-            }
-        }
-        while frames.count() > 1 {
-            let next_due = frames.frame(1).1.at_ns;
-            if frames.frame(0).1.clocked() && next_due > now_ns {
-                break;
-            }
-            frames.drop_frame(0, Dropped::GaveWay);
-        }
-        if frames.count() == 0 {
-            return None;
+                self.likely_show(at, likely_busy)
+            };
         }
         let (seq, schedule) = frames.frame(0);
-        if schedule.clocked() {
-            if surplus_frame(schedule, self.free_ns, refresh_ns) {
-                frames.drop_frame(0, Dropped::Surplus);
-                return None;
-            }
-            if let Some(slow_ns) = slow_present_ns(schedule.period_ns, refresh_ns) {
-                let drain = Drain {
-                    now: now_ns,
-                    due: schedule.at_ns,
-                    last_present: self.last_present_ns,
-                    dropped_at: self.last_drain_ns,
+        let at = schedule.at_ns.max(soonest);
+        let shows = self.display.show(at, busy, refresh);
+        let likely = self.likely_show(at, likely_busy);
+        // A frame not yet here that could take this refresh: hold the frame
+        // to the refresh's last moment, so the newer one is shown if it comes.
+        let newer_may_take = frames.count() == 1
+            && !self.probe
+            && (test || {
+                let next_at = schedule.next_at(now_ns).max(soonest);
+                let next_shows = if contends(schedule, refresh) {
+                    self.display.soonest(next_at, refresh)
+                } else {
+                    self.display.likely(next_at, refresh)
                 };
-                if drains(&drain, schedule.period_ns, slow_ns) {
-                    self.last_drain_ns = now_ns;
-                    frames.drop_frame(0, Dropped::Drained);
-                    return None;
-                }
+                likely + refresh - refresh / 4 > next_shows
+            });
+        // Held only for the refresh its own time gives it: one that now has
+        // passed the moment for is not waited for, since each wait would
+        // only find the next refresh's moment ahead. A refresh already held
+        // for keeps its moment: the newer frame that came for it is committed
+        // then, not held for one newer still.
+        let held = if self.holding != 0 && self.holding < likely {
+            self.holding
+        } else {
+            likely
+        };
+        let deadline = self.display.deadline(held, refresh);
+        let own_time = likely == self.likely_show(schedule.at_ns, likely_busy);
+        // A frame given up to a queue test waits for the next frame, to which
+        // it gives its refresh, until that frame's own time.
+        if test {
+            let next = schedule.next_at(now_ns);
+            if now_ns < next {
+                return Next::Wait { until_ns: next };
             }
         }
-        Some(Present {
+        if newer_may_take && own_time && now_ns < deadline {
+            self.holding = held;
+            return Next::Wait { until_ns: deadline };
+        }
+        self.holding = 0;
+        // A frame held to a later refresh than its own by those ahead of it
+        // is handed a time inside that refresh; any other keeps its own.
+        let own = self.display.likely(at, refresh);
+        let at_ns = if likely > own + refresh / 2 {
+            self.display.request(schedule.at_ns, likely, refresh)
+        } else {
+            schedule.at_ns
+        };
+        let schedule = ClockSchedule { at_ns, ..schedule };
+        frames.retime(0, schedule);
+        Next::Present(Present {
             seq,
             schedule,
-            hitch: schedule.caught_up() || now_ns > schedule.at_ns,
+            expect_ns: shows,
         })
     }
 
-    /// The presenter committed `present` for a display refreshing every `refresh_ns`.
+    /// The presenter committed `present` at `now_ns`.
     ///
-    /// The frame takes its refresh ([`next_free`]). `Some` when its presented
-    /// handler is to report when the display showed it ([`Self::shown`]): a
-    /// clocked frame on a display of known rate that shows every frame of the
-    /// clock. A display slower than the clock shows its frames late by design,
-    /// so there the run of late frames is forgotten instead.
-    pub const fn committed(&mut self, present: &Present, refresh_ns: u64) -> Option<Watch> {
-        let schedule = present.schedule;
-        self.free_ns = next_free(schedule.at_ns, self.free_ns, refresh_ns);
-        if !schedule.clocked() || refresh_ns == 0 {
+    /// `Some` when its presented handler is to report when the display
+    /// showed it ([`Self::shown`]): a clocked frame on a display of known rate.
+    pub fn committed(&mut self, present: &Present, now_ns: u64) -> Option<Watch> {
+        if !present.schedule.clocked() || self.refresh_ns == 0 {
             return None;
         }
-        if slow_present_ns(schedule.period_ns, refresh_ns).is_some() {
-            self.late.forget_run();
-            return None;
+        if self.len == FOLLOWED {
+            self.forget_oldest();
         }
-        Some(Watch {
+        // Behind the frames committed since it was chosen, as the display
+        // has since shown them.
+        self.overdue(now_ns);
+        let busy = self.busy_ns();
+        let expect_ns = if present.expect_ns == 0 || busy == 0 {
+            present.expect_ns
+        } else {
+            present
+                .expect_ns
+                .max(self.display.show(0, busy, self.refresh_ns))
+        };
+        let request_ns = present.schedule.at_ns.max(now_ns);
+        let likely_ns = if present.expect_ns == 0 {
+            0
+        } else {
+            self.likely_show(request_ns, self.likely_busy_ns())
+        };
+        let slot = (self.head + self.len) % FOLLOWED;
+        self.followed[slot] = Followed {
             seq: present.seq,
-            due_ns: schedule.at_ns,
-            refresh_ns,
-            period_ns: schedule.period_ns,
-            hitch: present.hitch,
-        })
+            request_ns,
+            expect_ns,
+            likely_ns,
+            exact: present.schedule.at_ns >= now_ns + EXACT_AHEAD_NS,
+        };
+        self.len += 1;
+        self.probe = false;
+        Some(Watch { seq: present.seq })
     }
 
     /// The display showed the frame `watch` follows at `shown_ns` (`presentedTime`; 0: never).
     ///
-    /// A drawable never shown says nothing about the queue.
-    pub fn shown(&mut self, watch: &Watch, shown_ns: u64) {
+    /// Its GPU work was done at `ready_ns` (0: unknown).
+    ///
+    /// A frame goes to the display at its time or when its work is done,
+    /// whichever is later: one whose work ran late is measured from then, or
+    /// it would read as a display that much slower.
+    pub fn shown(&mut self, watch: &Watch, shown_ns: u64, ready_ns: u64) {
+        let Some(frame) = self.take_followed(watch.seq) else {
+            return;
+        };
         if shown_ns == 0 {
             return;
         }
-        self.late.note_frame(
-            watch.seq,
-            &ShownFrame {
-                due_ns: watch.due_ns,
-                shown_ns,
-                refresh_ns: watch.refresh_ns,
-                period_ns: watch.period_ns,
-                hitch: watch.hitch,
-            },
+        let refresh = self.refresh_ns;
+        let request_ns = frame.request_ns.max(ready_ns);
+        self.display.learn(
+            request_ns,
+            frame.exact,
+            self.last_shown_ns,
+            shown_ns,
+            refresh,
         );
-    }
-
-    /// A present finished on the GPU `took_ns` after its commit.
-    pub const fn present_took(&mut self, took_ns: u64) {
-        self.last_present_ns = took_ns;
-    }
-}
-
-/// Whether a frame due at `due_ns` and shown at `shown_ns` reached the screen late.
-///
-/// Later than a refresh and a half after its time: a frame with nothing
-/// ahead of it in the display's queue is shown on the first refresh its
-/// time and its GPU work allow, within a refresh of its time, and one waiting
-/// behind a frame the display still has to show takes a refresh more.
-const fn shown_late(due_ns: u64, shown_ns: u64, refresh_ns: u64) -> bool {
-    shown_ns > due_ns.saturating_add(refresh_ns / 2 * 3)
-}
-
-/// A frame the display showed, as the late queue judges it.
-struct ShownFrame {
-    /// Its time, handed to `presentDrawable atTime:`.
-    due_ns: u64,
-    /// When the display showed it (`presentedTime`).
-    shown_ns: u64,
-    refresh_ns: u64,
-    /// The period of the clock that timed it.
-    period_ns: u64,
-    /// It missed its time: shown on a later tick ([`ClockSchedule::caught_up`]), or committed late.
-    hitch: bool,
-}
-
-/// Whether the display's phase alone can show a frame a refresh later than the one before.
-///
-/// On a display a little faster than the clock (119.982 Hz on a 120 Hz
-/// panel), each frame reaches the screen a little sooner after its time than
-/// the one before, until one would come sooner than the display can show it
-/// and goes a refresh later instead: the display shows a frame twice, and no
-/// queue is behind it. That happens only after a frame shown about as soon
-/// after its time as any (`floor_ns`, the least seen). A display as fast as
-/// the clock or slower never does it: its frames reach the screen later after
-/// their times, not sooner.
-const fn phase_wraps(prev_ns: u64, floor_ns: u64, refresh_ns: u64, period_ns: u64) -> bool {
-    period_ns > refresh_ns + refresh_ns / 10_000
-        && prev_ns <= floor_ns.saturating_add(refresh_ns / 8)
-}
-
-/// Whether a frame shown `offset_ns` after its time waited a refresh behind another.
-///
-/// `prev_ns` is how long after its own time the frame before it was shown.
-///
-/// A display at the clock's rate shows each frame the same time after its
-/// time as the one before, give or take its slow drift, so a frame a refresh
-/// later than that waited behind one the display still had to show. A frame
-/// shortly after one that missed its tick (`after_hitch`) is judged so even
-/// where the display's phase could also explain it ([`phase_wraps`]), since
-/// that is how a queue forms.
-const fn queue_deepened(
-    prev_ns: u64,
-    offset_ns: u64,
-    floor_ns: u64,
-    frame: &ShownFrame,
-    after_hitch: bool,
-) -> bool {
-    frame.refresh_ns != 0
-        && prev_ns != NO_OFFSET
-        && offset_ns >= prev_ns.saturating_add(frame.refresh_ns / 4 * 3)
-        && (after_hitch || !phase_wraps(prev_ns, floor_ns, frame.refresh_ns, frame.period_ns))
-}
-
-/// What the choice to drop a frame for a late display queue goes by.
-struct LateDrain {
-    /// Frames shown late in a row.
-    run: u32,
-    /// Drops in a row that left frames as late as before.
-    futile: u32,
-    now_ns: u64,
-    /// When a frame was last dropped for it (0: never).
-    dropped_at_ns: u64,
-    /// How long a drop waits after the one before ([`next_interval`]).
-    interval_ns: u64,
-}
-
-/// Whether a frame is dropped to take one out of the display's queue.
-///
-/// The last [`LATE_RUN`] frames shown were all late, no frame was dropped
-/// for it in the last interval, and the drops before it did not all leave
-/// frames as late ([`MAX_FUTILE_DROPS`]): a latency no drop shortens (a
-/// compositor's, or a panel held below its rate) costs a few frames, not
-/// one every interval for as long as it lasts.
-const fn late_queue_drains(drain: &LateDrain) -> bool {
-    drain.run >= LATE_RUN
-        && drain.futile < MAX_FUTILE_DROPS
-        && (drain.dropped_at_ns == 0
-            || drain.now_ns.saturating_sub(drain.dropped_at_ns) >= drain.interval_ns)
-}
-
-/// How long the next drop for a late queue waits, after one that left the next frame `still_late`.
-///
-/// A drop that helped keeps the wait at a second, for the frames a long
-/// burst queued. One that did not doubles it, up to
-/// [`MAX_LATE_DRAIN_INTERVAL_NS`].
-const fn next_interval(interval_ns: u64, still_late: bool) -> u64 {
-    if !still_late {
-        return DRAIN_INTERVAL_NS;
-    }
-    let doubled = interval_ns.saturating_mul(2);
-    if doubled < MAX_LATE_DRAIN_INTERVAL_NS {
-        doubled
-    } else {
-        MAX_LATE_DRAIN_INTERVAL_NS
-    }
-}
-
-/// What dropping frames to empty a display's late queue keeps, between presents.
-///
-/// Presented handlers count the runs of late and on-time frames; the
-/// presenter reads them, drops, and records the drop. Two things call for a
-/// drop. A queue that deepened ([`queue_deepened`]): two frames in a row a
-/// refresh later after their times than the frame before them, which drops
-/// one at once. And a run of [`LATE_RUN`] frames shown late ([`shown_late`]),
-/// at most once an interval, for a queue deeper than that.
-struct LateQueue {
-    /// Frames shown late in a row, as their presented handlers ran.
-    run: u32,
-    /// Frames on time in a row, by what judges the last drop; [`LATE_RUN`] of them clear `futile`.
-    on_time: u32,
-    /// Drops in a row whose next frame was still late.
-    futile: u32,
-    /// When a frame was last dropped for it (0: never).
-    dropped_at_ns: u64,
-    /// How long a drop waits after the one before ([`next_interval`]).
-    interval_ns: u64,
-    /// The frame last dropped, until the first frame shown after it judges the drop (0: none).
-    judged_after: u64,
-    /// The least time from a frame's time to the screen seen ([`NO_OFFSET`]: none yet).
-    floor_ns: u64,
-    /// The last frame's time to the screen ([`NO_OFFSET`]: none yet).
-    last_ns: u64,
-    /// The refresh the times to the screen were seen at; another starts them again.
-    refresh_ns: u64,
-    /// Frames still to be shown of the [`HITCH_FRAMES`] after one that missed its tick.
-    hitch_left: u32,
-    /// The time to the screen before a frame a refresh later, until the next confirms it.
-    ///
-    /// [`NO_OFFSET`]: none waiting.
-    deepened_from_ns: u64,
-    /// A drop owed to a queue that deepened (0: none).
-    ///
-    /// The time to the screen at or past which the frame after the drop is
-    /// still late.
-    owed_ns: u64,
-    /// What judges the frame after the last drop: `owed_ns`, or [`NO_OFFSET`]: [`shown_late`].
-    judge_from_ns: u64,
-}
-
-impl LateQueue {
-    const fn new() -> Self {
-        Self {
-            run: 0,
-            on_time: 0,
-            futile: 0,
-            dropped_at_ns: 0,
-            interval_ns: DRAIN_INTERVAL_NS,
-            judged_after: 0,
-            floor_ns: NO_OFFSET,
-            last_ns: NO_OFFSET,
-            refresh_ns: 0,
-            hitch_left: 0,
-            deepened_from_ns: NO_OFFSET,
-            owed_ns: 0,
-            judge_from_ns: NO_OFFSET,
-        }
-    }
-
-    /// Count frame `seq` the display showed as `frame` says, and owe a drop if the queue deepened.
-    fn note_frame(&mut self, seq: u64, frame: &ShownFrame) {
-        let offset = frame.shown_ns.saturating_sub(frame.due_ns);
-        if self.refresh_ns != frame.refresh_ns {
-            self.refresh_ns = frame.refresh_ns;
-            self.floor_ns = NO_OFFSET;
-            self.last_ns = NO_OFFSET;
-            self.deepened_from_ns = NO_OFFSET;
-            self.judge_from_ns = NO_OFFSET;
-        }
-        let prev = core::mem::replace(&mut self.last_ns, offset);
-        self.floor_ns = self.floor_ns.min(offset);
-        let floor = self.floor_ns;
-        let after_hitch = if frame.hitch {
-            self.hitch_left = HITCH_FRAMES;
-            true
-        } else if let Some(left) = self.hitch_left.checked_sub(1) {
-            self.hitch_left = left;
-            true
+        // Shown late, the refresh after the frame ahead: that frame, not the
+        // latency, may have held it. On a fixed display a frame whose time
+        // falls just past a refresh is shown as late on its own, so there it
+        // counts only if it was committed before the frame ahead was shown
+        // (to the slack its report's jitter takes).
+        let held = self.last_shown_ns != 0
+            && shown_ns >= request_ns + refresh / 4
+            && (self.adaptive || request_ns <= self.last_shown_ns + slack(refresh))
+            && shown_ns <= self.last_shown_ns + refresh + refresh / 2;
+        self.last_shown_ns = shown_ns;
+        if held {
+            self.late_run = self.late_run.saturating_add(1);
         } else {
-            false
-        };
-        // A frame a refresh later than the one before is confirmed by the
-        // next: one frame late on its own (its GPU work late for its
-        // refresh) leaves the next on time where no queue holds it.
-        let from = core::mem::replace(&mut self.deepened_from_ns, NO_OFFSET);
-        let deep_ns = from.saturating_add(frame.refresh_ns / 4 * 3);
-        if from != NO_OFFSET && offset >= deep_ns {
-            self.owed_ns = deep_ns.max(1);
-        } else if queue_deepened(prev, offset, floor, frame, after_hitch) {
-            self.deepened_from_ns = prev;
+            self.late_run = 0;
         }
-        let late = shown_late(frame.due_ns, frame.shown_ns, frame.refresh_ns);
-        let still_late = if self.judge_from_ns == NO_OFFSET {
-            late
-        } else {
-            offset >= self.judge_from_ns
-        };
-        self.note(seq, late, still_late);
+        if shown_ns <= request_ns + refresh / 8 {
+            self.tested = false;
+        }
+        // The frames committed after it are shown after it, one a refresh:
+        // a frame later than expected holds those behind it.
+        let mut previous = shown_ns;
+        let mut previous_likely = shown_ns;
+        for k in 0..self.len {
+            let at = (self.head + k) % FOLLOWED;
+            let Followed {
+                request_ns,
+                expect_ns,
+                ..
+            } = self.followed[at];
+            if expect_ns == 0 {
+                break;
+            }
+            let expect_ns = self.display.show(request_ns, previous, refresh);
+            let likely_ns = self.likely_show(request_ns, previous_likely);
+            self.followed[at].expect_ns = expect_ns;
+            self.followed[at].likely_ns = likely_ns;
+            previous = expect_ns;
+            previous_likely = likely_ns;
+        }
     }
 
-    /// Count frame `seq`, shown `late` or not, and judge the last drop by the first frame after it.
+    /// The model, for a simulator's trace.
     #[cfg(test)]
-    const fn note_shown(&mut self, seq: u64, late: bool) {
-        self.note(seq, late, late);
+    #[must_use]
+    pub fn debug(&self) -> String {
+        format!(
+            "[anchor {} latency {}..{} busy {} likely {} free {} followed {}]",
+            self.display.anchor_ns / 1000,
+            self.display.floor(self.refresh_ns),
+            self.display.latency_ns,
+            self.busy_ns() / 1000,
+            self.likely_busy_ns() / 1000,
+            self.display.free(),
+            self.len
+        ) + &format!(" late {} tested {}", self.late_run, self.tested)
     }
 
-    /// Count frame `seq`, shown `late` or not, and judge the last drop by `still_late`.
+    /// Whether the frame of `schedule` gives its refresh to the next, to test for a queue.
     ///
-    /// `still_late` is late by what the last drop is judged by, which also
-    /// decides the run of frames on time that lets drops be tried again.
-    const fn note(&mut self, seq: u64, late: bool, still_late: bool) {
-        if late {
-            self.run = self.run.saturating_add(1);
-        } else {
-            self.run = 0;
+    /// A frame shown a refresh late holds every frame after it a refresh
+    /// behind where the clock's rate is the display's or faster, on refreshes
+    /// as even as any; the reports read as a compositor a refresh slower,
+    /// and only a frame fewer tells the two apart. Tested after
+    /// [`QUEUE_RUN`] frames in a row each shown a quarter refresh or more
+    /// after its request: on a fixed display, each also committed before the
+    /// frame ahead was shown, as there a frame whose time falls just past a
+    /// refresh is late on its own; on an adaptive one, once a frame has been
+    /// shown within an eighth of a refresh of its request, so the compositor
+    /// is not slow. A queue empties at the drop, and the next frame is shown
+    /// close to its request; a display that is not queued shows a refresh
+    /// twice, and is not tested again until a frame is shown close to its
+    /// request, as its drift brings one round.
+    const fn queue_test(&self, schedule: ClockSchedule) -> bool {
+        let refresh = self.refresh_ns;
+        !self.display.free()
+            && self.late_run >= QUEUE_RUN
+            && (!self.adaptive || self.display.latency_ns <= refresh / 8)
+            && schedule.clocked()
+            && schedule.period_ns <= refresh + refresh / 8
+            && !self.tested
+    }
+
+    /// Whether the pacer knows where the display's refreshes fall and how long frames take.
+    const fn modeled(&self) -> bool {
+        self.refresh_ns != 0 && self.display.anchor_ns != 0 && self.display.latency_ns != NO_LATENCY
+    }
+
+    /// Before the display has shown a frame: the oldest at its time, or a newer one already due.
+    fn next_unmodeled(frames: &mut impl WaitingFrames, now_ns: u64) -> Next {
+        while frames.count() > 1 && frames.frame(1).1.at_ns <= now_ns {
+            frames.drop_frame(0, Dropped::Superseded);
         }
-        if still_late {
-            self.on_time = 0;
+        let (seq, schedule) = frames.frame(0);
+        Next::Present(Present {
+            seq,
+            schedule,
+            expect_ns: 0,
+        })
+    }
+
+    /// Moves the frames followed whose report is overdue at `now_ns` to refreshes still to come.
+    ///
+    /// A frame's report comes within [`REPORT_GRACE_NS`] of its refresh, so
+    /// one with none that long after it was expected was not shown then: a
+    /// frame whose GPU work ran late, or one queued behind it. Neither it nor
+    /// those behind it is shown before the refresh after the grace, and a
+    /// frame planned behind them as if they were shown on time would take a
+    /// refresh a newer frame is due for.
+    fn overdue(&mut self, now_ns: u64) {
+        let refresh = self.refresh_ns;
+        if self.display.free() || refresh == 0 {
+            return;
+        }
+        let Some(earliest) = now_ns.checked_sub(REPORT_GRACE_NS) else {
+            return;
+        };
+        // The first overdue frame is shown no sooner than the refresh after
+        // the grace; each frame behind it, a refresh after the one before.
+        let mut floor = 0;
+        for k in 0..self.len {
+            let at = (self.head + k) % FOLLOWED;
+            let Followed {
+                expect_ns,
+                likely_ns,
+                ..
+            } = self.followed[at];
+            if expect_ns == 0 {
+                return;
+            }
+            floor = if floor == 0 {
+                if expect_ns >= earliest {
+                    return;
+                }
+                self.display.grid_up(earliest, refresh)
+            } else {
+                self.display.show(0, floor, refresh)
+            };
+            if likely_ns >= floor {
+                return;
+            }
+            self.followed[at].expect_ns = expect_ns.max(floor);
+            self.followed[at].likely_ns = floor;
+        }
+    }
+
+    /// When the last frame committed is most likely shown (0: none waits).
+    const fn likely_busy_ns(&self) -> u64 {
+        if self.len == 0 {
+            return self.last_shown_ns;
+        }
+        let last = &self.followed[(self.head + self.len - 1) % FOLLOWED];
+        if last.likely_ns == 0 {
+            self.last_shown_ns
         } else {
-            self.on_time = self.on_time.saturating_add(1);
-            if self.on_time >= LATE_RUN {
-                self.futile = 0;
+            last.likely_ns
+        }
+    }
+
+    /// The refresh a frame at `t` most likely takes, after one most likely shown at `busy_ns`.
+    const fn likely_show(&self, t: u64, busy_ns: u64) -> u64 {
+        let own = self.display.likely(t, self.refresh_ns);
+        if busy_ns == 0 {
+            return own;
+        }
+        let after = self.display.show(0, busy_ns, self.refresh_ns);
+        if own > after { own } else { after }
+    }
+
+    const fn busy_ns(&self) -> u64 {
+        if self.len == 0 {
+            return self.last_shown_ns;
+        }
+        let last = &self.followed[(self.head + self.len - 1) % FOLLOWED];
+        if last.expect_ns == 0 {
+            self.last_shown_ns
+        } else {
+            last.expect_ns
+        }
+    }
+
+    /// A display of another refresh starts the model again.
+    fn set_refresh(&mut self, refresh_ns: u64, adaptive: bool) {
+        if refresh_ns == self.refresh_ns && adaptive == self.adaptive {
+            return;
+        }
+        self.refresh_ns = refresh_ns;
+        self.adaptive = adaptive;
+        self.late_run = 0;
+        self.tested = false;
+        self.probe = false;
+        self.display = Display::UNKNOWN;
+        self.last_shown_ns = 0;
+        for k in 0..self.len {
+            self.followed[(self.head + k) % FOLLOWED].expect_ns = 0;
+        }
+    }
+
+    /// Take frame `seq` off the frames followed, with every older one whose report never came.
+    const fn take_followed(&mut self, seq: u64) -> Option<Followed> {
+        while self.len > 0 {
+            let head = &mut self.followed[self.head];
+            if head.seq > seq {
+                return None;
+            }
+            let frame = core::mem::replace(head, Followed::EMPTY);
+            self.head = (self.head + 1) % FOLLOWED;
+            self.len -= 1;
+            if frame.seq == seq {
+                return Some(frame);
             }
         }
-        if self.judged_after != 0 && seq > self.judged_after {
-            self.judged_after = 0;
-            self.interval_ns = next_interval(self.interval_ns, still_late);
-            if still_late {
-                self.futile = self.futile.saturating_add(1);
-            }
-        }
+        None
     }
 
-    /// Forget the frames counted so far: they were shown on a display that drops its own.
-    const fn forget_run(&mut self) {
-        self.run = 0;
-        self.on_time = 0;
+    /// Stop following the oldest frame: more were committed than are followed.
+    const fn forget_oldest(&mut self) {
+        self.followed[self.head] = Followed::EMPTY;
+        self.head = (self.head + 1) % FOLLOWED;
+        self.len -= 1;
     }
-
-    /// Whether the presenter drops frame `seq` at `now_ns`; recorded as the last drop when it does.
-    ///
-    /// A drop owed to a queue that deepened goes at once, unless drops in a
-    /// row have left frames as late ([`MAX_FUTILE_DROPS`]).
-    const fn drains(&mut self, seq: u64, now_ns: u64) -> bool {
-        let owed = core::mem::replace(&mut self.owed_ns, 0);
-        if owed != 0 && self.futile < MAX_FUTILE_DROPS {
-            self.record_drop(seq, now_ns, owed);
-            return true;
-        }
-        if !late_queue_drains(&LateDrain {
-            run: self.run,
-            futile: self.futile,
-            now_ns,
-            dropped_at_ns: self.dropped_at_ns,
-            interval_ns: self.interval_ns,
-        }) {
-            return false;
-        }
-        self.record_drop(seq, now_ns, NO_OFFSET);
-        true
-    }
-
-    /// Record frame `seq` dropped at `now_ns`, the frame after it judged by `judge_from_ns`.
-    const fn record_drop(&mut self, seq: u64, now_ns: u64, judge_from_ns: u64) {
-        self.run = 0;
-        self.dropped_at_ns = now_ns;
-        self.judge_from_ns = judge_from_ns;
-        self.judged_after = seq;
-    }
-}
-
-/// The least time a present takes when it waits for a display slower than the clock.
-///
-/// Three quarters of a refresh; `None` on a display that shows every frame of
-/// the clock (a clock period of at least that), or of an unknown rate.
-const fn slow_present_ns(period_ns: u64, refresh_ns: u64) -> Option<u64> {
-    let slow = refresh_ns / 4 * 3;
-    if period_ns < slow { Some(slow) } else { None }
-}
-
-/// Whether the display has no refresh for the frame due at `due_ns`.
-///
-/// The frames already presented have every refresh before `free_ns`
-/// ([`next_free`]; 0: none was presented), and the frame is due more than a
-/// quarter of a refresh before that. A time further ahead than any frame
-/// claims belongs to a clock since begun again, and drops nothing.
-const fn surplus(due_ns: u64, free_ns: u64, refresh_ns: u64) -> bool {
-    due_ns + refresh_ns / 4 < free_ns && free_ns - due_ns <= 2 * refresh_ns
-}
-
-/// Whether the clocked frame `schedule` names has no refresh of its own, at any display rate.
-///
-/// [`surplus`] against the refreshes the frames already presented have
-/// taken. A display slower than the clock has no refresh for some of its
-/// frames by design. One at the clock's rate has a refresh for every tick,
-/// but a frame shown from when its `Present` came, not from its tick (a game
-/// catching up after a hitch), can fall in a refresh another frame already
-/// took: presented anyway, it waits a refresh in the display's queue, and
-/// the display, showing one frame a refresh, holds every frame after it a
-/// refresh past its own. Frames on their ticks are a period apart, so none of
-/// them is ever surplus where the display is as fast as the clock.
-const fn surplus_frame(schedule: ClockSchedule, free_ns: u64, refresh_ns: u64) -> bool {
-    surplus(schedule.at_ns, free_ns, refresh_ns)
-}
-
-/// The first refresh free once the frame due at `due_ns` takes the one at `free_ns`.
-///
-/// Counted on from the refresh, not from the frame, so a frame a little late
-/// for its refresh does not cost the next one its own; one more than half a
-/// refresh late (or the first) starts the count again.
-const fn next_free(due_ns: u64, free_ns: u64, refresh_ns: u64) -> u64 {
-    if due_ns > free_ns + refresh_ns / 2 || free_ns > due_ns + 2 * refresh_ns {
-        due_ns + refresh_ns
-    } else {
-        free_ns + refresh_ns
-    }
-}
-
-/// What the choice to drop a frame to empty the display's queue goes by, in nanoseconds.
-struct Drain {
-    now: u64,
-    due: u64,
-    /// How long the last present to finish took, from its commit.
-    last_present: u64,
-    /// When a frame was last dropped for it (0: never).
-    dropped_at: u64,
-}
-
-/// Whether the frame is dropped so that the display's queue of presents empties by one.
-///
-/// Presents take about a refresh to finish only while one ahead of them waits
-/// for the display, and the frame is then late by more than half a clock
-/// period. A lone frame that is merely late, or a game drawing at the
-/// display's rate on time, does not count.
-const fn drains(drain: &Drain, period_ns: u64, slow_ns: u64) -> bool {
-    drain.last_present >= slow_ns
-        && drain.now > drain.due.saturating_add(period_ns / 2)
-        && (drain.dropped_at == 0
-            || drain.now.saturating_sub(drain.dropped_at) >= DRAIN_INTERVAL_NS)
 }
 
 #[cfg(test)]

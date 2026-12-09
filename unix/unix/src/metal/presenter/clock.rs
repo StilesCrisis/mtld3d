@@ -20,9 +20,11 @@
 //!   sequence and the present waits for it; the present signals `shown` with
 //!   its sequence, and the next copy into the same slot waits for that.
 //! * The presenter takes a drawable first (`nextDrawable` blocks until one is
-//!   free), then the frame the pacer picks, and presents it at its time
-//!   (`presentDrawable atTime:`). The drawable's presented handler and the
-//!   present's completed handler report back to the pacer.
+//!   free), then asks the pacer what to do ([`PresentPacer::next`]): present
+//!   a frame at its time (`presentDrawable atTime:`), or wait, holding the
+//!   drawable, for a time or a newer frame. The drawable's presented handler
+//!   reports when the display showed the frame, with when the present's
+//!   completed handler saw its GPU work end.
 //!
 //! Ring size: [`CLOCK_SLOTS`]. A copy takes, of the slots no waiting frame
 //! reads, the one presented longest ago ([`free_slot`]), since its copy waits
@@ -31,12 +33,17 @@
 //! way to a newer one anyway.
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Duration,
 };
 
 use block2::RcBlock;
-use mtld3d_core::present_pacing::{ClockSchedule, Dropped, PresentPacer, WaitingFrames, Watch};
+use mtld3d_core::present_pacing::{
+    ClockSchedule, Dropped, Next, PresentPacer, WaitingFrames, Watch,
+};
 use mtld3d_shared::perf::{CommandBufferRole, NanosSetTimer};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
@@ -236,8 +243,8 @@ pub fn copy_for_present(
 
 /// One presenter iteration for clocked frames.
 ///
-/// A drawable, then the frame the pacer picks for it ([`PresentPacer::choose`]),
-/// presented at the time its clock named. `false` once the state is stopped.
+/// A drawable, then the frame the pacer picks for it ([`PresentPacer::next`]),
+/// presented at the time it names. `false` once the state is stopped.
 pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
     let state = record.present();
     let (layer, view, source_size) = {
@@ -275,21 +282,9 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
         return true;
     };
     let refresh = attachment.as_deref().map_or(0, refresh_ns);
-    // Before a drawable is taken, so the drop leaves the pool as it was.
-    {
-        let mut inner = state.lock();
-        let now_ns = host_clock::now_ns();
-        if clock.pacer().drop_for_late_queue(
-            &mut Waiting {
-                inner: &mut inner,
-                record,
-            },
-            now_ns,
-            refresh,
-        ) {
-            return true;
-        }
-    }
+    let adaptive = attachment
+        .as_deref()
+        .is_some_and(attachment::Attachment::refresh_adaptive);
     let screen = attachment
         .as_deref()
         .map_or(ScreenPixels::UNKNOWN, attachment::Attachment::screen_pixels);
@@ -306,16 +301,38 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
     };
 
     let mut inner = state.lock();
-    let now_ns = host_clock::now_ns();
-    let Some(present) = clock.pacer().choose(
-        &mut Waiting {
-            inner: &mut inner,
-            record,
-        },
-        now_ns,
-        refresh,
-    ) else {
-        return true;
+    let present = loop {
+        let now_ns = host_clock::now_ns();
+        let next = clock.pacer().next(
+            &mut Waiting {
+                inner: &mut inner,
+                record,
+            },
+            now_ns,
+            refresh,
+            adaptive,
+        );
+        match next {
+            Next::Present(present) => break present,
+            Next::Idle => return true,
+            Next::Wait { until_ns } => {
+                // Until the time, a newer frame, or a stop: the drawable is
+                // kept, so the frame the wait ends on commits at once.
+                let newest = inner.pending.back().map(|packet| packet.seq);
+                let timeout = Duration::from_nanos(until_ns.saturating_sub(now_ns));
+                inner = state
+                    .presenter_cv
+                    .wait_timeout_while(inner, timeout, |inner| {
+                        inner.pending.back().map(|packet| packet.seq) == newest
+                            && !inner.flags.contains(PresenterFlags::STOP)
+                    })
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+                if inner.flags.contains(PresenterFlags::STOP) {
+                    return true;
+                }
+            }
+        }
     };
     let seq = present.seq;
     let schedule = present.schedule;
@@ -361,9 +378,10 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
         },
     );
     cb.encodeSignalEvent_value(&clock.shown, seq);
-    let watch = clock.pacer().committed(&present, refresh);
+    let ready = Arc::new(AtomicU64::new(0));
+    let watch = clock.pacer().committed(&present, host_clock::now_ns());
     if let Some(watch) = watch {
-        watch_lateness(clock, &drawable, watch);
+        watch_shown(clock, &drawable, watch, Arc::clone(&ready));
     }
     #[cfg(native_host)]
     note_for_host_when_shown(record, &drawable, schedule);
@@ -372,8 +390,6 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
     }
     super::super::upscale::retire_evicted(&cb, record.upscale());
     let present_ptr = state.present_retired_ptr();
-    let committed_ns = host_clock::now_ns();
-    let pacer = Arc::clone(&clock.pacer);
     let owner = Arc::clone(record);
     let handler = RcBlock::new(
         move |cb_ptr: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
@@ -385,7 +401,10 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
             if !command::ended(cb) {
                 return;
             }
-            lock_pacer(&pacer).present_took(host_clock::now_ns().saturating_sub(committed_ns));
+            ready.store(
+                super::super::layer::host_seconds_to_ns(cb.GPUEndTime()),
+                Ordering::Release,
+            );
             owner.gpu_time().record(CommandBufferRole::Present, cb);
             if cb.status() == MTLCommandBufferStatus::Error {
                 let (code, desc) = command::command_buffer_error(cb.error().as_deref());
@@ -441,19 +460,13 @@ impl WaitingFrames for Waiting<'_, '_> {
             .pending
             .remove(index)
             .expect("the pacer drops a frame that is waiting");
-        let tag = match why {
-            Dropped::LateQueue => Some("clock:late-queue"),
-            Dropped::Crowded => Some("clock:crowded"),
-            Dropped::Surplus | Dropped::Drained => Some("clock:surplus"),
-            Dropped::GaveWay => None,
-        };
-        if let Some(tag) = tag {
-            mtld3d_shared::crumb!(tag, packet.seq);
+        if matches!(why, Dropped::Superseded) {
+            mtld3d_shared::crumb!("clock:superseded", packet.seq);
         }
         #[cfg(native_host)]
         note_for_host(self.record, packet.schedule, 0.0);
         drop_packet(self.inner, packet);
-        if !matches!(why, Dropped::Crowded | Dropped::GaveWay) {
+        if matches!(why, Dropped::Superseded) {
             self.record.present().submit_cv.notify_all();
         }
     }
@@ -515,11 +528,15 @@ fn refresh_ns(attachment: &attachment::Attachment) -> u64 {
         .unwrap_or(0)
 }
 
-/// Report to the pacer, when the display shows `drawable`, when it did ([`PresentPacer::shown`]).
-fn watch_lateness(
+/// Report to the pacer when the display showed `drawable` ([`PresentPacer::shown`]).
+///
+/// With when its present's GPU work ended, which the present's completed
+/// handler stores in `ready` (0 until it has: its GPU work is not done).
+fn watch_shown(
     clock: &ClockPresent,
     drawable: &ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
     watch: Watch,
+    ready: Arc<AtomicU64>,
 ) {
     use objc2_metal::MTLDrawable as _;
     let pacer = Arc::clone(&clock.pacer);
@@ -528,11 +545,13 @@ fn watch_lateness(
             // SAFETY: Metal invokes the block with the presented drawable;
             // the pointer is valid for the handler's duration.
             let presented_s = unsafe { drawable.as_ref() }.presentedTime();
-            // A drawable never shown (0) says nothing about the queue.
-            if presented_s > 0.0 {
-                lock_pacer(&pacer)
-                    .shown(&watch, super::super::layer::host_seconds_to_ns(presented_s));
-            }
+            // A drawable never shown reports 0, which the pacer reads as such.
+            let shown_ns = if presented_s > 0.0 {
+                super::super::layer::host_seconds_to_ns(presented_s)
+            } else {
+                0
+            };
+            lock_pacer(&pacer).shown(&watch, shown_ns, ready.load(Ordering::Acquire));
         },
     );
     // SAFETY: objc2 typed binding; Metal copies (retains) the block on
