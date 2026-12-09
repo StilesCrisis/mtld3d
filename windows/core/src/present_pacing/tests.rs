@@ -859,3 +859,79 @@ fn a_drift_across_a_refresh_on_a_compositor_late_now_and_then_keeps_pace() {
         }
     }
 }
+
+/// A frame's time on a panel of ticks falls just past the tick before its target, never on a tick.
+///
+/// A time on a tick is shown on it or the next as the frame happens to land,
+/// and frames alternate 3 and 5 ticks apart.
+#[test]
+fn a_frame_on_ticks_is_handed_a_time_inside_the_tick_before() {
+    let tick = sim::PROMOTION_TICK_NS;
+    let ticks = super::ticks::Ticks::new(tick, 1_000 * tick, 1_000 * tick - 1_000_000);
+    for own in (0..2 * tick).step_by(97_013).map(|k| 1_010 * tick + k) {
+        let target = ticks.target(own, 0);
+        let request = ticks.request(target);
+        assert!(request >= own, "{own}: time {request} before its own");
+        assert!(
+            request > target - tick && request < target - tick / 2,
+            "{own}: time {request} for the tick at {target}"
+        );
+    }
+}
+
+/// A clock drifting against the panel's ticks moves its frames a tick once a wrap, not back and forth.
+#[test]
+fn drifting_frames_change_tick_once_a_wrap() {
+    let tick = sim::PROMOTION_TICK_NS;
+    let drift = 3_000;
+    let first = 1_000 * tick;
+    let mut ticks = super::ticks::Ticks::new(tick, first, first - 5_000_000);
+    let mut changes = 0;
+    let mut last_lead: Option<u64> = None;
+    let frames = 5_000;
+    for n in 0..frames {
+        let own = first + n * (4 * tick + drift);
+        let target = ticks.target(own, 0);
+        ticks.keep(own, target);
+        let lead = target - own;
+        if let Some(last) = last_lead
+            && last.abs_diff(lead) > tick / 2
+        {
+            // Frames coming later against the ticks take the next tick.
+            assert!(lead > last, "frame {n}: lead {last} -> {lead}");
+            changes += 1;
+        }
+        last_lead = Some(lead);
+    }
+    let wraps = (frames * drift).div_ceil(tick);
+    assert!(changes <= wraps, "{changes} tick changes for {wraps} wraps");
+    assert!(
+        changes + 1 >= wraps,
+        "{changes} tick changes for {wraps} wraps"
+    );
+}
+
+/// The ticks' phase follows the reports a little at a time and ignores one off its ticks.
+#[test]
+fn the_ticks_phase_follows_reports() {
+    let tick = sim::PROMOTION_TICK_NS;
+    let start = 1_000 * tick;
+    let mut ticks = super::ticks::Ticks::new(tick, start, start);
+    for k in 1..200 {
+        ticks.observe(start + k * tick + 80_000);
+    }
+    assert!(
+        ticks
+            .up(start + 300 * tick)
+            .abs_diff(start + 300 * tick + 80_000)
+            < 2_000
+    );
+    // Half a tick off: not a tick, and the phase stays.
+    ticks.observe(start + 400 * tick + tick / 2);
+    assert!(
+        ticks
+            .up(start + 300 * tick)
+            .abs_diff(start + 300 * tick + 80_000)
+            < 2_000
+    );
+}

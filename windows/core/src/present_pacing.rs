@@ -408,6 +408,8 @@ pub struct PresentPacer {
     probe: bool,
     /// Events for the presenter's log ([`Self::take_events`]): queue tests and the latency's moves.
     events: Vec<String>,
+    /// The schedule on a panel of ticks, once its frames are seen on them.
+    ticks: ticks::Ticks,
 }
 
 /// A committed frame the pacer follows until the display shows it.
@@ -426,6 +428,8 @@ struct Followed {
     /// A frame moved to a later refresh by those ahead of it keeps the one
     /// it would have had alone.
     own_ns: u64,
+    /// Its time was chosen for a tick ([`ticks`]): its expected time is that tick.
+    on_tick: bool,
 }
 
 impl Followed {
@@ -436,6 +440,7 @@ impl Followed {
         likely_ns: 0,
         exact: false,
         own_ns: 0,
+        on_tick: false,
     };
 }
 
@@ -978,6 +983,7 @@ impl PresentPacer {
             since_test: PROBE_FRAMES + 1,
             probe: false,
             events: Vec::new(),
+            ticks: ticks::Ticks::NONE,
         }
     }
 
@@ -1023,6 +1029,9 @@ impl PresentPacer {
         }
         if !frames.frame(0).1.clocked() || !self.modeled() {
             return Self::next_unmodeled(frames, now_ns);
+        }
+        if self.ticks.known() {
+            return self.next_ticked(frames, now_ns);
         }
         let refresh = refresh_ns;
         // A frame under a queue test waits for the next and gives it its
@@ -1163,6 +1172,137 @@ impl PresentPacer {
         })
     }
 
+    /// [`Self::next`] on a panel of ticks ([`ticks`]).
+    ///
+    /// Each frame is meant for a tick chosen by its own time, and handed a
+    /// time inside the tick before. A frame the next waiting one leaves no
+    /// refresh for gives way to it, and one the frame before holds past the
+    /// band of leads gives way to the next, so the frames after it come at a
+    /// lead the band allows.
+    fn next_ticked(&mut self, frames: &mut impl WaitingFrames, now_ns: u64) -> Next {
+        let refresh = self.refresh_ns;
+        let soonest = now_ns + commit_margin(refresh);
+        let busy = self.busy_ns();
+        let (tick, _) = self.ticks.parts();
+        let not_before = if busy == 0 {
+            0
+        } else {
+            self.ticks.up(busy + refresh - tick / 4)
+        };
+        // Newest first: a frame is kept only if its tick comes a refresh
+        // before the next kept one's.
+        let mut next_target = u64::MAX;
+        let mut i = frames.count();
+        while i > 0 {
+            i -= 1;
+            let target = self.ticks.target(frames.frame(i).1.at_ns, soonest);
+            if next_target != u64::MAX && target + refresh > next_target {
+                frames.drop_frame(i, Dropped::Superseded);
+                continue;
+            }
+            next_target = target;
+        }
+        let (seq, schedule) = frames.frame(0);
+        let own = schedule.at_ns;
+        let chosen = self.ticks.target(own, soonest);
+        let target = if chosen < not_before {
+            not_before
+        } else {
+            chosen
+        };
+        // The first tick a frame of the most latency seen makes.
+        let slot = self.ticks.up(own + self.display.upper());
+        if target > chosen && self.ticks.behind(own, target) && target > slot + tick {
+            // Held past the band by the frames before (a frame shown late, or
+            // a clock a hair faster than the panel's), more than a tick past
+            // its slot: the next frame takes its place, once it comes or its
+            // own time passes, and those after come at a lead the band allows.
+            // Within a tick of its slot it keeps the later tick, a tick of
+            // latency, where giving way shows a frame twice.
+            if frames.count() > 1 {
+                self.note(format!(
+                    "tick slip #{seq}: lead {} us past the band, gives way",
+                    (target - own) / 1000
+                ));
+                frames.drop_frame(0, Dropped::Superseded);
+                return self.next_ticked(frames, now_ns);
+            }
+            let next = schedule.next_at(0);
+            if now_ns < next {
+                return Next::Wait { until_ns: next };
+            }
+        }
+        // A frame not yet here that could take this tick: hold the frame to
+        // the last commit that makes the tick, so the newer is shown if it
+        // comes (a game catching up after a stall sends them back to back).
+        if frames.count() == 1 {
+            let deadline = self.ticks.deadline(target, commit_margin(refresh));
+            let next_own = schedule.next_at(now_ns);
+            if now_ns < deadline && self.ticks.target(next_own, soonest) <= target {
+                return Next::Wait { until_ns: deadline };
+            }
+        }
+        let (_, lead_before) = self.ticks.parts();
+        self.ticks.keep(own, target);
+        let (_, lead) = self.ticks.parts();
+        if lead.abs_diff(lead_before) >= tick / 2 {
+            self.note(format!(
+                "tick lead #{seq}: {} -> {} us",
+                lead_before / 1000,
+                lead / 1000
+            ));
+        }
+        let at_ns = self.ticks.request(target).max(own);
+        let own_ns = own.max(self.seen.1);
+        let schedule = ClockSchedule { at_ns, ..schedule };
+        frames.retime(0, schedule);
+        Next::Present(Present {
+            seq,
+            schedule,
+            expect_ns: target,
+            own_ns,
+        })
+    }
+
+    /// The ticks' phase and schedule follow a frame shown at `shown_ns`, the one before at `previous_ns`.
+    ///
+    /// The schedule starts once the display model has seen frames on ticks
+    /// ([`Display::place`]). A frame shown a tick or more late right a
+    /// refresh after the one before was held by it, and the frames after keep
+    /// its lead. One shown half a tick or more before its target, a tick past
+    /// the time it was handed, shows a display that refreshes for each frame:
+    /// the frames go back to the grid of refreshes, for good.
+    fn follow_ticks(&mut self, frame: &Followed, previous_ns: u64, shown_ns: u64) {
+        if self.display.grid_ns == 0 {
+            return;
+        }
+        if !self.ticks.known() {
+            self.ticks = ticks::Ticks::new(self.display.grid_ns, shown_ns, frame.own_ns);
+            return;
+        }
+        self.ticks.observe(shown_ns);
+        if frame.expect_ns == 0 || !frame.on_tick {
+            return;
+        }
+        let tick = self.display.tick_ns;
+        let late = shown_ns >= frame.expect_ns + tick / 2;
+        let held = late && previous_ns != 0 && shown_ns < previous_ns + self.refresh_ns + tick / 2;
+        if shown_ns + tick / 2 <= frame.expect_ns {
+            self.note(format!(
+                "not ticks #{}: shown {} us before its target",
+                frame.seq,
+                (frame.expect_ns - shown_ns) / 1000
+            ));
+            self.ticks = ticks::Ticks::NONE;
+            self.display.grid_ns = 0;
+            self.display.tick_ns = 0;
+            return;
+        }
+        if held {
+            self.ticks.held(frame.own_ns, shown_ns);
+        }
+    }
+
     /// The presenter committed `present` at `now_ns`.
     ///
     /// `Some` when its presented handler is to report when the display
@@ -1178,7 +1318,9 @@ impl PresentPacer {
         // has since shown them.
         self.overdue(now_ns);
         let busy = self.busy_ns();
-        let expect_ns = if present.expect_ns == 0 || busy == 0 {
+        // (On a panel of ticks the target is chosen behind the frames
+        // before already: [`Self::next_ticked`].)
+        let expect_ns = if present.expect_ns == 0 || busy == 0 || self.ticks.known() {
             present.expect_ns
         } else {
             present
@@ -1199,6 +1341,7 @@ impl PresentPacer {
             likely_ns,
             exact: present.schedule.at_ns >= now_ns + EXACT_AHEAD_NS,
             own_ns: present.own_ns,
+            on_tick: self.ticks.known(),
         };
         self.len += 1;
         self.probe = false;
@@ -1232,6 +1375,7 @@ impl PresentPacer {
             shown_ns,
             refresh,
         );
+        self.follow_ticks(&frame, previous_ns, shown_ns);
         // A frame shown no later than its request: the display showed it on a
         // refresh before the time it was handed.
         if shown_ns <= request_ns {
@@ -1422,7 +1566,14 @@ impl PresentPacer {
             if expect_ns == 0 {
                 break;
             }
-            let expect_ns = self.display.show(request_ns, previous, refresh);
+            // On a panel of ticks a frame keeps its target, but no sooner than
+            // a refresh after the frame before.
+            let expect_ns = if self.ticks.known() {
+                let (tick, _) = self.ticks.parts();
+                expect_ns.max(self.ticks.up(previous + refresh - tick / 4))
+            } else {
+                self.display.show(request_ns, previous, refresh)
+            };
             let likely_ns = self.likely_show(request_ns, previous_likely);
             self.followed[at].expect_ns = expect_ns;
             self.followed[at].likely_ns = likely_ns;
@@ -1444,18 +1595,19 @@ impl PresentPacer {
             self.likely_busy_ns() / 1000,
             self.display.free(),
             self.len
-        ) + &format!(
-            " grid {} most {} late {} tested {} queued {} futile {} took {} edge {:?} {:?}",
-            self.display.grid_ns,
-            self.display.most_ns,
-            self.late_run,
-            self.tested,
-            self.queued_run,
-            self.futile,
-            self.took_ns,
-            self.display.edge_ns,
-            self.display.edge_flips
-        )
+        ) + &format!(" ticks {:?}", self.ticks.parts())
+            + &format!(
+                " grid {} most {} late {} tested {} queued {} futile {} took {} edge {:?} {:?}",
+                self.display.grid_ns,
+                self.display.most_ns,
+                self.late_run,
+                self.tested,
+                self.queued_run,
+                self.futile,
+                self.took_ns,
+                self.display.edge_ns,
+                self.display.edge_flips
+            )
     }
 
     /// Whether the frame of `schedule` gives its refresh to the next, to test for a queue.
@@ -1647,6 +1799,7 @@ impl PresentPacer {
         self.since_test = PROBE_FRAMES + 1;
         self.probe = false;
         self.display = Display::UNKNOWN;
+        self.ticks = ticks::Ticks::NONE;
         if adaptive {
             self.display.tick_ns = adaptive_grid(refresh_ns);
         }
@@ -1685,3 +1838,4 @@ impl PresentPacer {
 mod sim;
 #[cfg(test)]
 mod tests;
+mod ticks;

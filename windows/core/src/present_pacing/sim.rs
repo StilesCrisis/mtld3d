@@ -1020,6 +1020,9 @@ pub fn run(scenario: &Scenario) -> Run {
                 pending.iter().collect::<Vec<_>>(),
                 pacer.debug()
             );
+            for event in pacer.take_events() {
+                eprintln!("  event {event}");
+            }
         }
         let present = match decision {
             Next::Present(present) => present,
