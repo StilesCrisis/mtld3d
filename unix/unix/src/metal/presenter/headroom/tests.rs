@@ -44,11 +44,29 @@ fn the_headroom_is_capped_at_the_queue() {
     );
 }
 
-/// A `Present` later than its tick plus the headroom is shown that long after it came.
+/// A `Present` later than its tick plus the headroom is shown on a later tick, a headroom on.
 #[test]
-fn a_late_present_is_shown_a_headroom_after_it_came() {
+fn a_late_present_is_shown_on_the_first_tick_a_headroom_after_it_came() {
     let mut late = wire(100 * MS, PERIOD_120_NS, 3);
     late.presented_ns = 103 * MS;
-    assert_eq!(shown_at(&late, 2 * MS), 105 * MS);
+    assert_eq!(
+        shown_at(&late, 2 * MS),
+        102 * MS + PERIOD_120_NS,
+        "the tick after its own, the first at least 2 ms after it came"
+    );
     assert_eq!(shown_at(&late, 4 * MS), 104 * MS, "still on its tick");
+    late.presented_ns = 100 * MS + 2 * PERIOD_120_NS;
+    assert_eq!(
+        shown_at(&late, 2 * MS),
+        102 * MS + 2 * PERIOD_120_NS,
+        "a `Present` on a later tick is shown the headroom after that one"
+    );
+    late.presented_ns = 100 * MS + 2 * PERIOD_120_NS + 1;
+    assert_eq!(shown_at(&late, 2 * MS), 102 * MS + 3 * PERIOD_120_NS);
+    late.period_ns = 0;
+    assert_eq!(
+        shown_at(&late, 2 * MS),
+        late.presented_ns + 2 * MS,
+        "no period to keep to"
+    );
 }

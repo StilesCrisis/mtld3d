@@ -42,11 +42,13 @@ pub struct FrameMetadata {
 /// Times are on the host clock in nanoseconds (`mach_absolute_time`'s base,
 /// which `CACurrentMediaTime` counts in seconds). The presenter shows the
 /// frame a headroom after `tick_ns`, the time `presentDrawable atTime:` is
-/// handed, or that headroom after `presented_ns` when the game's `Present`
-/// came later than the tick plus the headroom. `period_ns` is the clock's
-/// period, which the presenter compares with the display's refresh to tell
-/// which frames a slower display has no refresh for, and `queue_frames` the
-/// frames the clock queues. All 0 for a frame no present clock paces.
+/// handed, or, when the game's `Present` came later than the tick plus the
+/// headroom, the headroom after the first later tick at least a headroom
+/// after `presented_ns`. `period_ns` is the clock's period, which places
+/// those ticks and which the presenter compares with the display's refresh
+/// to tell which frames a slower display has no refresh for, and
+/// `queue_frames` the frames the clock queues. All 0 for a frame no present
+/// clock paces.
 #[repr(C, align(8))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentSchedule {

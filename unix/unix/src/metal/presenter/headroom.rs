@@ -41,17 +41,28 @@ pub const fn headroom_for(wire: &PresentSchedule) -> u64 {
 
 /// When the frame `wire` describes is shown, `headroom_ns` after its tick.
 ///
-/// Or that long after its `Present`, when that came later than the tick
-/// plus the headroom: a time already past would leave the frame overdue
-/// before its GPU work is done.
+/// Or, when its `Present` came later than the tick plus the headroom, on the
+/// first of the clock's later ticks plus the headroom that is at least the
+/// headroom after the `Present`: a time already past would leave the frame
+/// overdue before its GPU work is done. Keeping that time on the clock's
+/// grid of ticks keeps it a whole number of periods from every other frame's,
+/// as the display's refreshes are at the clock's rate, so a frame of a game
+/// catching up after a hitch either takes a refresh no other frame has or
+/// shares one with the frame on its tick, and the presenter drops the one
+/// that has none ([`super::clock::surplus_frame`]). Times between two ticks
+/// would leave which refresh shows the frame to the display's phase, which
+/// the presenter does not know.
 #[must_use]
 pub const fn shown_at(wire: &PresentSchedule, headroom_ns: u64) -> u64 {
     let on_tick = wire.tick_ns + headroom_ns;
     if on_tick > wire.presented_ns {
-        on_tick
-    } else {
-        wire.presented_ns + headroom_ns
+        return on_tick;
     }
+    let earliest = wire.presented_ns + headroom_ns;
+    if wire.period_ns == 0 {
+        return earliest;
+    }
+    on_tick + (earliest - on_tick).div_ceil(wire.period_ns) * wire.period_ns
 }
 
 #[cfg(test)]

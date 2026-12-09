@@ -11,6 +11,7 @@ use std::{
 };
 
 use mtld3d_shared::{
+    frame_metadata::PresentSchedule,
     mtl::{PresentDebugFlags, PresentUpscale},
     mtl_handle::{CAMetalLayerKind, MTLCommandQueueKind, MTLTextureKind},
 };
@@ -422,6 +423,265 @@ fn a_full_queue_drains_by_one_frame_a_second() {
     }));
 }
 
+/// A game on a present clock and a display that shows one committed frame a refresh, simulated.
+///
+/// The game's `Present` takes ticks as `TickClock` hands them (three frames
+/// queued, returning on the tick two before its own, at once when that has
+/// passed), and comes a millisecond before its next tick, or 7.2 ms after a
+/// `Present` that returned at once, as a game catching up does. The
+/// presenter holds three drawables and decides as `present_frame` does: an
+/// older frame gives way to a newer one already due, and a frame with no
+/// refresh of its own ([`clock::surplus_frame`]) is dropped. The display
+/// shows each committed frame on the first refresh at least [`SIM_LATENCY_NS`]
+/// after its time, never two on one refresh, as Core Animation does with
+/// `presentDrawable:atTime:`.
+struct ClockSim {
+    period: u64,
+    refresh: u64,
+    /// Where the display's refreshes fall: at `phase + m * refresh`.
+    phase: u64,
+    /// The `Present` whose frame takes this long to make; 0: none.
+    hitch_at: usize,
+    hitch_ns: u64,
+    frames: usize,
+}
+
+/// From a frame's time to the refresh the display shows it on, at the least.
+const SIM_LATENCY_NS: u64 = 4_000_000;
+const SIM_MS: u64 = 1_000_000;
+
+/// One simulated frame: its schedule, and the refresh it was shown on (`None`: dropped).
+struct SimFrame {
+    schedule: ClockSchedule,
+    ready: u64,
+    shown: Option<u64>,
+}
+
+impl ClockSim {
+    /// The first refresh at or after `t`.
+    const fn refresh_at(&self, t: u64) -> u64 {
+        if t <= self.phase {
+            return self.phase;
+        }
+        self.phase + (t - self.phase).div_ceil(self.refresh) * self.refresh
+    }
+
+    /// The refresh a frame due at `at_ns` is shown on with nothing ahead of it.
+    const fn slot(&self, at_ns: u64) -> u64 {
+        self.refresh_at(at_ns + SIM_LATENCY_NS)
+    }
+
+    fn run(&self) -> Vec<SimFrame> {
+        let start = 1_000_000_000;
+        let tick = |k: u64| start + k * self.period;
+        // A small deterministic jitter in the game's wake-ups, -0.6 to +0.9 ms.
+        let mut seed: u64 = 0x2545_f491_4f6c_dd1d;
+        let mut jitter = move || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 33) % 1_500_000
+        };
+        let mut frames = Vec::with_capacity(self.frames);
+        let (mut k, mut ret, mut caught) = (0u64, start, false);
+        for n in 0..self.frames {
+            let (arrival, tick_ns) = if n == 0 {
+                (start, start)
+            } else {
+                let wake = if caught {
+                    ret + 7_200_000 + jitter() / 5
+                } else {
+                    ret + self.period - SIM_MS - 600_000 + jitter()
+                };
+                let arrival = if n == self.hitch_at {
+                    ret + self.hitch_ns
+                } else {
+                    wake
+                };
+                k += 1;
+                while tick(k) < arrival {
+                    k += 1;
+                }
+                let returns_on = tick(k.saturating_sub(2));
+                caught = returns_on < arrival;
+                ret = returns_on.max(arrival);
+                (arrival, returns_on)
+            };
+            let schedule = ClockSchedule::for_frame(&PresentSchedule {
+                tick_ns,
+                presented_ns: arrival,
+                period_ns: self.period,
+                queue_frames: 3,
+                reserved: 0,
+            });
+            frames.push(SimFrame {
+                schedule,
+                ready: arrival + 500_000,
+                shown: None,
+            });
+        }
+        self.present(&mut frames);
+        frames
+    }
+
+    /// The presenter and the display, stepped 50 us at a time.
+    fn present(&self, frames: &mut [SimFrame]) {
+        let mut pending = VecDeque::new();
+        let mut committed: Vec<usize> = Vec::new();
+        let (mut next, mut free, mut last_shown) = (0, 0, 0);
+        let end = frames.last().map_or(0, |f| f.ready) + 100 * SIM_MS;
+        let mut t = frames[0].ready;
+        while t < end {
+            while next < frames.len() && frames[next].ready <= t {
+                pending.push_back(next);
+                next += 1;
+            }
+            loop {
+                // A drawable is free once a later frame has replaced its own on screen.
+                let in_use = committed
+                    .iter()
+                    .enumerate()
+                    .filter(|&(i, _)| {
+                        !committed[i + 1..]
+                            .iter()
+                            .any(|&j| frames[j].shown.is_some_and(|s| s <= t))
+                    })
+                    .count();
+                if pending.is_empty() || in_use >= 3 {
+                    break;
+                }
+                while pending.len() > 1 && frames[pending[1]].schedule.at_ns <= t {
+                    pending.pop_front();
+                }
+                let front = pending.pop_front().expect("one is waiting");
+                let schedule = frames[front].schedule;
+                if clock::surplus_frame(schedule, free, self.refresh) {
+                    continue;
+                }
+                let shown = self
+                    .refresh_at(schedule.at_ns.max(t) + SIM_LATENCY_NS)
+                    .max(last_shown + self.refresh);
+                frames[front].shown = Some(shown);
+                last_shown = shown;
+                free = clock::next_free(schedule.at_ns, free, self.refresh);
+                committed.push(front);
+                if committed.len() > 8 {
+                    committed.remove(0);
+                }
+            }
+            t += 50_000;
+        }
+    }
+}
+
+/// The frames from `from` on that are on their ticks but dropped or shown after their slots.
+fn off_slot(sim: &ClockSim, frames: &[SimFrame], from: usize) -> Vec<(usize, Option<u64>)> {
+    frames
+        .iter()
+        .enumerate()
+        .skip(from)
+        .filter(|(_, f)| f.schedule.at_ns == f.schedule.tick + headroom::HEADROOM_NS)
+        .filter_map(|(n, f)| {
+            let slot = sim.slot(f.schedule.at_ns);
+            match f.shown {
+                Some(shown) if shown == slot => None,
+                Some(shown) => Some((n, Some(shown.saturating_sub(slot) / 1000))),
+                None => Some((n, None)),
+            }
+        })
+        .collect()
+}
+
+/// The clock's period and the display's refresh: TDJ's 119.982 Hz on 120 Hz, and 60 Hz on 60 Hz.
+const AT_RATE: [(u64, u64); 2] = [(CLOCK_120_NS, 8_333_333), (16_666_666, 16_666_666)];
+
+/// After a hitch at the display's rate, the frames that lost their refresh are dropped, not queued.
+///
+/// The catch-up frames after it come 7.2 ms apart, tighter than the
+/// display's refresh, so every one shown would hold each frame after it a
+/// refresh past its slot. No frame on its tick is shown after its slot, and
+/// from the second after the catch-up none is dropped, at every phase of the
+/// display.
+#[test]
+fn frames_after_a_hitch_at_the_display_rate_keep_their_slots() {
+    for (period, refresh) in AT_RATE {
+        for hitch_ticks in [1, 5] {
+            for phase_step in 0..8 {
+                let sim = ClockSim {
+                    period,
+                    refresh,
+                    phase: refresh * phase_step / 8,
+                    hitch_at: 200,
+                    hitch_ns: period * hitch_ticks + period * 87 / 100,
+                    frames: 400,
+                };
+                let frames = sim.run();
+                let first_on_tick = (sim.hitch_at..frames.len())
+                    .find(|&n| {
+                        let s = frames[n].schedule;
+                        s.at_ns == s.tick + headroom::HEADROOM_NS
+                    })
+                    .expect("the game catches up");
+                assert!(
+                    first_on_tick < sim.hitch_at + 12,
+                    "{period}/{refresh}: caught up at {first_on_tick}"
+                );
+                assert!(
+                    off_slot(&sim, &frames[..sim.hitch_at], 60).is_empty(),
+                    "on their slots before the hitch"
+                );
+                // The first frame on its tick can share its refresh with
+                // the last caught-up frame, and one of them is dropped; none
+                // shown is ever after its slot.
+                let late: Vec<_> = off_slot(&sim, &frames, sim.hitch_at)
+                    .into_iter()
+                    .filter(|&(n, shown)| shown.is_some() || n > first_on_tick)
+                    .collect();
+                assert!(
+                    late.is_empty(),
+                    "{period} ns clock, {refresh} ns refresh, {hitch_ticks}-tick hitch, phase \
+                     {phase_step}/8: frames off their slots (frame, us after slot) {:?}",
+                    &late[..late.len().min(6)]
+                );
+            }
+        }
+    }
+}
+
+/// A game on time at the display's rate never has a frame dropped, through the clock's drift.
+///
+/// 70 s at 119.982 Hz on 120 Hz takes the clock's phase across a whole
+/// refresh once, where the display shows one frame twice.
+#[test]
+fn frames_on_time_at_the_display_rate_are_never_dropped() {
+    for (period, refresh) in AT_RATE {
+        for phase_step in [0, 3, 6] {
+            let sim = ClockSim {
+                period,
+                refresh,
+                phase: refresh * phase_step / 8,
+                hitch_at: 0,
+                hitch_ns: 0,
+                frames: usize::try_from(70_000_000_000 / period).expect("small"),
+            };
+            let frames = sim.run();
+            assert!(
+                frames[60..].iter().all(|f| {
+                    f.shown.is_some() && f.schedule.at_ns == f.schedule.tick + headroom::HEADROOM_NS
+                }),
+                "{period}/{refresh} phase {phase_step}: every frame on its tick and shown"
+            );
+            let late = off_slot(&sim, &frames, 60);
+            assert!(
+                late.is_empty(),
+                "{period}/{refresh} phase {phase_step}: {} frames off their slots, first {:?}",
+                late.len(),
+                &late[..late.len().min(6)]
+            );
+        }
+    }
+}
+
 /// A frame is late once it reaches the screen over a refresh and a half after its time.
 #[test]
 fn a_frame_a_refresh_and_a_half_past_its_time_was_shown_late() {
@@ -558,6 +818,142 @@ fn futile_drops_stop_until_frames_are_on_time() {
     seq = note_run(&late, seq, clock::LATE_RUN, false);
     seq = note_run(&late, seq, clock::LATE_RUN, true);
     assert!(late.drains(seq, now), "frames were on time again");
+}
+
+/// Frames shown `offsets_us` after their times, from sequence `from`; the sequence after them.
+fn note_offsets(
+    late: &clock::LateQueue,
+    from: u64,
+    (period, refresh): (u64, u64),
+    offsets_us: &[(u64, bool)],
+) -> u64 {
+    let mut seq = from;
+    for &(offset_us, hitch) in offsets_us {
+        let due_ns = 1_000_000_000 + seq * period;
+        late.note_frame(
+            seq,
+            &clock::ShownFrame {
+                due_ns,
+                shown_ns: due_ns + offset_us * 1000,
+                refresh_ns: refresh,
+                period_ns: period,
+                hitch,
+            },
+        );
+        seq += 1;
+    }
+    seq
+}
+
+/// TDJ's clock on a 120 Hz panel, and a 60 Hz clock on a 60 Hz display.
+const TDJ_ON_120: (u64, u64) = (CLOCK_120_NS, 8_333_333);
+const SIXTY_ON_60: (u64, u64) = (16_666_666, 16_666_666);
+
+/// A queue a hitch deepened by one frame drops a frame at once, with no run of late frames first.
+///
+/// Frames on a 120 Hz panel reach it 4.0 to 12.3 ms after their times as the
+/// clock's phase drifts, so one held a refresh behind another can still be
+/// under a refresh and a half late: 4.0 ms before a hitch, 12.36 ms after.
+#[test]
+fn a_queue_a_hitch_deepened_drops_a_frame_at_once() {
+    const S: u64 = 1_000_000_000;
+    let late = clock::LateQueue::new();
+    let steady = [(4_000, false); 40];
+    let seq = note_offsets(&late, 1, TDJ_ON_120, &steady);
+    assert!(!late.drains(seq, 10 * S), "on time");
+    let seq = note_offsets(
+        &late,
+        seq,
+        TDJ_ON_120,
+        &[(4_000, true), (12_360, false), (12_360, false)],
+    );
+    assert!(late.drains(seq, 10 * S), "a refresh deeper after a hitch");
+    assert!(!late.drains(seq + 1, 10 * S), "one drop for it");
+    // The frame after the drop is back on its refresh: the drop helped.
+    let seq = note_offsets(&late, seq + 1, TDJ_ON_120, &[(4_000, false); 4]);
+    let seq = note_offsets(
+        &late,
+        seq,
+        TDJ_ON_120,
+        &[(4_000, true), (12_360, false), (12_360, false)],
+    );
+    assert!(
+        late.drains(seq, 10 * S + S / 10),
+        "a second hitch soon after"
+    );
+}
+
+/// At 60 Hz on 60 Hz no phase drift shows a frame a refresh later, so no hitch need be seen.
+#[test]
+fn at_one_rate_a_frame_a_refresh_later_than_the_last_is_a_queue() {
+    let late = clock::LateQueue::new();
+    let mut offsets = vec![(9_000, false); 40];
+    offsets.extend([(25_667, false), (25_667, false)]);
+    let seq = note_offsets(&late, 1, SIXTY_ON_60, &offsets);
+    assert!(late.drains(seq, 10_000_000_000));
+}
+
+/// The clock's phase wrapping a refresh on a slightly faster panel drops nothing.
+///
+/// 119.982 Hz on 120 Hz: each frame reaches the screen 1.24 us sooner after
+/// its time than the last, until one goes a refresh later. The display shows
+/// one frame twice then, with no queue behind it.
+#[test]
+fn the_clock_wrapping_across_a_refresh_drops_nothing() {
+    let late = clock::LateQueue::new();
+    // From 12.3 ms down to 4.0 ms, then a refresh later.
+    let offsets: Vec<(u64, bool)> = (0..6_700)
+        .map(|i| (12_300 - i * 124 / 100, false))
+        .chain((0..200).map(|i| (12_330 - i * 124 / 100, false)))
+        .collect();
+    let mut seq = 1;
+    for chunk in offsets.chunks(10) {
+        seq = note_offsets(&late, seq, TDJ_ON_120, chunk);
+        assert!(
+            !late.drains(seq, 10_000_000_000 + seq * CLOCK_120_NS),
+            "frame {seq}"
+        );
+    }
+}
+
+/// A frame late on its own, with the next on time again, drops nothing; jitter drops nothing.
+#[test]
+fn one_late_frame_or_jitter_drops_nothing() {
+    let late = clock::LateQueue::new();
+    let mut offsets: Vec<(u64, bool)> = (0..300)
+        .map(|i| (6_000 + (i * 7_919) % 900, false))
+        .collect();
+    offsets.extend([
+        (6_100, true),
+        (14_500, false),
+        (6_200, false),
+        (6_300, false),
+    ]);
+    for (period, refresh) in [TDJ_ON_120, SIXTY_ON_60] {
+        let seq = note_offsets(&late, 1, (period, refresh), &offsets);
+        assert!(!late.drains(seq, 10_000_000_000));
+    }
+}
+
+/// Drops for a deepened queue that leave frames as late stop after a few.
+#[test]
+fn futile_drops_for_a_deepened_queue_stop() {
+    let late = clock::LateQueue::new();
+    let mut seq = note_offsets(&late, 1, TDJ_ON_120, &[(4_000, false); 40]);
+    let mut base = 4_000;
+    for drop in 0..=clock::MAX_FUTILE_DROPS {
+        seq = note_offsets(
+            &late,
+            seq,
+            TDJ_ON_120,
+            &[(base, true), (base + 8_340, false), (base + 8_340, false)],
+        );
+        let dropped = late.drains(seq, 10_000_000_000);
+        assert_eq!(dropped, drop < clock::MAX_FUTILE_DROPS, "drop {drop}");
+        // A compositor's latency no drop shortens: the frame after is as late.
+        base += 8_340;
+        seq = note_offsets(&late, seq + 1, TDJ_ON_120, &[(base, false); 2]);
+    }
 }
 
 /// A packet carries its schedule, and a state makes no clock queue before a clocked frame.
