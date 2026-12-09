@@ -429,7 +429,8 @@ fn a_full_queue_drains_by_one_frame_a_second() {
 /// queued, returning on the tick two before its own, at once when that has
 /// passed), and comes a millisecond before its next tick, or 7.2 ms after a
 /// `Present` that returned at once, as a game catching up does. The
-/// presenter holds three drawables and decides as `present_frame` does: an
+/// presenter holds three drawables, times each frame for the display
+/// ([`ClockSchedule::for_display`]), and decides as `present_frame` does: an
 /// older frame gives way to a newer one already due, and a frame with no
 /// refresh of its own ([`clock::surplus_frame`]) is dropped. The display
 /// shows each committed frame on the first refresh at least [`SIM_LATENCY_NS`]
@@ -526,6 +527,13 @@ impl ClockSim {
 
     /// The presenter and the display, stepped 50 us at a time.
     fn present(&self, frames: &mut [SimFrame]) {
+        let mut crowded = vec![false; frames.len()];
+        for (f, c) in frames.iter_mut().zip(crowded.iter_mut()) {
+            match f.schedule.for_display(self.refresh) {
+                Some(schedule) => f.schedule = schedule,
+                None => *c = true,
+            }
+        }
         let mut pending = VecDeque::new();
         let mut committed: Vec<usize> = Vec::new();
         let (mut next, mut free, mut last_shown) = (0, 0, 0);
@@ -533,7 +541,9 @@ impl ClockSim {
         let mut t = frames[0].ready;
         while t < end {
             while next < frames.len() && frames[next].ready <= t {
-                pending.push_back(next);
+                if !crowded[next] {
+                    pending.push_back(next);
+                }
                 next += 1;
             }
             loop {
@@ -678,6 +688,66 @@ fn frames_on_time_at_the_display_rate_are_never_dropped() {
                 late.len(),
                 &late[..late.len().min(6)]
             );
+        }
+    }
+}
+
+/// At a half or a quarter of the display's rate, each frame holds the screen as long, hitch or not.
+///
+/// 60 or 30 Hz on 120 Hz: two or four refreshes a frame.
+///
+/// The display has refreshes between the clock's ticks. After a 1- or 5-tick
+/// hitch, a catch-up frame keeps its own time ([`ClockSchedule::for_display`])
+/// and is shown on a refresh between ticks, or, with less than a refresh left
+/// before the next tick's frame, is dropped so that frame is shown on its own
+/// time. Every frame on its tick is shown on its slot, and from the first
+/// frame back on its tick each shown frame follows the one before by exactly
+/// the clock's period, at every phase of the display.
+#[test]
+fn a_clock_a_whole_fraction_of_the_display_rate_shows_each_frame_as_long() {
+    const REFRESH_120_NS: u64 = 8_333_333;
+    for refreshes in [2, 4] {
+        let period = REFRESH_120_NS * refreshes;
+        for hitch_ticks in [0, 1, 5] {
+            for phase_step in 0..8 {
+                let sim = ClockSim {
+                    period,
+                    refresh: REFRESH_120_NS,
+                    phase: REFRESH_120_NS * phase_step / 8,
+                    hitch_at: if hitch_ticks == 0 { 0 } else { 200 },
+                    hitch_ns: period * hitch_ticks + period * 87 / 100,
+                    frames: 400,
+                };
+                let frames = sim.run();
+                let what = format!(
+                    "1/{refreshes} of the display's rate, {hitch_ticks}-tick hitch, phase {phase_step}/8"
+                );
+                let late = off_slot(&sim, &frames, 60);
+                assert!(
+                    late.is_empty(),
+                    "{what}: frames on their ticks off their slots (frame, us after slot) {:?}",
+                    &late[..late.len().min(6)]
+                );
+                let on_tick =
+                    |f: &SimFrame| f.schedule.at_ns == f.schedule.tick + headroom::HEADROOM_NS;
+                let from = sim.hitch_at.max(60);
+                let back = (from..frames.len())
+                    .find(|&n| frames[n..].iter().all(on_tick))
+                    .expect("the game catches up");
+                assert!(back < from + 12, "{what}: back on its ticks at {back}");
+                let gaps: Vec<u64> = frames[back..]
+                    .windows(2)
+                    .map(|w| w[1].shown.expect("shown") - w[0].shown.expect("shown"))
+                    .collect();
+                assert!(
+                    gaps.iter().all(|&g| g == period),
+                    "{what}: gaps other than the period {:?}",
+                    gaps.iter()
+                        .filter(|&&g| g != period)
+                        .take(6)
+                        .collect::<Vec<_>>()
+                );
+            }
         }
     }
 }
@@ -963,6 +1033,7 @@ fn a_schedule_rides_the_packet_and_marks_it_clocked() {
     assert!(!clocked.schedule.clocked());
     clocked.set_schedule(ClockSchedule {
         at_ns: 42,
+        arrived_ns: 42,
         tick: 40,
         period_ns: CLOCK_120_NS,
     });

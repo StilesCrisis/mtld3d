@@ -42,7 +42,9 @@
 //! A frame is shown a fixed headroom after the tick its `Present` returned
 //! on, room for its GPU work, or, for a `Present` later than that, the same
 //! headroom after the first later tick it leaves time for
-//! ([`ClockSchedule::for_frame`]).
+//! ([`ClockSchedule::for_frame`]); on a display with refreshes between the
+//! ticks, the headroom after it came, or dropped when that leaves no refresh
+//! before the next tick's frame ([`ClockSchedule::for_display`]).
 //!
 //! Ring size: [`CLOCK_SLOTS`]. A copy takes, of the slots no waiting frame
 //! reads, the one presented longest ago ([`free_slot`]), since its copy waits
@@ -111,6 +113,11 @@ const NO_OFFSET: u64 = u64::MAX;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ClockSchedule {
     pub at_ns: u64,
+    /// The time a display with refreshes between ticks shows the frame at.
+    ///
+    /// For a `Present` later than its tick plus the headroom, the headroom
+    /// after it came ([`Self::for_display`]); otherwise `at_ns`.
+    pub arrived_ns: u64,
     /// The tick its `Present` returned on, host-clock nanoseconds.
     pub tick: u64,
     pub period_ns: u64,
@@ -120,6 +127,7 @@ impl ClockSchedule {
     /// No present clock: the frame is presented as soon as it is finished.
     pub const NONE: Self = Self {
         at_ns: 0,
+        arrived_ns: 0,
         tick: 0,
         period_ns: 0,
     };
@@ -127,11 +135,45 @@ impl ClockSchedule {
     /// When the frame `wire` describes is shown: [`headroom_for`] after its tick ([`shown_at`]).
     #[must_use]
     pub const fn for_frame(wire: &PresentSchedule) -> Self {
+        let at_ns = shown_at(wire, headroom_for(wire));
         Self {
-            at_ns: shown_at(wire, headroom_for(wire)),
+            at_ns,
+            arrived_ns: if wire.tick_ns + headroom_for(wire) > wire.presented_ns {
+                at_ns
+            } else {
+                wire.presented_ns + headroom_for(wire)
+            },
             tick: wire.tick_ns,
             period_ns: wire.period_ns,
         }
+    }
+
+    /// The frame's time on a display refreshing every `refresh_ns` (`None`: no refresh of its own).
+    ///
+    /// A late `Present`'s time is on the clock's grid of ticks ([`shown_at`]),
+    /// right for a display at the clock's rate, which has no refresh between
+    /// two ticks. A display with two or more refreshes a tick has refreshes
+    /// between them for a frame of a game catching up: there the frame keeps
+    /// the time it came at plus the headroom, since on the next tick it would
+    /// take the time of the newer frame due there, which the presenter would
+    /// then drop. A frame whose time leaves less than a refresh before that
+    /// tick's would share a refresh with the newer frame, depending on where
+    /// the display's refreshes fall, which the presenter does not know: it is
+    /// dropped (`None`), so the newer one is shown on its own time. A time
+    /// already chosen is kept (`arrived_ns` is then `at_ns`).
+    #[must_use]
+    pub const fn for_display(self, refresh_ns: u64) -> Option<Self> {
+        let room = refresh_ns != 0 && self.period_ns + refresh_ns / 100 >= 2 * refresh_ns;
+        if !room || self.arrived_ns >= self.at_ns {
+            return Some(self);
+        }
+        if self.arrived_ns + refresh_ns > self.at_ns {
+            return None;
+        }
+        Some(Self {
+            at_ns: self.arrived_ns,
+            ..self
+        })
     }
 
     /// Whether a present clock paces the frame.
@@ -748,6 +790,19 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
     };
 
     let mut inner = state.lock();
+    let mut k = 0;
+    while k < inner.pending.len() {
+        if let Some(schedule) = inner.pending[k].schedule.for_display(refresh) {
+            inner.pending[k].schedule = schedule;
+            k += 1;
+            continue;
+        }
+        let crowded = inner.pending.remove(k).expect("in range");
+        mtld3d_shared::crumb!("clock:crowded", crowded.seq);
+        #[cfg(native_host)]
+        note_for_host(record, crowded.schedule, 0.0);
+        drop_packet(&mut inner, crowded);
+    }
     // Frames are presented at their times, in order: an older one gives way
     // only once a newer frame is already due, as it could no longer be shown
     // at its own time. A frame no clock timed (one queued before a `Reset`
