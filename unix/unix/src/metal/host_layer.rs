@@ -142,6 +142,7 @@ pub fn attach_metal_layer(
     );
     att.set_min_present_duration(min_duration);
     att.set_refresh_period(1.0 / f64::from(panel_hz));
+    att.set_refresh_adaptive(host.screen_adaptive());
     att.set_display_synced(request.pacing.vsync_requested);
     attachment::publish_backing_scale(&att, 1);
     info!(
@@ -284,6 +285,10 @@ fn refresh_attachment(att: &Arc<Attachment>) {
     let panel_hz = panel_hz();
     att.set_min_present_duration(min_present_duration(f64::from(panel_hz), &pacing));
     att.set_refresh_period(1.0 / f64::from(panel_hz));
+    att.set_refresh_adaptive(
+        mtld3d_core::native_host::get()
+            .is_some_and(mtld3d_core::native_host::NativeHost::screen_adaptive),
+    );
 }
 
 /// Configure a host layer for the device, in an explicit transaction on the calling thread.

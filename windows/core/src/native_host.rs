@@ -45,6 +45,9 @@ pub type PerformanceCounterFn = unsafe extern "C" fn(user: *mut c_void, media_ti
 /// `D3D9MetalHost::key_down`: whether a key, by Windows virtual-key code, is held.
 pub type KeyDownFn = unsafe extern "C" fn(user: *mut c_void, vkey: i32) -> i32;
 
+/// `D3D9MetalHost::screen_adaptive`: whether the window's screen refreshes adaptively.
+pub type ScreenAdaptiveFn = unsafe extern "C" fn(user: *mut c_void) -> i32;
+
 /// One display mode a native host reports, `D3D9MetalDisplayMode` in the header.
 #[repr(C)]
 pub struct NativeDisplayMode {
@@ -76,6 +79,8 @@ pub struct NativeHost {
     pub performance_counter: Option<PerformanceCounterFn>,
     /// Whether a key is held, for `GetAsyncKeyState`; absent reads every key as up.
     pub key_down: Option<KeyDownFn>,
+    /// Whether the window's screen refreshes adaptively; absent reads as a fixed rate.
+    pub screen_adaptive: Option<ScreenAdaptiveFn>,
 }
 
 // The C layout `d3d9metal.h` declares, on the 64-bit hosts the build serves.
@@ -91,7 +96,8 @@ const _: () = {
     assert!(core::mem::offset_of!(NativeHost, mode_count) == 64);
     assert!(core::mem::offset_of!(NativeHost, performance_counter) == 72);
     assert!(core::mem::offset_of!(NativeHost, key_down) == 80);
-    assert!(size_of::<NativeHost>() == 88);
+    assert!(core::mem::offset_of!(NativeHost, screen_adaptive) == 88);
+    assert!(size_of::<NativeHost>() == 96);
 };
 
 /// The display mode a host that names none reports, in pixels and Hz.
@@ -207,6 +213,17 @@ impl NativeHost {
         self.key_down
             .is_some_and(|call| unsafe { call(self.user, vkey) } != 0)
     }
+
+    /// Whether the window's screen refreshes adaptively, as a `ProMotion` panel does.
+    ///
+    /// A fixed rate when the host installed no `screen_adaptive`.
+    #[must_use]
+    pub fn screen_adaptive(&self) -> bool {
+        // SAFETY: `install`'s contract: the callback stays callable from any
+        // thread for the process.
+        self.screen_adaptive
+            .is_some_and(|call| unsafe { call(self.user) } != 0)
+    }
 }
 
 /// Install the host's table for the rest of the process.
@@ -239,6 +256,7 @@ pub unsafe fn install(host: *const NativeHost) -> Result<(), InstallError> {
         mode_count: 0,
         performance_counter: None,
         key_down: None,
+        screen_adaptive: None,
     };
     // SAFETY: the caller's contract makes `size` readable first.
     let size = unsafe { core::ptr::read_unaligned(host.cast::<u32>()) };

@@ -109,6 +109,14 @@ typedef struct D3D9MetalHost {
      * Present.
      */
     int32_t (*key_down)(void *user, int32_t vkey);
+    /*
+     * Optional: nonzero when the screen the device's window is on refreshes
+     * adaptively (a ProMotion panel, whose refreshes fall on the ticks of a
+     * 240 Hz clock and move a tick when a frame comes late), which the layer
+     * paces frames for. NULL reads as a fixed rate. Called from the thread
+     * creating or resetting a device.
+     */
+    int32_t (*screen_adaptive)(void *user);
 } D3D9MetalHost;
 
 /* d3d9metal_init results. */

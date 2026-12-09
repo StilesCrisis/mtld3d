@@ -181,6 +181,10 @@ reads it at run time, so the d3d9 side is one build for both:
 - `key_down`, optional, answers the keyboard for the Ctrl+Shift+P frame dump
   (below), once a `Present`. Without it every key reads as up and the chord
   never fires.
+- `screen_adaptive`, optional, says whether the window's screen refreshes
+  adaptively, read when a device attaches its layer and at each `Reset`: the
+  present pacer then learns a ProMotion panel's 240 Hz ticks (below). Without
+  it the screen reads as a fixed rate.
 
 Beside the table, the library exports:
 
