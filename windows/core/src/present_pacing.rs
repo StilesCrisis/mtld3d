@@ -81,8 +81,8 @@ const EDGE_MARGIN_NS: u64 = 250_000;
 ///
 /// More is the latency grown, as when the compositor takes the window.
 const fn edge_limit(refresh_ns: u64) -> u64 {
-    if 1_250_000 < refresh_ns / 4 {
-        1_250_000
+    if 2_000_000 < refresh_ns / 4 {
+        2_000_000
     } else {
         refresh_ns / 4
     }
@@ -690,6 +690,7 @@ impl Display {
             if self.misses >= MISSES_TO_GROW {
                 self.misses = 0;
                 self.latency_ns = self.latency_ns.saturating_add(refresh_ns / 4);
+                self.forget_edge();
             }
         } else {
             self.misses = 0;
@@ -698,7 +699,20 @@ impl Display {
             let missed = shown_ns
                 .saturating_sub(refresh_ns)
                 .saturating_sub(request_ns);
-            if missed >= self.latency_ns + edge_limit(refresh_ns) {
+            // Far past the most a frame was seen to need, not only past the
+            // upper bound: a latency that varies is learned from misses past
+            // that bound.
+            let needed = if self.edge_ns[0] > self.edge_ns[1] {
+                self.edge_ns[0]
+            } else {
+                self.edge_ns[1]
+            };
+            let needed = if needed > self.latency_ns {
+                needed
+            } else {
+                self.latency_ns
+            };
+            if missed >= needed + edge_limit(refresh_ns) {
                 // The latency grew (the compositor took the window, or the
                 // display lost a refresh): what it was seen to vary by is
                 // learned again, the misses that follow being of the growth.

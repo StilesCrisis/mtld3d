@@ -623,7 +623,7 @@ fn frames_close_to_a_refresh_keep_pace_on_a_varying_compositor() {
                 phase_ns: display.whole_ns() * phase / 32,
             };
             scenario.latency_ns = 50_000;
-            scenario.latency_jitter_ns = MS;
+            scenario.latency_jitter_ns = MS * 13 / 10;
             scenario.frames = 3000;
             assert_paced_but(&scenario, |v| {
                 [sim::NOT_SHOWN, sim::OFF_SLOT, sim::CADENCE].contains(&v.invariant)
@@ -660,7 +660,7 @@ fn a_load_on_a_varying_compositor_keeps_what_was_learned() {
                 phase_ns: display.whole_ns() * phase / 32,
             };
             scenario.latency_ns = 50_000;
-            scenario.latency_jitter_ns = MS;
+            scenario.latency_jitter_ns = MS * 13 / 10;
             scenario.frames = 3000;
             scenario.disturbances = vec![Disturbance {
                 frame: 1500,
