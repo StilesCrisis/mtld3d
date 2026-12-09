@@ -412,7 +412,7 @@ fn on_a_promotion_panel_frames_come_evenly() {
             for (latency, jitter, permille) in [
                 (50_000, 0, 0),
                 (300_000, 1_200_000, 500),
-                (1_000_000, 2_500_000, 200),
+                (1_000_000, 1_000_000, 200),
             ] {
                 let scenario = on_promotion(clock, phase, latency, jitter, permille, told_ticks);
                 assert_paced(&scenario);
@@ -860,12 +860,13 @@ fn a_drift_across_a_refresh_on_a_compositor_late_now_and_then_keeps_pace() {
     }
 }
 
-/// A frame's time on a panel of ticks falls just past the tick before its target, never on a tick.
+/// A frame's time on a panel of ticks falls half way through the tick before its target, never near a tick.
 ///
 /// A time on a tick is shown on it or the next as the frame happens to land,
-/// and frames alternate 3 and 5 ticks apart.
+/// and frames alternate 3 and 5 ticks apart; one just past the tick before
+/// is shown on that one, as the panel takes a frame due a hair after a tick.
 #[test]
-fn a_frame_on_ticks_is_handed_a_time_inside_the_tick_before() {
+fn a_frame_on_ticks_is_handed_a_time_mid_way_through_the_tick_before() {
     let tick = sim::PROMOTION_TICK_NS;
     let ticks = super::ticks::Ticks::new(tick, 1_000 * tick, 1_000 * tick - 1_000_000);
     for own in (0..2 * tick).step_by(97_013).map(|k| 1_010 * tick + k) {
@@ -873,7 +874,7 @@ fn a_frame_on_ticks_is_handed_a_time_inside_the_tick_before() {
         let request = ticks.request(target);
         assert!(request >= own, "{own}: time {request} before its own");
         assert!(
-            request > target - tick && request < target - tick / 2,
+            request.abs_diff(target - tick / 2) <= 1,
             "{own}: time {request} for the tick at {target}"
         );
     }

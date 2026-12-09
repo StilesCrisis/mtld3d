@@ -1269,9 +1269,9 @@ impl PresentPacer {
     /// The schedule starts once the display model has seen frames on ticks
     /// ([`Display::place`]). A frame shown a tick or more late right a
     /// refresh after the one before was held by it, and the frames after keep
-    /// its lead. One shown half a tick or more before its target, a tick past
-    /// the time it was handed, shows a display that refreshes for each frame:
-    /// the frames go back to the grid of refreshes, for good.
+    /// its lead. [`ticks::OFF_TICKS_LIMIT`] in a row shown off the ticks show
+    /// a display that refreshes for each frame: the frames go back to the
+    /// grid of refreshes, for good.
     fn follow_ticks(&mut self, frame: &Followed, previous_ns: u64, shown_ns: u64) {
         if self.display.grid_ns == 0 {
             return;
@@ -1280,25 +1280,23 @@ impl PresentPacer {
             self.ticks = ticks::Ticks::new(self.display.grid_ns, shown_ns, frame.own_ns);
             return;
         }
-        self.ticks.observe(shown_ns);
-        if frame.expect_ns == 0 || !frame.on_tick {
-            return;
-        }
-        let tick = self.display.tick_ns;
-        let late = shown_ns >= frame.expect_ns + tick / 2;
-        let held = late && previous_ns != 0 && shown_ns < previous_ns + self.refresh_ns + tick / 2;
-        if shown_ns + tick / 2 <= frame.expect_ns {
+        if self.ticks.observe(shown_ns) {
             self.note(format!(
-                "not ticks #{}: shown {} us before its target",
+                "not ticks #{}: {} frames in a row shown off the ticks",
                 frame.seq,
-                (frame.expect_ns - shown_ns) / 1000
+                ticks::OFF_TICKS_LIMIT
             ));
             self.ticks = ticks::Ticks::NONE;
             self.display.grid_ns = 0;
             self.display.tick_ns = 0;
             return;
         }
-        if held {
+        if frame.expect_ns == 0 || !frame.on_tick {
+            return;
+        }
+        let tick = self.display.grid_ns;
+        let late = shown_ns >= frame.expect_ns + tick / 2;
+        if late && previous_ns != 0 && shown_ns < previous_ns + self.refresh_ns + tick / 2 {
             self.ticks.held(frame.own_ns, shown_ns);
         }
     }

@@ -9,27 +9,27 @@
 //! * **Track the other clock's phase.** Every frame shown lands on a tick,
 //!   and its `presentedTime` is exact to tens of microseconds, so where the
 //!   ticks fall is known from the reports, followed by a loop of low gain.
-//! * **Never aim at an edge.** A frame is handed a time just past the tick
-//!   before the one it is meant for: it cannot land on that one, which has
-//!   passed, and whatever lateness of under a tick it meets it lands on its
-//!   own. A time on a tick lands on it or the next as the frame happens to
-//!   arrive, and frames alternate 3 and 5 ticks apart.
+//! * **Never aim at an edge.** A frame is handed a time half a tick before
+//!   the tick it is meant for. A time on a tick lands on it or the next as
+//!   the frame happens to arrive, and frames alternate 3 and 5 ticks apart;
+//!   a time just past the tick before lands on that one, as the panel takes
+//!   a frame due up to half a millisecond after a tick on it.
 //! * **Choose the tick with hysteresis.** Each frame takes the tick at the
 //!   same lead over its own time as the frame before, while that lead stays
-//!   within a band a tick and [`EDGE_GUARD_NS`] wide. The clocks' drift moves the lead
+//!   within a band a tick and [`HYSTERESIS_NS`] wide. The clocks' drift moves the lead
 //!   slowly across the band, and once it leaves, the next frame takes the
 //!   other end: one gap a tick long or short per wrap of the drift, not one
 //!   per frame.
 
-/// How long after the tick before its target a frame's time falls.
+/// How far past a tick's width the band of leads reaches.
 ///
-/// A frame handed that time reaches the panel after that tick, however soon.
-///
-/// Also how far past a tick's width the band of leads reaches: the frames'
-/// own times are exact, so the band only has to outlast the jitter of the
-/// ticks' phase as the reports place it, and a target stays within a tick of
-/// the first tick a frame could make.
-const EDGE_GUARD_NS: u64 = 250_000;
+/// The frames' own times are exact, so the band only has to outlast the
+/// jitter of the ticks' phase as the reports place it; a target stays within
+/// a tick of the first tick a frame could make.
+const HYSTERESIS_NS: u64 = 250_000;
+
+/// Frames in a row shown off the ticks that show a display not of ticks.
+pub(super) const OFF_TICKS_LIMIT: u32 = 3;
 
 /// The schedule of frames on a panel of ticks.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -40,6 +40,8 @@ pub(super) struct Ticks {
     phase_ns: u64,
     /// The last target's lead over its frame's own time (0: none chosen yet).
     lead_ns: u64,
+    /// Frames in a row shown more than a quarter tick off the ticks.
+    off_ticks: u32,
 }
 
 impl Ticks {
@@ -48,6 +50,7 @@ impl Ticks {
         tick_ns: 0,
         phase_ns: 0,
         lead_ns: 0,
+        off_ticks: 0,
     };
 
     /// Ticks of `tick_ns`, one of them at `shown_ns`, which showed a frame of own time `own_ns`.
@@ -59,6 +62,7 @@ impl Ticks {
             tick_ns,
             phase_ns: shown_ns,
             lead_ns: shown_ns.saturating_sub(own_ns),
+            off_ticks: 0,
         }
     }
 
@@ -84,9 +88,10 @@ impl Ticks {
 
     /// How long before its target a frame is handed its time, the least lead a target may have.
     ///
-    /// A frame's time is never before its own.
+    /// Half a tick: clear of the panel's latch on the tick before, and of
+    /// the frame's way to the panel. A frame's time is never before its own.
     const fn need(&self) -> u64 {
-        self.tick_ns.saturating_sub(EDGE_GUARD_NS)
+        self.tick_ns / 2
     }
 
     /// The tick for a frame of own time `own_ns`, reaching the panel no sooner than `soonest_ns`.
@@ -100,20 +105,20 @@ impl Ticks {
             fresh
         } else {
             let kept = self.nearest(own_ns + self.lead_ns);
-            if kept >= least && kept < least + self.tick_ns + EDGE_GUARD_NS {
+            if kept >= least && kept < least + self.tick_ns + HYSTERESIS_NS {
                 kept
             } else {
                 fresh
             }
         };
         // A frame committed late takes the first tick it can still reach.
-        let late = self.up(soonest_ns + EDGE_GUARD_NS);
+        let late = self.up(soonest_ns + HYSTERESIS_NS);
         if late > chosen { late } else { chosen }
     }
 
     /// Whether `target_ns` is past the band for a frame of own time `own_ns`.
     pub(super) const fn behind(&self, own_ns: u64, target_ns: u64) -> bool {
-        target_ns >= own_ns + self.need() + self.tick_ns + EDGE_GUARD_NS
+        target_ns >= own_ns + self.need() + self.tick_ns + HYSTERESIS_NS
     }
 
     /// The frame of own time `own_ns` takes `target_ns`: later frames keep its lead.
@@ -128,27 +133,30 @@ impl Ticks {
 
     /// The last commit, `margin_ns` before it reaches the panel, that makes the tick at `target_ns`.
     pub(super) const fn deadline(&self, target_ns: u64, margin_ns: u64) -> u64 {
-        target_ns.saturating_sub(EDGE_GUARD_NS + margin_ns)
+        target_ns.saturating_sub(HYSTERESIS_NS + margin_ns)
     }
 
     /// A frame was shown at `shown_ns`: the ticks' phase follows it.
     ///
     /// An eighth of the way, so a report's jitter moves the phase little and
-    /// a panel clock's drift from its nominal tick is followed.
-    pub(super) const fn observe(&mut self, shown_ns: u64) {
+    /// a panel clock's drift from its nominal tick is followed. One more than
+    /// a quarter tick off is not on a tick, and moves nothing; whether
+    /// [`OFF_TICKS_LIMIT`] have come in a row, as on a display that starts a
+    /// refresh for each frame.
+    pub(super) const fn observe(&mut self, shown_ns: u64) -> bool {
         let on = self.nearest(shown_ns);
         let quarter = self.tick_ns / 4;
+        if shown_ns.abs_diff(on) > quarter {
+            self.off_ticks += 1;
+            return self.off_ticks >= OFF_TICKS_LIMIT;
+        }
+        self.off_ticks = 0;
         self.phase_ns = if shown_ns >= on {
-            if shown_ns - on > quarter {
-                return;
-            }
             on + (shown_ns - on) / 8
         } else {
-            if on - shown_ns > quarter {
-                return;
-            }
             on - (on - shown_ns) / 8
         };
+        false
     }
 
     /// A frame of own time `own_ns` was shown at `shown_ns`, held there by the frame before it.

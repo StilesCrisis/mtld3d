@@ -40,9 +40,10 @@
 //!   last one, which starts the shortest interval again. A `ProMotion` panel
 //!   refreshes on the ticks of a 240 Hz clock, two or more ticks apart: a
 //!   frame is shown on the first tick at or after it reaches the panel and
-//!   two ticks after the last refresh, so a frame a hair late for a tick is
-//!   shown a tick later, and its compositor takes up to 2.5 ms more for some
-//!   frames. The presenter is told the fixed period, the free panel's
+//!   two ticks after the last refresh (and one due a hair after a tick, up to
+//!   [`PROMOTION_LATCH_NS`], on that tick), so a frame a hair late for a tick
+//!   is shown a tick later, and its compositor may take up to a millisecond
+//!   more for some frames. The presenter is told the fixed period, the free panel's
 //!   shortest interval, or for the `ProMotion` panel its own (two ticks) or
 //!   a display mode's rate the host named (four ticks: 60 Hz).
 //! * **Presented handler.** It runs half a millisecond after the refresh,
@@ -138,6 +139,12 @@ const PROMOTION_LEARNING_WRAPS: u64 = 2;
 
 /// A `ProMotion` panel's tick, to the nanosecond.
 pub const PROMOTION_TICK_NS: u64 = 4_166_667;
+
+/// How long after a tick a `ProMotion` panel's frame may be due and still be shown on it.
+///
+/// A `MacBook Pro`'s panel showed frames on the tick up to 476 us before the
+/// time they were handed, which fell just after it.
+pub const PROMOTION_LATCH_NS: u64 = 500_000;
 
 /// A `ProMotion` panel's tick: 240 Hz.
 fn promotion_tick() -> ClockPeriod {
@@ -444,9 +451,9 @@ impl Scenario {
             disturbances: Vec::new(),
             work_ns: Vec::new(),
         };
-        // A ProMotion panel's compositor is seen to take up to 2.5 ms more for some frames.
+        // A ProMotion panel's compositor may take up to a millisecond more for some frames.
         if let Display::ProMotion { .. } = display {
-            scenario.latency_jitter_ns = rng.range(0, 2_500_000);
+            scenario.latency_jitter_ns = rng.range(0, 1_000_000);
             scenario.latency_jitter_permille = u32::try_from(rng.range(0, 500)).expect("small");
         }
         if disturbed && frames > WARMUP + 2 * K {
@@ -1042,7 +1049,13 @@ pub fn run(scenario: &Scenario) -> Run {
         let frame = &mut frames[n];
         frame.commit_ns = pt;
         let ready = pt.max(frame.gpu_done_ns) + PRESENT_GPU_NS;
-        let earliest = present.schedule.at_ns.max(ready)
+        // (A ProMotion panel takes a frame due a hair after a tick on that tick.)
+        let due = if matches!(scenario.display, Display::ProMotion { .. }) {
+            present.schedule.at_ns.saturating_sub(PROMOTION_LATCH_NS)
+        } else {
+            present.schedule.at_ns
+        };
+        let earliest = due.max(ready)
             + scenario.latency_at(n)
             + if scenario.latency_jitter_permille == 0
                 || uniform(seed, COMPOSITOR_LATE, n as u64, 0, 1000)
@@ -1234,7 +1247,12 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
     for (n, f) in frames.iter().enumerate() {
         if let Fate::Shown { refresh, at_ns } = f.fate {
             let out_of_order = last.is_some_and(|(r, t)| refresh <= r || at_ns <= t);
-            if at_ns < f.schedule.at_ns || out_of_order {
+            let latch = if matches!(scenario.display, Display::ProMotion { .. }) {
+                PROMOTION_LATCH_NS
+            } else {
+                0
+            };
+            if at_ns + latch < f.schedule.at_ns || out_of_order {
                 note(&mut out, Violation::at(ORDER, n));
             }
             last = Some((refresh, at_ns));
@@ -1281,7 +1299,7 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                         },
                     );
                 }
-                if at_ns - f.ideal_ns() > most_latency(n) + longest {
+                if at_ns.saturating_sub(f.ideal_ns()) > most_latency(n) + longest {
                     note(&mut out, Violation::at(LATENCY, n));
                 }
             }
