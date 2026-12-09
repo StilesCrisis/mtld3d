@@ -1196,6 +1196,21 @@ impl PresentPacer {
             shown_ns,
             refresh,
         );
+        // A frame shown no later than its request: the display showed it on a
+        // refresh before the time it was handed.
+        if shown_ns <= request_ns {
+            self.note(format!(
+                "early #{}: shown {} us before its request ({} us before its own time), {} us after the frame before; plan {} us; commit-to-request {} us; exact {} grid {}",
+                watch.seq,
+                (request_ns - shown_ns) / 1000,
+                frame.own_ns.saturating_sub(shown_ns) / 1000,
+                shown_ns.saturating_sub(previous_ns) / 1000,
+                i128::from(frame.expect_ns) / 1000 - i128::from(shown_ns) / 1000,
+                i128::from(frame.request_ns) / 1000 - i128::from(ready_ns) / 1000,
+                frame.exact,
+                self.display.grid_ns,
+            ));
+        }
         // A frame shown a point of the grid or more past the one planned for it.
         if self.adaptive
             && frame.expect_ns != 0
