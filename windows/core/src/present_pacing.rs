@@ -84,6 +84,12 @@ const REPORT_GRACE_NS: u64 = 4_000_000;
 /// Frames reported late in a row before a queue is tested for ([`PresentPacer::queue_test`]).
 const QUEUE_RUN: u32 = 8;
 
+/// Late frames in a row before a queue is tested for, on a display known to be quick.
+///
+/// One that has shown a frame within an eighth of a refresh of its request:
+/// its lateness is then no compositor's.
+const QUEUE_RUN_SURE: u32 = 3;
+
 /// No latency seen yet.
 const NO_LATENCY: u64 = u64::MAX;
 
@@ -608,12 +614,15 @@ impl PresentPacer {
             return Self::next_unmodeled(frames, now_ns);
         }
         let refresh = refresh_ns;
-        let test = self.queue_test(frames.frame(0).1);
+        // A frame under a queue test waits for the next and gives it its
+        // refresh; the next is then no longer under test.
+        let mut test = self.queue_test(frames.frame(0).1);
         if test && frames.count() > 1 {
             frames.drop_frame(0, Dropped::Superseded);
             self.late_run = 0;
             self.tested = true;
             self.probe = true;
+            test = false;
         }
         self.overdue(now_ns);
         let busy = self.busy_ns();
@@ -833,7 +842,8 @@ impl PresentPacer {
     /// behind where the clock's rate is the display's or faster, on refreshes
     /// as even as any; the reports read as a compositor a refresh slower,
     /// and only a frame fewer tells the two apart. Tested after
-    /// [`QUEUE_RUN`] frames in a row each shown a quarter refresh or more
+    /// [`QUEUE_RUN`] frames in a row ([`QUEUE_RUN_SURE`] where the display is
+    /// known to show a frame close to its request) each shown a quarter refresh or more
     /// after its request: on a fixed display, each also committed before the
     /// frame ahead was shown, as there a frame whose time falls just past a
     /// refresh is late on its own; on an adaptive one, once a frame has been
@@ -845,7 +855,12 @@ impl PresentPacer {
     const fn queue_test(&self, schedule: ClockSchedule) -> bool {
         let refresh = self.refresh_ns;
         !self.display.free()
-            && self.late_run >= QUEUE_RUN
+            && self.late_run
+                >= if self.display.latency_ns <= refresh / 8 {
+                    QUEUE_RUN_SURE
+                } else {
+                    QUEUE_RUN
+                }
             && (!self.adaptive || self.display.latency_ns <= refresh / 8)
             && schedule.clocked()
             && schedule.period_ns <= refresh + refresh / 8

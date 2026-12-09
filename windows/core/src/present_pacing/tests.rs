@@ -448,15 +448,9 @@ fn played() -> [(&'static str, ClockPeriod, &'static str); 3] {
 
 /// The most frames of a replayed game that may break an invariant, in ten thousand.
 ///
-/// Over 31 recorded sessions on these displays, 28 frames of 4.19 million
-/// did. Most are on a free adaptive panel whose shortest interval is the
-/// clock's period, where a frame shown late holds those after it late
-/// until the queue test's drop, some ten frames on. One seen on a display
-/// at half the clock's rate was a frame committed for its refresh sooner
-/// than it need be, the latency's upper bound not yet closed, so a newer
-/// one that would have made the refresh came after. The rest are not
-/// each accounted for.
-const REPLAY_BROKEN_PER_10K: usize = 10;
+/// Over 31 recorded sessions on these displays, 11 frames of 4.19 million
+/// did, none more than twice in a replay; they are not each accounted for.
+const REPLAY_BROKEN_PER_10K: usize = 5;
 
 /// Games as they were played, through menus and a song, keep their pace on every display.
 ///
