@@ -65,8 +65,18 @@ const FOLLOWED: usize = 8;
 /// Off-grid sightings, two for each and one off for each on, past which the display has no grid.
 const OFF_GRID_LIMIT: u32 = 8;
 
-/// Refreshes in a row shown after the refresh the model gave them, after which its latency grows.
+/// Frames shown after the refresh the model gave them, after which its latency grows.
+///
+/// Each within [`MISS_REPORTS`] of the one before, with no frame shown on
+/// the refresh the model made sure of between.
 const MISSES_TO_GROW: u32 = 2;
+
+/// Reports within which a miss follows the one before to count toward a growth.
+///
+/// At the display's rate a frame has a free refresh before it only after a
+/// drop: a compositor that holds the window misses every few frames, while
+/// a refresh the display lost leaves one miss a queue then stands behind.
+const MISS_REPORTS: u32 = 4;
 
 /// Lower bounds on the latency in a window: the most of this window and the last is the bound.
 const FLOOR_WINDOW: u32 = 64;
@@ -414,8 +424,10 @@ struct Display {
     edge_missed: Option<bool>,
     /// Frames learned from this edge window ([`EDGE_WINDOW`]).
     edge_frames: u32,
-    /// Frames in a row shown after the refresh the model made sure of.
+    /// Frames shown after the refresh the model made sure of, toward a growth ([`MISSES_TO_GROW`]).
     misses: u32,
+    /// Reports since the last of them.
+    since_miss: u32,
     /// Frames seen off the grid of refreshes, counted up by two and down by one.
     off_grid: u32,
 }
@@ -431,6 +443,7 @@ impl Display {
         edge_missed: None,
         edge_frames: 0,
         misses: 0,
+        since_miss: 0,
         off_grid: 0,
     };
 
@@ -616,8 +629,9 @@ impl Display {
     /// GPU work done well before, so a refresh it missed bounds the latency
     /// from below.
     ///
-    /// `tested`: a queue test's drop came just before it, and the test,
-    /// not a refresh it missed, says whether the latency grew.
+    /// `tested`: a queue test's drop came within [`PROBE_FRAMES`] reports
+    /// before it (counting the frame committed ahead of the drop), and the
+    /// test, not a refresh it missed, says whether the latency grew.
     const fn learn(
         &mut self,
         request_ns: u64,
@@ -633,6 +647,7 @@ impl Display {
             self.sure(request_ns, refresh_ns)
         };
         self.place(shown_ns, refresh_ns);
+        self.since_miss = self.since_miss.saturating_add(1);
         // Misses that show the latency varies count within two windows of
         // frames; once enough have, what they showed is kept until the
         // latency is seen to grow or fall.
@@ -690,6 +705,10 @@ impl Display {
                 self.forget_edge();
             }
         } else if sure != 0 && free_before && !tested && shown_ns > sure + refresh_ns / 2 {
+            if self.since_miss > MISS_REPORTS {
+                self.misses = 0;
+            }
+            self.since_miss = 0;
             self.misses += 1;
             if self.misses >= MISSES_TO_GROW {
                 self.misses = 0;
@@ -816,7 +835,7 @@ impl PresentPacer {
             soonest_took_ns: u64::MAX,
             seen: (0, 0),
             tested_took_ns: 0,
-            since_test: 0,
+            since_test: PROBE_FRAMES + 1,
             probe: false,
         }
     }
@@ -1147,7 +1166,7 @@ impl PresentPacer {
             "[anchor {} latency {}..{} busy {} likely {} free {} followed {}]",
             self.display.anchor_ns / 1000,
             self.display.floor(self.refresh_ns),
-            self.display.latency_ns,
+            self.display.upper(),
             self.busy_ns() / 1000,
             self.likely_busy_ns() / 1000,
             self.display.free(),
