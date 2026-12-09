@@ -70,8 +70,8 @@ use super::{
 use crate::{LOG_TARGET, scheduling::ThreadClass};
 
 mod clock;
-mod headroom;
-pub use clock::{ClockPresent, ClockSchedule, copy_for_present};
+pub use clock::{ClockPresent, copy_for_present};
+pub use mtld3d_core::present_pacing::ClockSchedule;
 
 /// Slots a snapshot can copy into, per queue.
 ///

@@ -733,7 +733,7 @@ TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 	clean-isolated clean-isolated-orphans \
 	configure-test-prefix configure-test-prefix-locked configure-test-prefix-session \
 	configure-test-prefix-boot \
-	hybrid-winebuild-check test test-unit test-e2e-i686 test-e2e-arm64x test-e2e-arm64 \
+	hybrid-winebuild-check test test-unit test-long test-e2e-i686 test-e2e-arm64x test-e2e-arm64 \
 	test-e2e-native-d3d \
 	bench bench-ab bench-compare bench-shape clean-bench-ab bench-host bench-host-build \
 	conformance conformance-i686 conformance-arm64x \
@@ -1689,6 +1689,13 @@ test: test-unit test-e2e-native-d3d test-e2e-i686 test-e2e-arm64x test-e2e-arm64
 test-unit:
 	cd windows && cargo +$(RUST_STABLE) nextest run -p mtld3d-core -p mtld3d-types --features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET)
 	cd unix && cargo +$(RUST_STABLE) nextest run
+
+# The pacer's long torture set, in release: 10 000 simulated scenarios of
+# 6000 frames each (TORTURE_SEEDS and TORTURE_FRAMES change that). It fails on
+# any invariant a run breaks that no known class claims, printing the seed and
+# the scenario shrunk; at the end it counts each known class.
+test-long:
+	cd windows && cargo +$(RUST_STABLE) test --release -p mtld3d-core --features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET) --lib present_pacing::tests::torture_long -- --ignored --nocapture
 
 # The e2e suite, one leg per build a game loads from WINE_SDK: the i686
 # binaries against the i686 build (`test-e2e-i686`), and the x86_64 binaries

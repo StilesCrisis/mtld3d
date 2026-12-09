@@ -74,6 +74,7 @@ pub mod planar_yuv;
 pub mod pool;
 pub mod present;
 pub mod present_clock;
+pub mod present_pacing;
 pub mod present_stats;
 pub mod process_vertices;
 pub mod ps_draw;

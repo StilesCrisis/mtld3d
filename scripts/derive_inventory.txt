@@ -85,7 +85,6 @@ unix/unix/src/metal/present.rs GammaStage Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/present.rs PresentPipelines Clone,Copy
 unix/unix/src/metal/present.rs SharpStage Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/presenter.rs PresenterFlags Clone,Copy,Debug,Default,PartialEq,Eq
-unix/unix/src/metal/presenter/clock.rs ClockSchedule Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/metal/submission.rs RetirementCounter Clone,Copy
 unix/unix/src/metal/upscale.rs ScalerKey Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/upscale.rs ScratchKey Clone,Copy,PartialEq,Eq,Hash
@@ -212,6 +211,10 @@ windows/core/src/present_clock.rs ClockPeriod Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/present_clock.rs PresentClockSetting Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/present_clock.rs RasterStatus Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/present_clock.rs ShownPresent Clone,Copy,Debug,Default,PartialEq,Eq
+windows/core/src/present_pacing.rs ClockSchedule Clone,Copy,Debug,Default,PartialEq,Eq
+windows/core/src/present_pacing/sim.rs Display Clone,Copy,Debug
+windows/core/src/present_pacing/sim.rs Disturbance Clone,Copy,Debug
+windows/core/src/present_pacing/sim.rs Kind Clone,Copy,Debug
 windows/core/src/readback.rs ReadbackReject Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/render_scale.rs RenderScale Debug,Clone,Copy,PartialEq,Eq
 windows/core/src/reset_summary.rs ResetDone Clone,Copy,PartialEq,Eq

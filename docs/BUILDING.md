@@ -216,6 +216,15 @@ the hosted runners, a texture opened over a shared texture's Mach port can
 come back over other, zeroed storage while another process opens and
 releases shared textures.
 
+The present pacer's torture simulator (`mtld3d-core`'s
+`present_pacing::sim`) runs a fast set of 500 generated scenarios in every
+unit test run. `make test-long` runs the long set in release, 10 000
+scenarios of 6000 frames (`TORTURE_SEEDS` and `TORTURE_FRAMES` change
+that), in under a minute. Either fails on any invariant a run breaks that no
+known class claims, printing the seed, the scenario and the scenario shrunk.
+The known classes each have an ignored test named for the invariant, which
+`cargo test -- --ignored` runs.
+
 `make test` runs the end-to-end suite four times: once against the native
 build, without Wine (`test-e2e-native-d3d`, below), and three times under
 `WINE_SDK`. `test-e2e-i686`
