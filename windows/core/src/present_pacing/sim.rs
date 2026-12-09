@@ -159,6 +159,11 @@ pub struct Scenario {
     /// How far `presentedTime` strays from the refresh, either way.
     pub shown_jitter_ns: u64,
     pub disturbances: Vec<Disturbance>,
+    /// Each frame's work as a played game recorded it (empty: the work is generated).
+    ///
+    /// From its last `Present` returning to its next being called, the
+    /// game's own limiter included.
+    pub work_ns: Vec<u64>,
 }
 
 /// What became of a frame.
@@ -385,6 +390,7 @@ impl Scenario {
             wake_ns: rng.range(20_000, 300_000),
             shown_jitter_ns: rng.range(0, 150_000),
             disturbances: Vec::new(),
+            work_ns: Vec::new(),
         };
         if disturbed && frames > WARMUP + 2 * K {
             let count = rng.range(1, 2 + u64::from(frames) / 600);
@@ -424,6 +430,7 @@ impl Scenario {
         Self {
             frames,
             disturbances,
+            work_ns: self.work_ns.clone(),
             ..*self
         }
     }
@@ -708,9 +715,15 @@ fn game(scenario: &Scenario) -> Vec<Frame> {
     let mut frames = Vec::with_capacity(usize::try_from(scenario.frames).expect("small"));
     for n in 0..scenario.frames {
         let i = u64::from(n);
-        let wake = release + uniform(seed, WAKE, i, 0, 500_000);
-        let mut cpu = period_ns * u64::from(scenario.cpu_permille) / 1000
-            + uniform(seed, CPU, i, 0, period_ns * 15 / 100);
+        let recorded = scenario
+            .work_ns
+            .get(usize::try_from(n).expect("small"))
+            .copied();
+        let wake = release + recorded.map_or_else(|| uniform(seed, WAKE, i, 0, 500_000), |_| 0);
+        let mut cpu = recorded.unwrap_or_else(|| {
+            period_ns * u64::from(scenario.cpu_permille) / 1000
+                + uniform(seed, CPU, i, 0, period_ns * 15 / 100)
+        });
         let mut gpu = scenario.gpu_ns + uniform(seed, GPU, i, 0, scenario.gpu_ns / 2);
         let mut disturbed = n < WARMUP;
         for d in &scenario.disturbances {
@@ -1260,7 +1273,14 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
     let rate = display_period.map_or(0, |d| {
         u64::try_from((-spare_refreshes(scenario.clock, d, scenario.frames)).max(0)).expect("small")
     });
-    let budget = rate + 2 + disturbance_drops(scenario);
+    // A recorded game's late frames are its disturbances.
+    let late = if scenario.work_ns.is_empty() {
+        0
+    } else {
+        let late = frames.iter().filter(|f| !f.on_tick()).count();
+        u64::try_from(late).expect("small") * (u64::from(scenario.queue_frames) + 2)
+    };
+    let budget = rate + 2 + disturbance_drops(scenario) + late;
     if drops > budget {
         let last_drop = frames
             .iter()

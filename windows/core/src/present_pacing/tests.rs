@@ -253,6 +253,7 @@ fn at_rate(clock: ClockPeriod, display: ClockPeriod, phase: u64, hitch_ticks: u3
         } else {
             vec![hitch]
         },
+        work_ns: Vec::new(),
     }
 }
 
@@ -385,4 +386,171 @@ fn odd_one() {
     scenario.latency_ns = 50_000;
     scenario.frames = u32::try_from(40 * 1_000_000_000 / clock.whole_ns()).expect("small");
     assert_paced(&scenario);
+}
+
+/// The work of each frame of a played game's trace: `work` in microseconds, first on each line.
+fn recorded_work(trace: &str) -> Vec<u64> {
+    trace
+        .lines()
+        .filter_map(|line| line.split(',').next()?.parse::<u64>().ok())
+        .map(|us| us * 1000)
+        .collect()
+}
+
+/// The displays a recorded game is replayed on: fixed at each rate, and a free adaptive panel.
+fn replay_displays() -> Vec<Display> {
+    let mut displays: Vec<Display> = sim::display_rates()
+        .into_iter()
+        .map(|period| Display::Fixed {
+            period,
+            phase_ns: period.whole_ns() * 3 / 8,
+        })
+        .collect();
+    displays.push(Display::Free {
+        min_ns: 8_333_333,
+        max_ns: 41_666_666,
+    });
+    displays
+}
+
+/// `work_ns` of a game on `clock`, replayed on `display` at a Mac panel's latency.
+fn replay(clock: ClockPeriod, display: Display, work_ns: Vec<u64>) -> Scenario {
+    Scenario {
+        seed: 0,
+        clock,
+        display,
+        queue_frames: 3,
+        latency_ns: 50_000,
+        frames: u32::try_from(work_ns.len()).expect("small"),
+        cpu_permille: 0,
+        gpu_ns: 2 * MS,
+        wake_ns: 100_000,
+        shown_jitter_ns: 50_000,
+        disturbances: Vec::new(),
+        work_ns,
+    }
+}
+
+/// The played games' traces: the clock each ran on, and its frames.
+fn played() -> [(&'static str, ClockPeriod, &'static str); 3] {
+    let tdj = ClockPeriod::from_ns(CLOCK_120_NS, 1).expect("a period");
+    let ldj = ClockPeriod::from_hz(60, 1).expect("a rate");
+    [
+        ("tdj", tdj, include_str!("traces/tdj_menus_and_song.trace")),
+        ("ldj", ldj, include_str!("traces/ldj_menus_and_song.trace")),
+        (
+            "sinobuz",
+            ldj,
+            include_str!("traces/ldj_sinobuz_menus_and_song.trace"),
+        ),
+    ]
+}
+
+/// The most frames of a replayed game that may break an invariant, in ten thousand.
+///
+/// What is left falls in a game's first seconds on a display at a whole
+/// fraction of its clock's rate, before a frame's time has fallen close
+/// enough before a refresh to close the latency's upper bound: a frame is
+/// then committed for its refresh sooner than it need be, and a newer one
+/// that would have made it comes after.
+const REPLAY_BROKEN_PER_10K: usize = 10;
+
+/// Games as they were played, through menus and a song, keep their pace on every display.
+///
+/// Each frame's work is the recording's, so the game's own limiter, its
+/// loads and its hitches come as they did; the display is the simulator's.
+#[test]
+fn played_games_keep_pace_on_every_display() {
+    let mut failed = Vec::new();
+    for (name, clock, trace) in played() {
+        failed.extend(replay_on_every_display(name, clock, &recorded_work(trace)));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Replays `work_ns` on every display; a line for each that breaks more than the budget.
+fn replay_on_every_display(name: &str, clock: ClockPeriod, work_ns: &[u64]) -> Vec<String> {
+    let mut failed = Vec::new();
+    for display in replay_displays() {
+        let scenario = replay(clock, display, work_ns.to_vec());
+        let run = sim::run(&scenario);
+        let violations = sim::check(&scenario, &run);
+        let mut frames: Vec<usize> = violations.iter().map(|v| v.frame).collect();
+        frames.dedup();
+        if std::env::var_os("REPLAY_COUNTS").is_some() {
+            eprintln!(
+                "{:>3} of {:>6}  {name} | {}",
+                frames.len(),
+                work_ns.len(),
+                scenario.class()
+            );
+        }
+        if frames.len() * 10_000 > work_ns.len() * REPLAY_BROKEN_PER_10K {
+            let v = &violations[0];
+            failed.push(format!(
+                "{name} {}: {} frames, first {} at frame {} ({})",
+                scenario.class(),
+                frames.len(),
+                v.invariant,
+                v.frame,
+                v.detail
+            ));
+        }
+    }
+    failed
+}
+
+/// Replays every trace in the folder `PACING_TRACES` (`tools/pacing_traces.py` writes them).
+///
+/// A trace's clock is the cabinet's its frames keep: 119.982 Hz where
+/// most take under 12 ms, 60 Hz otherwise.
+#[test]
+#[ignore = "needs a folder of recorded traces"]
+fn played_traces_keep_pace() {
+    let folder = std::env::var("PACING_TRACES").expect("PACING_TRACES names a folder");
+    let mut failed = Vec::new();
+    for entry in std::fs::read_dir(folder).expect("a folder") {
+        let path = entry.expect("an entry").path();
+        let text = std::fs::read_to_string(&path).expect("a trace");
+        let work = recorded_work(&text);
+        // A frame's length is its work and its wait in `Present`, the second column.
+        let mut lengths: Vec<u64> = text
+            .lines()
+            .filter_map(|line| {
+                let mut fields = line.split(',');
+                let work = fields.next()?.parse::<u64>().ok()?;
+                Some((work + fields.next()?.parse::<u64>().ok()?) * 1000)
+            })
+            .collect();
+        lengths.sort_unstable();
+        let clock = if lengths[lengths.len() / 2] < 12 * MS {
+            ClockPeriod::from_ns(CLOCK_120_NS, 1).expect("a period")
+        } else {
+            ClockPeriod::from_hz(60, 1).expect("a rate")
+        };
+        let name = path
+            .file_stem()
+            .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        failed.extend(replay_on_every_display(&name, clock, &work));
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Replays one played game on one display alone: `PLAY_GAME` and `PLAY_DISPLAY`, by index.
+#[test]
+#[ignore = "survey: run by hand"]
+fn played_one() {
+    let (_, clock, trace) = played()[usize::try_from(env_or("PLAY_GAME", 0)).expect("small")];
+    let display = replay_displays()[usize::try_from(env_or("PLAY_DISPLAY", 0)).expect("small")];
+    let scenario = replay(clock, display, recorded_work(trace));
+    let run = sim::run(&scenario);
+    for v in sim::check(&scenario, &run) {
+        eprintln!(
+            "violated: {} at frame {} ({})\n{}",
+            v.invariant,
+            v.frame,
+            v.detail,
+            sim::frames_around(&run, &scenario, v.frame)
+        );
+    }
 }
