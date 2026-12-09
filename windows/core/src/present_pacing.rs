@@ -699,9 +699,9 @@ impl Display {
             let missed = shown_ns
                 .saturating_sub(refresh_ns)
                 .saturating_sub(request_ns);
-            // Far past the most a frame was seen to need, not only past the
-            // upper bound: a latency that varies is learned from misses past
-            // that bound.
+            // A miss within reach of the most a frame was seen to need (not
+            // of the upper bound: a latency that varies is learned from misses
+            // past that bound) shows how much it varies.
             let needed = if self.edge_ns[0] > self.edge_ns[1] {
                 self.edge_ns[0]
             } else {
@@ -712,12 +712,13 @@ impl Display {
             } else {
                 self.latency_ns
             };
-            if missed >= needed + edge_limit(refresh_ns) {
-                // The latency grew (the compositor took the window, or the
-                // display lost a refresh): what it was seen to vary by is
-                // learned again, the misses that follow being of the growth.
-                self.forget_edge();
-            } else if took > refresh_ns && missed + EDGE_TOLERANCE_NS >= self.latency_ns {
+            // One far past it is a refresh the display lost, or the latency
+            // grown: neither says how much it varies. A growth forgets that
+            // when the bound moves.
+            if missed < needed + edge_limit(refresh_ns)
+                && took > refresh_ns
+                && missed + EDGE_TOLERANCE_NS >= self.latency_ns
+            {
                 // A frame that missed its refresh needing as much as one that
                 // made one took, or all but.
                 self.edge_seen(true);
