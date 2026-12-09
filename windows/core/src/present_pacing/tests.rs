@@ -606,7 +606,7 @@ fn a_lost_refresh_is_recovered() {
     }
 }
 
-/// A compositor whose latency varies by up to a millisecond keeps frames on pace at every phase.
+/// A compositor whose latency varies by 2.5 ms keeps frames on pace at every phase.
 ///
 /// Frames whose time falls close to a refresh make it now and then and
 /// miss it now and then, each miss queuing those behind it. The pacer
@@ -623,7 +623,7 @@ fn frames_close_to_a_refresh_keep_pace_on_a_varying_compositor() {
                 phase_ns: display.whole_ns() * phase / 32,
             };
             scenario.latency_ns = 50_000;
-            scenario.latency_jitter_ns = MS * 13 / 10;
+            scenario.latency_jitter_ns = MS * 5 / 2;
             scenario.frames = 3000;
             assert_paced_but(&scenario, |v| {
                 [sim::NOT_SHOWN, sim::OFF_SLOT, sim::CADENCE].contains(&v.invariant)

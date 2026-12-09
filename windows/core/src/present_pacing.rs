@@ -77,15 +77,12 @@ const FLOOR_WINDOW: u32 = 64;
 /// variance the compositor's latency is seen to have at the least.
 const EDGE_MARGIN_NS: u64 = 250_000;
 
-/// The most past the upper bound a missed refresh may need and still show the latency varies.
+/// The most past what frames needed a missed refresh may need and still show the latency varies.
 ///
-/// More is the latency grown, as when the compositor takes the window.
+/// A Mac panel's compositor is seen to vary by up to 2.6 ms; more is a
+/// refresh the display lost, or the latency grown.
 const fn edge_limit(refresh_ns: u64) -> u64 {
-    if 2_000_000 < refresh_ns / 4 {
-        2_000_000
-    } else {
-        refresh_ns / 4
-    }
+    refresh_ns / 3
 }
 
 /// Turns between frames that made a refresh and ones that missed one that show the latency varies.
