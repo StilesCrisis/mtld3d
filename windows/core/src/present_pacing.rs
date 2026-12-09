@@ -81,8 +81,8 @@ const EDGE_MARGIN_NS: u64 = 250_000;
 ///
 /// More is the latency grown, as when the compositor takes the window.
 const fn edge_limit(refresh_ns: u64) -> u64 {
-    if 2_000_000 < refresh_ns / 4 {
-        2_000_000
+    if 1_250_000 < refresh_ns / 4 {
+        1_250_000
     } else {
         refresh_ns / 4
     }
@@ -519,18 +519,12 @@ impl Display {
     /// The upper bound on the latency: the least seen, or more when the latency varies.
     ///
     /// When it varies ([`Self::edge`]), a frame is sure of a refresh only
-    /// past the most a frame needed by as much as the latency was seen to
-    /// vary, and past the refresh's edge however little that is: frames whose
-    /// time falls there make it now and then and miss it now and then.
+    /// a margin past the most a frame was seen to need: frames whose time
+    /// falls closer make it now and then and miss it now and then.
     const fn upper(&self) -> u64 {
         let edge = self.edge();
         if edge != 0 && self.latency_ns != NO_LATENCY {
-            let spread = edge.saturating_sub(self.latency_ns);
-            edge + if spread > EDGE_MARGIN_NS {
-                spread
-            } else {
-                EDGE_MARGIN_NS
-            }
+            edge + EDGE_MARGIN_NS
         } else {
             self.latency_ns
         }
