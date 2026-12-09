@@ -90,6 +90,21 @@ const QUEUE_RUN: u32 = 8;
 /// its lateness is then no compositor's.
 const QUEUE_RUN_SURE: u32 = 3;
 
+/// Late frames in a row after a drop that left frames as late before a queue is tested for again.
+///
+/// Doubled for each such drop in a row, to [`MAX_RETEST_DOUBLINGS`]: a
+/// compositor that is slow drops a frame that seldom, and a queue left once
+/// it no longer is (a system dialog gone) is emptied.
+pub(crate) const RETEST_RUN: u32 = 60;
+
+/// Frames reported after a queue test's drop that show whether it emptied a refresh of a queue.
+const PROBE_FRAMES: u32 = 3;
+
+/// The most times [`RETEST_RUN`] is doubled: a test every 8 of its runs, 4 s at 120 Hz.
+///
+/// A queue a system dialog left is emptied this long after it closes at most.
+pub(crate) const MAX_RETEST_DOUBLINGS: u32 = 3;
+
 /// No latency seen yet.
 const NO_LATENCY: u64 = u64::MAX;
 
@@ -243,6 +258,8 @@ pub struct Present {
     pub schedule: ClockSchedule,
     /// When the model expects the display to show it (0: no model yet).
     expect_ns: u64,
+    /// Its own time, before any frame ahead of it moved it to a later refresh.
+    own_ns: u64,
 }
 
 /// What a committed frame's presented handler reports back ([`PresentPacer::shown`]).
@@ -275,8 +292,26 @@ pub struct PresentPacer {
     late_run: u32,
     /// A queue was tested for since a frame was last shown close to its request.
     ///
-    /// None is tested for again until one is.
+    /// None is tested for again until one is, or until frames still queued
+    /// come half a refresh sooner after their own time than before the drop:
+    /// the drop emptied one refresh of a deeper queue, and the next is tested
+    /// for ([`Self::queue_test`] also tests again after a run of queued frames).
     tested: bool,
+    /// Tests in a row that dropped a frame and left frames as late.
+    futile: u32,
+    /// How long after its own time the last frame reported was shown.
+    took_ns: u64,
+    /// The oldest frame waiting when the pacer last looked, and when it first saw it.
+    seen: (u64, u64),
+    /// The last frame reported was shown half a refresh or more past the
+    /// first refresh [`Self::soonest_took_ns`] after its own time: a queue held it.
+    queued: bool,
+    /// The soonest after its own time any frame has been shown at this refresh.
+    soonest_took_ns: u64,
+    /// [`Self::took_ns`] at the last queue test's drop.
+    tested_took_ns: u64,
+    /// Frames reported since the last queue test's drop.
+    since_test: u32,
     /// The next frame committed follows a queue test's drop.
     ///
     /// It goes to the display at once, as where it lands tells a queue from
@@ -295,6 +330,9 @@ struct Followed {
     likely_ns: u64,
     /// Its time was well after its commit ([`EXACT_AHEAD_NS`]), so the display got it then.
     exact: bool,
+    /// Its own time, or its commit if later: a frame moved to a later refresh
+    /// by those ahead of it keeps the one it would have had alone.
+    own_ns: u64,
 }
 
 impl Followed {
@@ -304,6 +342,7 @@ impl Followed {
         expect_ns: 0,
         likely_ns: 0,
         exact: false,
+        own_ns: 0,
     };
 }
 
@@ -583,6 +622,13 @@ impl PresentPacer {
             adaptive: false,
             late_run: 0,
             tested: false,
+            futile: 0,
+            took_ns: 0,
+            queued: false,
+            soonest_took_ns: u64::MAX,
+            seen: (0, 0),
+            tested_took_ns: 0,
+            since_test: 0,
             probe: false,
         }
     }
@@ -610,6 +656,10 @@ impl PresentPacer {
         if frames.count() == 0 {
             return Next::Idle;
         }
+        let (oldest, _) = frames.frame(0);
+        if self.seen.0 != oldest || self.seen.1 == 0 {
+            self.seen = (oldest, now_ns);
+        }
         if !frames.frame(0).1.clocked() || !self.modeled() {
             return Self::next_unmodeled(frames, now_ns);
         }
@@ -620,7 +670,12 @@ impl PresentPacer {
         if test && frames.count() > 1 {
             frames.drop_frame(0, Dropped::Superseded);
             self.late_run = 0;
+            if self.tested {
+                self.futile = self.futile.saturating_add(1);
+            }
             self.tested = true;
+            self.tested_took_ns = self.took_ns;
+            self.since_test = 0;
             self.probe = true;
             test = false;
         }
@@ -686,9 +741,11 @@ impl PresentPacer {
         let deadline = self.display.deadline(held, refresh);
         let own_time = likely == self.likely_show(schedule.at_ns, likely_busy);
         // A frame given up to a queue test waits for the next frame, to which
-        // it gives its refresh, until that frame's own time.
+        // it gives its refresh, until that frame's own time: the next tick's.
+        // A game that has stopped presenting sends none, and the frame is
+        // shown then.
         if test {
-            let next = schedule.next_at(now_ns);
+            let next = schedule.next_at(0);
             if now_ns < next {
                 return Next::Wait { until_ns: next };
             }
@@ -706,12 +763,16 @@ impl PresentPacer {
         } else {
             schedule.at_ns
         };
+        // Its own time, or when it came if later: a frame held here for a
+        // refresh is not late for it.
+        let own_ns = schedule.at_ns.max(self.seen.1);
         let schedule = ClockSchedule { at_ns, ..schedule };
         frames.retime(0, schedule);
         Next::Present(Present {
             seq,
             schedule,
             expect_ns: shows,
+            own_ns,
         })
     }
 
@@ -750,6 +811,7 @@ impl PresentPacer {
             expect_ns,
             likely_ns,
             exact: present.schedule.at_ns >= now_ns + EXACT_AHEAD_NS,
+            own_ns: present.own_ns,
         };
         self.len += 1;
         self.probe = false;
@@ -794,8 +856,34 @@ impl PresentPacer {
         } else {
             self.late_run = 0;
         }
-        if shown_ns <= request_ns + refresh / 8 {
+        // The soonest any frame has been shown after its own time bounds the
+        // latency from above, and never grows as the model's bound can: a frame
+        // with none ahead of it is shown on the first refresh that far after
+        // its own time, and one shown half a refresh past that refresh was
+        // held by a queue, whatever its phase.
+        let took_own = shown_ns.saturating_sub(frame.own_ns);
+        self.queued = frame.own_ns != 0 && {
+            if took_own < self.soonest_took_ns {
+                self.soonest_took_ns = took_own;
+            }
+            let alone = frame.own_ns + self.soonest_took_ns;
+            let alone = if self.display.free() {
+                alone
+            } else {
+                self.display
+                    .grid_up(alone.saturating_sub(slack(refresh)), refresh)
+            };
+            shown_ns >= alone + refresh / 2
+        };
+        // A drop that brought the frames right after it a refresh sooner
+        // emptied a refresh of a queue, which may be deeper: the next is
+        // tested for. (Later frames come sooner for other reasons too.)
+        self.since_test = self.since_test.saturating_add(1);
+        let emptied = self.since_test <= PROBE_FRAMES && took_own + refresh / 2 <= self.tested_took_ns;
+        self.took_ns = took_own;
+        if shown_ns <= request_ns + refresh / 8 || emptied {
             self.tested = false;
+            self.futile = 0;
         }
         // The frames committed after it are shown after it, one a refresh:
         // a frame later than expected holds those behind it.
@@ -833,7 +921,10 @@ impl PresentPacer {
             self.likely_busy_ns() / 1000,
             self.display.free(),
             self.len
-        ) + &format!(" late {} tested {}", self.late_run, self.tested)
+        ) + &format!(
+            " late {} tested {} queued {} futile {} took {}",
+            self.late_run, self.tested, self.queued, self.futile, self.took_ns
+        )
     }
 
     /// Whether the frame of `schedule` gives its refresh to the next, to test for a queue.
@@ -850,8 +941,9 @@ impl PresentPacer {
     /// shown within an eighth of a refresh of its request, so the compositor
     /// is not slow. A queue empties at the drop, and the next frame is shown
     /// close to its request; a display that is not queued shows a refresh
-    /// twice, and is not tested again until a frame is shown close to its
-    /// request, as its drift brings one round.
+    /// twice, and is tested again only after [`RETEST_RUN`] more late frames,
+    /// doubled for each such drop in a row, or once a frame is shown close to
+    /// its request.
     const fn queue_test(&self, schedule: ClockSchedule) -> bool {
         let refresh = self.refresh_ns;
         !self.display.free()
@@ -864,7 +956,12 @@ impl PresentPacer {
             && (!self.adaptive || self.display.latency_ns <= refresh / 8)
             && schedule.clocked()
             && schedule.period_ns <= refresh + refresh / 8
-            && !self.tested
+            && (!self.tested
+                || self.queued && self.late_run >= RETEST_RUN << (if self.futile < MAX_RETEST_DOUBLINGS {
+                    self.futile
+                } else {
+                    MAX_RETEST_DOUBLINGS
+                }))
     }
 
     /// Whether the pacer knows where the display's refreshes fall and how long frames take.
@@ -882,6 +979,7 @@ impl PresentPacer {
             seq,
             schedule,
             expect_ns: 0,
+            own_ns: 0,
         })
     }
 
@@ -974,6 +1072,9 @@ impl PresentPacer {
         self.adaptive = adaptive;
         self.late_run = 0;
         self.tested = false;
+        self.futile = 0;
+        self.queued = false;
+        self.soonest_took_ns = u64::MAX;
         self.probe = false;
         self.display = Display::UNKNOWN;
         self.last_shown_ns = 0;

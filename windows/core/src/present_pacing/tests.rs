@@ -551,3 +551,45 @@ fn played_one() {
         );
     }
 }
+
+/// A window the compositor takes over mid-play (a system dialog over it) for a few seconds,
+/// its latency from a direct panel's to most of a refresh or more, comes back to its slots once
+/// the dialog is gone, at every phase of the display against the clock, at 120 and 60 Hz.
+#[test]
+fn a_window_back_from_the_compositor_keeps_pace() {
+    for (clock, display) in at_the_display_rate() {
+        for phase in 0..8 {
+            for latency_ns in [9 * MS, 18 * MS, 25 * MS] {
+                let mut scenario = at_rate(clock, display, phase, 0);
+                scenario.latency_ns = 50_000;
+                // Past a drift cycle of 119.982 Hz on 120 Hz, as a game is
+                // by the time it is played: its frames have taken every
+                // phase, and the soonest one shown bounds the latency.
+                scenario.frames = 9000;
+                scenario.disturbances = vec![Disturbance {
+                    frame: 7000,
+                    kind: Kind::Composite { latency_ns, frames: 400 },
+                }];
+                assert_paced(&scenario);
+            }
+        }
+    }
+}
+
+/// A refresh the display loses (a notification sends the window to the compositor) leaves the
+/// frames behind it a refresh late; the pacer finds the queue and empties it, at 120 and 60 Hz.
+#[test]
+fn a_lost_refresh_is_recovered() {
+    for (clock, display) in at_the_display_rate() {
+        for phase in 0..8 {
+            let mut scenario = at_rate(clock, display, phase, 0);
+            scenario.latency_ns = 50_000;
+            scenario.frames = 3000;
+            scenario.disturbances = [600, 1400, 1401, 2200]
+                .into_iter()
+                .map(|frame| Disturbance { frame, kind: Kind::LostRefresh })
+                .collect();
+            assert_paced(&scenario);
+        }
+    }
+}

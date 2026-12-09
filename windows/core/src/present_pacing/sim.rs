@@ -131,6 +131,12 @@ pub enum Kind {
     NeverShown,
     /// The presenter wakes `ns` late once, at the frame's arrival.
     WakeSpike { ns: u64 },
+    /// For `frames` frames the compositor takes `latency_ns`: the window went from the display
+    /// to the compositor, as a system dialog over it makes it.
+    Composite { latency_ns: u64, frames: u32 },
+    /// The display shows nothing new on the refresh the frame lands on, as when the window goes
+    /// to the compositor for a notification: the frames behind it queue a refresh deeper.
+    LostRefresh,
 }
 
 /// A disturbance at a frame.
@@ -490,6 +496,21 @@ impl Scenario {
     }
 
     /// The disturbances at frame `n`.
+    /// The compositor's latency for frame `n`: a [`Kind::Composite`]'s while one lasts.
+    #[must_use]
+    pub fn latency_at(&self, n: usize) -> u64 {
+        let n = u32::try_from(n).expect("small");
+        self.disturbances
+            .iter()
+            .find_map(|d| match d.kind {
+                Kind::Composite { latency_ns, frames } if n >= d.frame && n < d.frame + frames => {
+                    Some(latency_ns)
+                }
+                _ => None,
+            })
+            .unwrap_or(self.latency_ns)
+    }
+
     fn at(&self, n: u32) -> impl Iterator<Item = Kind> + '_ {
         self.disturbances
             .iter()
@@ -502,6 +523,19 @@ impl Scenario {
         match kind {
             Kind::Slow { frames, .. } | Kind::GpuLate { frames, .. } => {
                 n >= from && n < from + frames
+            }
+            // The frames behind it are a refresh late until the pacer's queue test drops one.
+            Kind::LostRefresh => n >= from && n <= from + super::QUEUE_RUN + 3,
+            // Any frame may miss while the compositor holds the drawables
+            // longer; the queue it leaves is then tested for.
+            // Tests while it lasts back off the one that finds the queue it leaves.
+            Kind::Composite { frames, .. } => {
+                n >= from
+                    && n <= from
+                        + frames
+                        + (super::RETEST_RUN << super::MAX_RETEST_DOUBLINGS)
+                        + super::QUEUE_RUN
+                        + 3
             }
             _ => n == from,
         }
@@ -739,7 +773,10 @@ fn game(scenario: &Scenario) -> Vec<Frame> {
                         + uniform(seed, CPU, i, 0, period_ns * 15 / 100);
                 }
                 Kind::GpuLate { extra_ns, .. } => gpu += extra_ns,
-                Kind::NeverShown | Kind::WakeSpike { .. } => {}
+                Kind::NeverShown
+                | Kind::WakeSpike { .. }
+                | Kind::Composite { .. }
+                | Kind::LostRefresh => {}
             }
         }
         let present = wake + cpu;
@@ -930,10 +967,14 @@ pub fn run(scenario: &Scenario) -> Run {
         let frame = &mut frames[n];
         frame.commit_ns = pt;
         let ready = pt.max(frame.gpu_done_ns) + PRESENT_GPU_NS;
-        let earliest = present.schedule.at_ns.max(ready) + scenario.latency_ns;
+        let earliest = present.schedule.at_ns.max(ready) + scenario.latency_at(n);
         let never = scenario
             .at(u32::try_from(n).expect("small"))
             .any(|kind| matches!(kind, Kind::NeverShown));
+        let lost = scenario
+            .at(u32::try_from(n).expect("small"))
+            .any(|kind| matches!(kind, Kind::LostRefresh));
+        let earliest = earliest + if lost { screen.refresh_ns() } else { 0 };
         let (refresh_no, shown) = screen.show(earliest, !never);
         let mut drawable = Drawable {
             seq: frame.seq,
@@ -981,8 +1022,8 @@ pub fn run(scenario: &Scenario) -> Run {
         pt += COMMIT_NS;
     }
     // A held panel's refresh jittering across a frame's time disturbs it as a hitch would.
-    for f in &mut frames {
-        f.on_edge = screen.near_edge(f, scenario.latency_ns, scenario.shown_jitter_ns);
+    for (n, f) in frames.iter_mut().enumerate() {
+        f.on_edge = screen.near_edge(f, scenario.latency_at(n), scenario.shown_jitter_ns);
         f.disturbed |= f.on_edge;
     }
     Run { frames, screen }
@@ -1048,6 +1089,7 @@ fn disturbance_drops(scenario: &Scenario) -> u64 {
             .map(|d| match d.kind {
                 Kind::Hitch { .. } | Kind::Stall { .. } | Kind::Slow { .. } => recovery,
                 Kind::GpuLate { .. } | Kind::NeverShown | Kind::WakeSpike { .. } => 2,
+                Kind::Composite { .. } | Kind::LostRefresh => recovery,
             })
             .sum::<u64>()
 }
@@ -1080,7 +1122,7 @@ pub const BUDGET: &str = "drop budget: more drops than the rates and disturbance
 pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
     let frames = &run.frames;
     let screen = &run.screen;
-    let latency = scenario.latency_ns;
+    let lat = |n: usize| scenario.latency_at(n);
     let longest = screen.longest_ns();
     let mut out: Vec<Violation> = Vec::new();
     let note = |out: &mut Vec<Violation>, v: Violation| {
@@ -1106,7 +1148,7 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
         if !steady(frames, n) {
             continue;
         }
-        let slot = screen.slot(f.ideal_ns(), latency);
+        let slot = screen.slot(f.ideal_ns(), lat(n));
         match f.fate {
             Fate::Shown { at_ns, .. } => {
                 // A free adaptive panel keeps up to a quarter refresh of a
@@ -1120,7 +1162,7 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                     let late = at_ns.saturating_sub(slot);
                     let back = frames[n..]
                         .iter()
-                        .position(|g| g.shown_ns() == Some(screen.slot(g.ideal_ns(), latency)))
+                        .position(|g| g.shown_ns() == Some(screen.slot(g.ideal_ns(), lat(n))))
                         .unwrap_or(frames.len() - n);
                     note(
                         &mut out,
@@ -1133,7 +1175,7 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                         },
                     );
                 }
-                if at_ns - f.ideal_ns() > latency + longest {
+                if at_ns - f.ideal_ns() > lat(n) + longest {
                     note(&mut out, Violation::at(LATENCY, n));
                 }
             }
@@ -1189,8 +1231,8 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                 // the quarter refresh a free panel may keep (as for its slot),
                 // is caught up on at the panel's fastest, the frame after it
                 // shown sooner than the period, but no sooner than its slot.
-                let slot = screen.slot(frames[n].ideal_ns(), latency);
-                let late_before = a > screen.slot(frames[n - 1].ideal_ns(), latency);
+                let slot = screen.slot(frames[n].ideal_ns(), lat(n));
+                let late_before = a > screen.slot(frames[n - 1].ideal_ns(), lat(n - 1));
                 let catching_up =
                     gap < period && late_before && b >= slot && b - slot <= screen.refresh_ns() / 4;
                 if gap.abs_diff(period) > 2 && !catching_up {
@@ -1216,8 +1258,8 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
         let Some(shown) = f.shown_ns() else {
             continue;
         };
-        let slot = screen.slot(f.ideal_ns(), latency);
-        let own = f.gpu_done_ns + PRESENT_GPU_NS + latency > slot;
+        let slot = screen.slot(f.ideal_ns(), lat(n));
+        let own = f.gpu_done_ns + PRESENT_GPU_NS + lat(n) > slot;
         let behind = shown > slot
             && ahead.is_some_and(|(a, at)| {
                 gpu_held[a] && shown <= at + screen.refresh_ns() + screen.refresh_ns() / 2
@@ -1236,23 +1278,30 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
         };
         // A frame on a refresh's edge may make the refresh before its slot,
         // where no newer frame is due: the pacer commits it for that one.
-        if gpu_held[n] || f.on_edge {
+        // A refresh the display lost, or a compositor holding the drawables,
+        // holds the frames behind it late until the pacer's queue test finds
+        // them, whatever it did.
+        let lost = scenario.disturbances.iter().any(|d| {
+            matches!(d.kind, Kind::LostRefresh | Kind::Composite { .. })
+                && Scenario::covers(d.kind, d.frame, u32::try_from(n).expect("small"))
+        });
+        if gpu_held[n] || f.on_edge || lost {
             continue;
         }
         // The pacer knows the latency to within the refresh a frame lands
         // in, so it commits by the latest moment that bound allows: a newer
         // frame is held for only if it is there by then.
         let known_by = shown.saturating_sub(
-            latency + display_period.map_or(0, ClockPeriod::whole_ns) + super::COMMIT_MARGIN_NS,
+            lat(n) + display_period.map_or(0, ClockPeriod::whole_ns) + super::COMMIT_MARGIN_NS,
         );
         for (i, g) in frames.iter().enumerate().skip(n + 1) {
-            if g.ideal_ns() + latency > shown {
+            if g.ideal_ns() + lat(i) > shown {
                 break;
             }
             let ready = g.push_ns <= g.ideal_ns().min(known_by)
                 && g.gpu_done_ns + PRESENT_GPU_NS <= g.ideal_ns()
                 && !matches!(g.fate, Fate::NeverShown);
-            if ready && screen.slot(g.ideal_ns(), latency) <= shown {
+            if ready && screen.slot(g.ideal_ns(), lat(i)) <= shown {
                 note(
                     &mut out,
                     Violation {
@@ -1313,7 +1362,7 @@ pub fn frames_around(run: &Run, scenario: &Scenario, center: usize) -> String {
     let base = run.frames.get(from).map_or(0, |f| f.wire.tick_ns);
     let us = |t: u64| i128::from(t) / 1000 - i128::from(base) / 1000;
     for (n, f) in run.frames.iter().enumerate().take(to).skip(from) {
-        let slot = run.screen.slot(f.ideal_ns(), scenario.latency_ns);
+        let slot = run.screen.slot(f.ideal_ns(), scenario.latency_at(n));
         let _ = writeln!(
             out,
             "  #{n:<6} tick {:>8} presented {:>8} at {:>8} push {:>8} gpu {:>8} commit {:>8} \
