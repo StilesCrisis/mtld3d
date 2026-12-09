@@ -144,10 +144,13 @@ const PROBE_FRAMES: u32 = 3;
 /// A test every 64 runs, half a minute at 120 Hz.
 const MAX_EDGE_RETEST_DOUBLINGS: u32 = 6;
 
-/// The most times [`RETEST_RUN`] is doubled: a test every 8 of its runs, 4 s at 120 Hz.
+/// The most times [`RETEST_RUN`] is doubled: a test every 32 of its runs, 16 s at 120 Hz.
 ///
-/// A queue a system dialog left is emptied this long after it closes at most.
-const MAX_RETEST_DOUBLINGS: u32 = 3;
+/// A latency a refresh longer than a frame was once seen to take reads as
+/// a queue, and each test of it costs a frame: tested that seldom once it
+/// is seen to hold. A queue a system dialog left is emptied sooner, after
+/// the few tests the dialog saw.
+const MAX_RETEST_DOUBLINGS: u32 = 5;
 
 /// No latency seen yet.
 const NO_LATENCY: u64 = u64::MAX;
