@@ -101,6 +101,7 @@ const PRESENTER: u64 = 5;
 const HELD: u64 = 6;
 const SHOWN: u64 = 7;
 const COMPOSITOR: u64 = 8;
+const COMPOSITOR_LATE: u64 = 9;
 
 /// A display, as Core Animation shows a layer's frames on it.
 #[derive(Clone, Copy, Debug)]
@@ -171,6 +172,11 @@ pub struct Scenario {
     pub shown_jitter_ns: u64,
     /// How much the compositor's latency varies from frame to frame, above `latency_ns`.
     pub latency_jitter_ns: u64,
+    /// Frames in a thousand the variance comes to (0: every frame).
+    ///
+    /// A Mac compositor is on time far more often than not, and now and
+    /// then late by up to `latency_jitter_ns`.
+    pub latency_jitter_permille: u32,
     pub disturbances: Vec<Disturbance>,
     /// Each frame's work as a played game recorded it (empty: the work is generated).
     ///
@@ -403,6 +409,7 @@ impl Scenario {
             wake_ns: rng.range(20_000, 300_000),
             shown_jitter_ns: rng.range(0, 150_000),
             latency_jitter_ns: 0,
+            latency_jitter_permille: 0,
             disturbances: Vec::new(),
             work_ns: Vec::new(),
         };
@@ -977,13 +984,20 @@ pub fn run(scenario: &Scenario) -> Run {
         let ready = pt.max(frame.gpu_done_ns) + PRESENT_GPU_NS;
         let earliest = present.schedule.at_ns.max(ready)
             + scenario.latency_at(n)
-            + uniform(
-                seed,
-                COMPOSITOR,
-                n as u64,
-                0,
-                scenario.latency_jitter_ns + 1,
-            );
+            + if scenario.latency_jitter_permille == 0
+                || uniform(seed, COMPOSITOR_LATE, n as u64, 0, 1000)
+                    < u64::from(scenario.latency_jitter_permille)
+            {
+                uniform(
+                    seed,
+                    COMPOSITOR,
+                    n as u64,
+                    0,
+                    scenario.latency_jitter_ns + 1,
+                )
+            } else {
+                0
+            };
         let never = scenario
             .at(u32::try_from(n).expect("small"))
             .any(|kind| matches!(kind, Kind::NeverShown));

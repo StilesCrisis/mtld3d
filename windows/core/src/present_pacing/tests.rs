@@ -249,6 +249,7 @@ fn at_rate(clock: ClockPeriod, display: ClockPeriod, phase: u64, hitch_ticks: u3
         wake_ns: 50_000,
         shown_jitter_ns: 0,
         latency_jitter_ns: 0,
+        latency_jitter_permille: 0,
         disturbances: if hitch_ticks == 0 {
             Vec::new()
         } else {
@@ -428,6 +429,7 @@ fn replay(clock: ClockPeriod, display: Display, work_ns: Vec<u64>) -> Scenario {
         wake_ns: 100_000,
         shown_jitter_ns: 50_000,
         latency_jitter_ns: 0,
+        latency_jitter_permille: 0,
         disturbances: Vec::new(),
         work_ns,
     }
@@ -717,6 +719,42 @@ fn queue_tests_under_a_long_composite_back_off() {
                     scenario.summary()
                 );
             }
+        }
+    }
+}
+
+/// Frames of a clock drifting across a refresh's edge on a compositor late now and then.
+///
+/// A Mac compositor hands most frames on within a fraction of a
+/// millisecond and a few up to a millisecond late; frames whose time the
+/// clock's drift carries to a refresh's edge make it and miss it in turn.
+/// The pacer learns the variance and hands them the later refresh: a few
+/// drops at the crossing, not a second of every other frame dropped, at
+/// 120 and 60 Hz.
+#[test]
+fn a_drift_across_a_refresh_on_a_compositor_late_now_and_then_keeps_pace() {
+    for (clock, display) in at_the_display_rate() {
+        for phase in 0..8 {
+            let mut scenario = at_rate(clock, display, 0, 0);
+            scenario.display = Display::Fixed {
+                period: display,
+                phase_ns: display.whole_ns() * phase / 8,
+            };
+            scenario.latency_jitter_ns = MS;
+            scenario.latency_jitter_permille = 20;
+            scenario.frames = 9000;
+            let run = sim::run(&scenario);
+            let dropped = run
+                .frames
+                .iter()
+                .skip(usize::try_from(sim::WARMUP).expect("small"))
+                .filter(|f| matches!(f.fate, sim::Fate::Dropped(_)))
+                .count();
+            assert!(
+                dropped <= 4,
+                "phase {phase}/8: {dropped} frames dropped\n{}",
+                scenario.summary()
+            );
         }
     }
 }

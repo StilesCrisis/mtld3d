@@ -916,7 +916,7 @@ impl PresentPacer {
                     .soonest(at, refresh)
                     .max(self.display.show(0, likely_busy, refresh))
             } else {
-                self.likely_show(at, likely_busy)
+                self.planned(at, likely_busy)
             };
         }
         let (seq, schedule) = frames.frame(0);
@@ -932,7 +932,7 @@ impl PresentPacer {
                 let next_shows = if contends(schedule, refresh) {
                     self.display.soonest(next_at, refresh)
                 } else {
-                    self.display.likely(next_at, refresh)
+                    self.planned(next_at, 0)
                 };
                 likely + refresh - refresh / 4 > next_shows
             });
@@ -969,12 +969,7 @@ impl PresentPacer {
         // its own time it would make the sooner now and then, and the frame
         // after it would find its refresh taken.
         let own = self.display.likely(at, refresh);
-        let likely = if self.display.edge() != 0 {
-            let sure = self.display.sure(at, refresh);
-            if sure > likely { sure } else { likely }
-        } else {
-            likely
-        };
+        let likely = self.edge_side(at, likely);
         let at_ns = if likely > own + refresh / 2 {
             self.display.request(schedule.at_ns, likely, refresh)
         } else {
@@ -1320,6 +1315,28 @@ impl PresentPacer {
         }
         let after = self.display.show(0, busy_ns, self.refresh_ns);
         if own > after { own } else { after }
+    }
+
+    /// The refresh a frame at `t` is handed, after one most likely shown at `busy_ns`.
+    ///
+    /// Its likely refresh ([`Self::likely_show`]), or where the latency
+    /// varies the one it is sure of ([`Self::edge_side`]): a newer frame
+    /// is judged on the refresh it will be handed, as this one is.
+    const fn planned(&self, t: u64, busy_ns: u64) -> u64 {
+        self.edge_side(t, self.likely_show(t, busy_ns))
+    }
+
+    /// `likely`, or the later refresh a frame at `t` is sure of where the latency varies.
+    ///
+    /// A frame the variance leaves one of two refreshes would make the
+    /// sooner now and then at its own time, and the frame after it find its
+    /// refresh taken: it is handed the later.
+    const fn edge_side(&self, t: u64, likely: u64) -> u64 {
+        if self.display.edge() == 0 {
+            return likely;
+        }
+        let sure = self.display.sure(t, self.refresh_ns);
+        if sure > likely { sure } else { likely }
     }
 
     const fn busy_ns(&self) -> u64 {
