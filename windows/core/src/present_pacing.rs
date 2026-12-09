@@ -366,6 +366,8 @@ pub struct PresentPacer {
     /// It goes to the display at once, as where it lands tells a queue from
     /// a slow display.
     probe: bool,
+    /// Events for the presenter's log ([`Self::take_events`]): queue tests, their results, the latency's moves.
+    events: Vec<String>,
 }
 
 /// A committed frame the pacer follows until the display shows it.
@@ -840,6 +842,19 @@ impl PresentPacer {
             tested_took_ns: 0,
             since_test: PROBE_FRAMES + 1,
             probe: false,
+            events: Vec::new(),
+        }
+    }
+
+    /// The events since the last call, oldest first, for the presenter's log.
+    pub fn take_events(&mut self) -> Vec<String> {
+        core::mem::take(&mut self.events)
+    }
+
+    /// Note an event for the log; past 256 waiting, the newest are lost.
+    fn note(&mut self, event: String) {
+        if self.events.len() < 256 {
+            self.events.push(event);
         }
     }
 
@@ -878,6 +893,18 @@ impl PresentPacer {
         // refresh; the next is then no longer under test.
         let mut test = self.queue_test(frames.frame(0).1);
         if test && frames.count() > 1 {
+            let (seq, _) = frames.frame(0);
+            self.note(format!(
+                "test #{seq}: drop for a queue; late_run {} queued_run {} retest_run {} futile {} tested {} latency {}..{} edge {}",
+                self.late_run,
+                self.queued_run,
+                self.retest_run(),
+                self.futile,
+                self.tested,
+                self.display.floor(refresh_ns),
+                self.display.upper(),
+                self.display.edge(),
+            ));
             frames.drop_frame(0, Dropped::Superseded);
             self.late_run = 0;
             if self.tested {
@@ -1049,6 +1076,7 @@ impl PresentPacer {
         }
         let refresh = self.refresh_ns;
         let request_ns = frame.request_ns.max(ready_ns);
+        let (latency_before, edge_before) = (self.display.latency_ns, self.display.edge());
         self.display.learn(
             request_ns,
             frame.exact,
@@ -1057,6 +1085,18 @@ impl PresentPacer {
             shown_ns,
             refresh,
         );
+        if self.display.latency_ns != latency_before || self.display.edge() != edge_before {
+            self.note(format!(
+                "latency #{}: {}..{} (was upper {} edge {}), edge {}",
+                watch.seq,
+                self.display.floor(refresh),
+                self.display.upper(),
+                latency_before,
+                edge_before,
+                self.display.edge(),
+            ));
+        }
+        let late_before = self.late_run;
         // Shown late, the refresh after the frame ahead: that frame, not the
         // latency, may have held it. On a fixed display a frame whose time
         // falls just past a refresh is shown as late on its own, so there it
@@ -1103,11 +1143,34 @@ impl PresentPacer {
             };
             shown_ns >= alone + refresh / 2
         };
+        let queued_before = self.queued_run;
         self.queued_run = if queued {
             self.queued_run.saturating_add(1)
         } else {
             0
         };
+        if self.late_run == 1 && late_before == 0 || self.late_run == 0 && late_before >= 4 {
+            self.note(format!(
+                "late #{}: run {} -> {}, took {} queued_run {}",
+                watch.seq, late_before, self.late_run, took_own, self.queued_run
+            ));
+        }
+        if self.queued_run == 1 && queued_before == 0
+            || self.queued_run == 0 && queued_before >= 4
+            || self.queued_run != 0 && self.queued_run % 120 == 0
+        {
+            self.note(format!(
+                "queued #{}: run {} -> {}, took {} (soonest {}), retest_run {} tested {} futile {}",
+                watch.seq,
+                queued_before,
+                self.queued_run,
+                took_own,
+                self.soonest_took_ns,
+                self.retest_run(),
+                self.tested,
+                self.futile
+            ));
+        }
         // A drop that brought the frames right after it a refresh sooner
         // emptied a refresh of a queue, which may be deeper: the next is
         // tested for. (Later frames come sooner for other reasons too.)
@@ -1129,6 +1192,15 @@ impl PresentPacer {
             self.display.edge_ns,
             self.display.edge_flips,
         );
+        if self.since_test == PROBE_FRAMES || emptied && self.since_test <= PROBE_FRAMES {
+            self.note(format!(
+                "test result #{}: {} (took {} vs {} before the drop)",
+                watch.seq,
+                if emptied { "emptied a refresh" } else { "no queue" },
+                took_own,
+                self.tested_took_ns
+            ));
+        }
         if shown_ns <= request_ns + refresh / 8 || emptied {
             self.tested = false;
             self.futile = 0;

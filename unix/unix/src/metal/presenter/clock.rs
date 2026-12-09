@@ -312,6 +312,9 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
             refresh,
             adaptive,
         );
+        for event in clock.pacer().take_events() {
+            eprintln!("[pacer {:.3}] {event}", now_ns as f64 / 1e9);
+        }
         match next {
             Next::Present(present) => break present,
             Next::Idle => return true,
