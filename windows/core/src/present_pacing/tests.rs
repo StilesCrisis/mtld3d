@@ -331,6 +331,93 @@ fn a_clock_a_whole_fraction_of_the_display_rate_shows_each_frame_as_long() {
     }
 }
 
+/// A clock on a `ProMotion` panel at phase `phase` eighths of a tick.
+///
+/// The compositor takes `latency_ns`, and up to `jitter_ns` more for
+/// `permille` thousandths of the frames.
+fn on_promotion(
+    clock: ClockPeriod,
+    phase: u64,
+    latency_ns: u64,
+    jitter_ns: u64,
+    permille: u32,
+) -> Scenario {
+    Scenario {
+        display: Display::ProMotion {
+            phase_ns: sim::PROMOTION_TICK_NS * phase / 8,
+        },
+        latency_ns,
+        latency_jitter_ns: jitter_ns,
+        latency_jitter_permille: permille,
+        frames: 1200,
+        ..at_rate(clock, ClockPeriod::from_hz(120, 1).expect("a rate"), 0, 0)
+    }
+}
+
+/// The rates a `ProMotion` panel shows games at: 60 Hz, a cabinet's 59.94, TDJ's 119.982 and 120.
+fn promotion_clocks() -> Vec<ClockPeriod> {
+    vec![
+        ClockPeriod::from_hz(60, 1).expect("a rate"),
+        ClockPeriod::from_hz(60_000, 1001).expect("a rate"),
+        ClockPeriod::from_ns(CLOCK_120_NS, 1).expect("a period"),
+        ClockPeriod::from_hz(120, 1).expect("a rate"),
+    ]
+}
+
+/// Gaps between frames shown after the first `settle` more than 2 ms off the clock's period.
+fn uneven_gaps(scenario: &Scenario, settle: usize) -> usize {
+    let run = sim::run(scenario);
+    let shown: Vec<(u64, u64)> = run
+        .frames
+        .iter()
+        .skip(settle)
+        .filter_map(|f| f.shown_ns().map(|s| (f.ideal_ns(), s)))
+        .collect();
+    shown
+        .windows(2)
+        .filter(|w| {
+            let gap = w[1].1 - w[0].1;
+            let period = w[1].0 - w[0].0;
+            gap.abs_diff(period) > 2_000_000
+        })
+        .count()
+}
+
+/// On a `ProMotion` panel frames come evenly, whatever the compositor's latency and its spread.
+///
+/// A frame a hair late for a tick is shown on the next, and the frames after
+/// it follow: a model of whole refreshes reads that off its grid, and frames
+/// come 12.5 and 20.8 ms apart in turn at 60 Hz. Each frame is handed a time
+/// inside its tick instead, and the drift of a clock not a whole number of
+/// ticks long (59.94 Hz) carries it across a tick only a few times.
+#[test]
+fn on_a_promotion_panel_frames_come_evenly() {
+    let settle = 480;
+    for clock in promotion_clocks() {
+        for phase in 0..8 {
+            for (latency, jitter, permille) in [
+                (50_000, 0, 0),
+                (300_000, 1_200_000, 500),
+                (1_000_000, 2_500_000, 200),
+            ] {
+                let scenario = on_promotion(clock, phase, latency, jitter, permille);
+                assert_paced(&scenario);
+                // The drift across the run's ticks, a gap a tick out for each, and two for learning.
+                let ticks = clock.whole_ns().div_ceil(sim::PROMOTION_TICK_NS);
+                let drift = (ticks * sim::PROMOTION_TICK_NS).abs_diff(clock.whole_ns())
+                    * u64::from(scenario.frames - u32::try_from(settle).expect("small"));
+                let allowed = usize::try_from(drift / sim::PROMOTION_TICK_NS).expect("small") + 3;
+                let uneven = uneven_gaps(&scenario, settle);
+                assert!(
+                    uneven <= allowed,
+                    "{uneven} uneven gaps, {allowed} allowed\n{}",
+                    scenario.summary()
+                );
+            }
+        }
+    }
+}
+
 /// Clocks and displays of rates a hair apart, a whole multiple apart, and neither.
 fn odd_pairs() -> Vec<(ClockPeriod, ClockPeriod)> {
     let hz = |n, d| ClockPeriod::from_hz(n, d).expect("a rate");

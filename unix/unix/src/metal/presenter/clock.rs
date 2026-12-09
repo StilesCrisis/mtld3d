@@ -312,8 +312,13 @@ pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
             refresh,
             adaptive,
         );
-        for event in clock.pacer().take_events() {
-            eprintln!("[pacer {:.3}] {event}", now_ns as f64 / 1e9);
+        let events = clock.pacer().take_events();
+        for event in events {
+            eprintln!(
+                "[pacer {}.{:03}] {event}",
+                now_ns / 1_000_000_000,
+                now_ns / 1_000_000 % 1000
+            );
         }
         match next {
             Next::Present(present) => break present,

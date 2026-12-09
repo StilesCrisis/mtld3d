@@ -155,6 +155,28 @@ const MAX_RETEST_DOUBLINGS: u32 = 5;
 /// No latency seen yet.
 const NO_LATENCY: u64 = u64::MAX;
 
+/// A `ProMotion` panel's tick: its refreshes fall on a 240 Hz clock, two ticks apart at least.
+///
+/// Apple lists `ProMotion`'s frame intervals as 8, 12, 16, 20, 25 and 33 ms
+/// (120, 80, 60, 48, 40 and 30 Hz): whole ticks of 4.17 ms. A frame a hair
+/// late for a refresh is shown a tick later, not a refresh later, and the
+/// panel's refreshes after it follow from there: every gap between frames a
+/// `MacBook Pro`'s panel was seen to show is a whole number of ticks.
+const PROMOTION_TICK_NS: u64 = 4_166_667;
+
+/// The grid an adaptive display of fastest refresh `refresh_ns` may show frames on.
+///
+/// A `ProMotion` panel's tick, where its fastest refresh is two of them (to a
+/// percent); any other adaptive display's refresh: it has no finer grid, and
+/// one that starts a refresh for each frame is found to have none at all.
+const fn adaptive_grid(refresh_ns: u64) -> u64 {
+    if refresh_ns.abs_diff(2 * PROMOTION_TICK_NS) <= 2 * PROMOTION_TICK_NS / 100 {
+        refresh_ns / 2
+    } else {
+        refresh_ns
+    }
+}
+
 /// The most headroom a clock of `period_ns` queueing `queue_frames` frames takes.
 #[must_use]
 pub const fn cap_ns(period_ns: u64, queue_frames: u32) -> u64 {
@@ -366,7 +388,7 @@ pub struct PresentPacer {
     /// It goes to the display at once, as where it lands tells a queue from
     /// a slow display.
     probe: bool,
-    /// Events for the presenter's log ([`Self::take_events`]): queue tests, their results, the latency's moves.
+    /// Events for the presenter's log ([`Self::take_events`]): queue tests and the latency's moves.
     events: Vec<String>,
 }
 
@@ -419,6 +441,14 @@ struct Display {
     latency_ns: u64,
     /// The lower bound on the latency, this window and the last ([`FLOOR_WINDOW`]; 0: none).
     floor_ns: [u64; 2],
+    /// On a panel of ticks, the most a frame that missed a tick by under one needed (0: none).
+    ///
+    /// A tick is a fraction of the latency's spread: frames land on either
+    /// side of one as their clock drifts across it, and the upper bound is
+    /// kept past the most any needed. Kept until the display changes: a
+    /// latency that falls costs at most a tick, where one forgotten costs a
+    /// frame shown a tick early and the next a tick late.
+    most_ns: u64,
     /// Lower bounds seen this window.
     floor_seen: u32,
     /// The most a frame that missed a refresh close to the upper bound needed, in two windows.
@@ -435,6 +465,18 @@ struct Display {
     since_miss: u32,
     /// Frames seen off the grid of refreshes, counted up by two and down by one.
     off_grid: u32,
+    /// The grid frames are shown on (0: the refresh).
+    ///
+    /// A `ProMotion` panel's is its tick once seen ([`Self::tick_ns`]), half
+    /// its fastest refresh: a frame is shown on any tick at least a refresh
+    /// after the frame before.
+    grid_ns: u64,
+    /// The tick an adaptive display may turn out to show frames on ([`adaptive_grid`]; 0: none).
+    ///
+    /// Its grid once a frame is seen shown half a refresh off the grid of
+    /// refreshes: a panel held at its rate shows a late frame a refresh
+    /// later, a `ProMotion` panel a tick later.
+    tick_ns: u64,
 }
 
 impl Display {
@@ -442,6 +484,7 @@ impl Display {
         anchor_ns: 0,
         latency_ns: NO_LATENCY,
         floor_ns: [0; 2],
+        most_ns: 0,
         floor_seen: 0,
         edge_ns: [0; 2],
         edge_flips: [0; 2],
@@ -450,23 +493,35 @@ impl Display {
         misses: 0,
         since_miss: 0,
         off_grid: 0,
+        grid_ns: 0,
+        tick_ns: 0,
     };
+
+    /// The grid frames are shown on, for a display of fastest refresh `refresh_ns`.
+    const fn grid(&self, refresh_ns: u64) -> u64 {
+        if self.grid_ns == 0 {
+            refresh_ns
+        } else {
+            self.grid_ns
+        }
+    }
 
     /// Whether the display starts a refresh for each frame, not on a grid (free adaptive).
     const fn free(&self) -> bool {
         self.off_grid >= OFF_GRID_LIMIT
     }
 
-    /// The first refresh at or after `t`; `t` itself on a display with no grid.
+    /// The first point of the grid at or after `t`; `t` itself on a display with no grid.
     const fn grid_up(&self, t: u64, refresh_ns: u64) -> u64 {
         let anchor = self.anchor_ns;
-        if self.free() || anchor == 0 || refresh_ns == 0 {
+        let grid = self.grid(refresh_ns);
+        if self.free() || anchor == 0 || grid == 0 {
             return t;
         }
         if t >= anchor {
-            anchor + (t - anchor).div_ceil(refresh_ns) * refresh_ns
+            anchor + (t - anchor).div_ceil(grid) * grid
         } else {
-            anchor - (anchor - t) / refresh_ns * refresh_ns
+            anchor - (anchor - t) / grid * grid
         }
     }
 
@@ -492,6 +547,11 @@ impl Display {
         } else {
             self.latency_ns
         }
+    }
+
+    /// Whether the latency is seen to vary: by its edge, or on a panel of ticks by a tick missed.
+    const fn varies(&self) -> bool {
+        self.edge() != 0 || self.most_ns != 0
     }
 
     /// Forget how far the latency was seen to vary.
@@ -530,7 +590,7 @@ impl Display {
         } else if seen != 0 && seen < self.latency_ns {
             seen
         } else {
-            self.latency_ns.saturating_sub(refresh_ns)
+            self.latency_ns.saturating_sub(self.grid(refresh_ns))
         }
     }
 
@@ -538,13 +598,21 @@ impl Display {
     ///
     /// When it varies ([`Self::edge`]), a frame is sure of a refresh only
     /// a margin past the most a frame was seen to need: frames whose time
-    /// falls closer make it now and then and miss it now and then.
+    /// falls closer make it now and then and miss it now and then. On a
+    /// panel of ticks it is never under a margin past the most a frame that
+    /// missed a tick needed ([`Self::most_ns`]).
     const fn upper(&self) -> u64 {
         let edge = self.edge();
-        if edge != 0 && self.latency_ns != NO_LATENCY {
+        let upper = if edge != 0 && self.latency_ns != NO_LATENCY {
             edge + EDGE_MARGIN_NS
         } else {
             self.latency_ns
+        };
+        let most = self.most_ns + EDGE_MARGIN_NS;
+        if self.most_ns != 0 && upper != NO_LATENCY && most > upper {
+            most
+        } else {
+            upper
         }
     }
 
@@ -558,7 +626,7 @@ impl Display {
             return t.saturating_add(self.latency_ns);
         }
         self.grid_up(
-            t.saturating_add(self.floor(refresh_ns)) + slack(refresh_ns) + 1,
+            t.saturating_add(self.floor(refresh_ns)) + slack(self.grid(refresh_ns)) + 1,
             refresh_ns,
         )
     }
@@ -580,7 +648,10 @@ impl Display {
         if self.free() {
             return reached;
         }
-        self.grid_up(reached.saturating_sub(slack(refresh_ns)), refresh_ns)
+        self.grid_up(
+            reached.saturating_sub(slack(self.grid(refresh_ns))),
+            refresh_ns,
+        )
     }
 
     /// The refresh a frame at `t` is sure to make, after one shown at `busy_ns` (0: none waits).
@@ -592,10 +663,11 @@ impl Display {
         if busy_ns == 0 {
             return own;
         }
+        // The first point of the grid a refresh after the frame ahead.
         let after = if self.free() {
             busy_ns + refresh_ns
         } else {
-            self.grid_up(busy_ns + refresh_ns / 2, refresh_ns)
+            self.grid_up(busy_ns + refresh_ns - self.grid(refresh_ns) / 2, refresh_ns)
         };
         if own > after { own } else { after }
     }
@@ -611,19 +683,32 @@ impl Display {
         let mid = if self.free() {
             sure
         } else {
+            // On a panel of ticks the reports show only how near a tick a
+            // frame landed, never how little the latency can be: the frame is
+            // taken to reach the panel at once, no sooner than the tick before.
+            let floor = if self.grid_ns == 0 {
+                self.floor(refresh_ns)
+            } else {
+                0
+            };
             let sooner = shows_ns
-                .saturating_sub(refresh_ns)
-                .saturating_sub(self.floor(refresh_ns));
+                .saturating_sub(self.grid(refresh_ns))
+                .saturating_sub(floor);
             sooner + sure.saturating_sub(sooner) / 2
         };
         if mid > at_ns { mid } else { at_ns }
     }
 
     /// The last moment to commit a frame sure to make the refresh at `shows_ns`.
+    ///
+    /// On a panel of ticks an eighth of a tick sooner: the presenter's wake
+    /// from its wait is late by up to a few hundred microseconds, and a
+    /// frame committed that late is not sure of the tick.
     const fn deadline(&self, shows_ns: u64, refresh_ns: u64) -> u64 {
         shows_ns
             .saturating_sub(self.upper())
             .saturating_sub(commit_margin(refresh_ns))
+            .saturating_sub(self.grid_ns / 8)
     }
 
     /// Learn from a frame requested at `request_ns` and shown at `shown_ns`.
@@ -667,13 +752,15 @@ impl Display {
         // The report carries the display's jitter: the bounds are taken from
         // the refresh it marks, as a jittered report would push either bound
         // past the latency by the jitter.
+        let grid = self.grid(refresh_ns);
         let shown_ns = if self.free() {
             shown_ns
         } else {
-            self.grid_up(shown_ns.saturating_sub(refresh_ns / 2), refresh_ns)
+            self.grid_up(shown_ns.saturating_sub(grid / 2), refresh_ns)
         };
-        // The refresh before this frame's showed no newer frame: it was free.
-        let free_before = previous_ns != 0 && previous_ns + refresh_ns + refresh_ns / 2 <= shown_ns;
+        // The point of the grid before this frame's could have shown it: it
+        // was a refresh after the frame before.
+        let free_before = previous_ns != 0 && previous_ns + refresh_ns + grid / 2 <= shown_ns;
         let took = shown_ns.saturating_sub(request_ns);
         // A frame that made its refresh in no more than one that missed one
         // needed: the latency it took is not the latency that one did.
@@ -709,7 +796,7 @@ impl Display {
             {
                 self.forget_edge();
             }
-        } else if sure != 0 && free_before && !tested && shown_ns > sure + refresh_ns / 2 {
+        } else if sure != 0 && free_before && !tested && shown_ns > sure + grid / 2 {
             if self.since_miss > MISS_REPORTS {
                 self.misses = 0;
             }
@@ -717,10 +804,10 @@ impl Display {
             self.misses += 1;
             if self.misses >= MISSES_TO_GROW {
                 self.misses = 0;
-                self.latency_ns = self.latency_ns.saturating_add(refresh_ns / 4);
+                self.latency_ns = self.latency_ns.saturating_add(grid / 4);
                 self.forget_edge();
             }
-        } else if sure == 0 || shown_ns <= sure + refresh_ns / 2 {
+        } else if sure == 0 || shown_ns <= sure + grid / 2 {
             // A frame on the refresh the model made sure of ends a run of
             // misses. One shown later behind the frame before it, with no
             // free refresh between, says nothing of the latency: a run of
@@ -730,9 +817,7 @@ impl Display {
             self.misses = 0;
         }
         if exact && free_before && !self.free() {
-            let missed = shown_ns
-                .saturating_sub(refresh_ns)
-                .saturating_sub(request_ns);
+            let missed = shown_ns.saturating_sub(grid).saturating_sub(request_ns);
             // A miss within reach of the most a frame was seen to need (not
             // of the upper bound: a latency that varies is learned from misses
             // past that bound) shows how much it varies.
@@ -750,7 +835,7 @@ impl Display {
             // grown: neither says how much it varies. A growth forgets that
             // when the bound moves.
             if missed < needed + edge_limit(refresh_ns)
-                && took > refresh_ns
+                && took > grid
                 && missed + EDGE_TOLERANCE_NS >= self.latency_ns
             {
                 // A frame that missed its refresh needing as much as one that
@@ -759,6 +844,9 @@ impl Display {
                 if missed > self.edge_ns[0] {
                     self.edge_ns[0] = missed;
                 }
+            }
+            if self.grid_ns != 0 && missed < grid && missed > self.most_ns {
+                self.most_ns = missed;
             }
             if missed < self.latency_ns && missed > self.floor_ns[0] {
                 self.floor_ns[0] = missed;
@@ -771,19 +859,31 @@ impl Display {
         }
     }
 
-    /// Move the grid of refreshes to a refresh seen at `shown_ns`; count it off the grid if it is.
+    /// Move the grid to a refresh seen at `shown_ns`; count it off the grid if it is.
     const fn place(&mut self, shown_ns: u64, refresh_ns: u64) {
         let anchor = self.anchor_ns;
-        if anchor == 0 || refresh_ns == 0 {
+        let grid = self.grid(refresh_ns);
+        if anchor == 0 || grid == 0 {
             self.anchor_ns = shown_ns;
             return;
         }
         let on_grid = if shown_ns >= anchor {
-            anchor + (shown_ns - anchor + refresh_ns / 2) / refresh_ns * refresh_ns
+            anchor + (shown_ns - anchor + grid / 2) / grid * grid
         } else {
-            anchor - (anchor - shown_ns + refresh_ns / 2) / refresh_ns * refresh_ns
+            anchor - (anchor - shown_ns + grid / 2) / grid * grid
         };
-        if shown_ns.abs_diff(on_grid) > refresh_ns / 4 {
+        let off = shown_ns.abs_diff(on_grid);
+        if self.grid_ns == 0
+            && self.tick_ns != 0
+            && self.tick_ns < grid
+            && off.abs_diff(self.tick_ns) <= grid / 8
+        {
+            // A tick off the grid of refreshes: the panel shows frames on its ticks.
+            self.grid_ns = self.tick_ns;
+            self.anchor_ns = shown_ns;
+            return;
+        }
+        if off > grid / 4 {
             self.off_grid = if self.off_grid + 2 < 2 * OFF_GRID_LIMIT {
                 self.off_grid + 2
             } else {
@@ -936,7 +1036,11 @@ impl PresentPacer {
             i -= 1;
             let at = frames.frame(i).1.at_ns.max(soonest);
             let shows = self.display.show(at, likely_busy, refresh);
-            if next_soonest != u64::MAX && shows + refresh - refresh / 4 > next_soonest {
+            // (Within most of a point of the grid: on a panel of ticks the
+            // newer one is shown a tick later at the soonest only if this one
+            // is not, as the panel's refreshes come a refresh apart.)
+            let grid = self.display.grid(refresh);
+            if next_soonest != u64::MAX && shows + grid - grid / 4 > next_soonest {
                 frames.drop_frame(i, Dropped::Superseded);
                 continue;
             }
@@ -1000,7 +1104,12 @@ impl PresentPacer {
         // after it would find its refresh taken.
         let own = self.display.likely(at, refresh);
         let likely = self.edge_side(at, likely);
-        let at_ns = if likely > own + refresh / 2 {
+        // On a panel of ticks, where the latency varies a frame at its own
+        // time may make the tick before its planned one now and then, which
+        // shows it a tick early and the frame after it a tick late: it is
+        // handed a time inside its tick.
+        let ticked = self.display.grid_ns != 0 && self.display.varies();
+        let at_ns = if likely > own + self.display.grid(refresh) / 2 || ticked {
             self.display.request(schedule.at_ns, likely, refresh)
         } else {
             schedule.at_ns
@@ -1102,9 +1211,21 @@ impl PresentPacer {
         // falls just past a refresh is shown as late on its own, so there it
         // counts only if it was committed before the frame ahead was shown
         // (to the slack its report's jitter takes).
+        //
+        // On a panel of ticks frames are handed times well inside their tick,
+        // and one a tick later than planned keeps the frames after it a tick
+        // later (no two refreshes come sooner than a refresh apart): that
+        // costs a tick of latency, where catching up costs a frame. Only a
+        // frame shown a refresh later than planned counts.
+        let ticked = self.display.grid_ns != 0;
         let held = self.last_shown_ns != 0
-            && shown_ns >= request_ns + refresh / 4
-            && (self.adaptive || request_ns <= self.last_shown_ns + slack(refresh))
+            && if ticked {
+                frame.expect_ns != 0
+                    && shown_ns >= frame.expect_ns + refresh - self.display.grid_ns / 2
+            } else {
+                shown_ns >= request_ns + refresh / 4
+                    && (self.adaptive || request_ns <= self.last_shown_ns + slack(refresh))
+            }
             && shown_ns <= self.last_shown_ns + refresh + refresh / 2;
         self.last_shown_ns = shown_ns;
         if held {
@@ -1141,7 +1262,9 @@ impl PresentPacer {
                 self.display
                     .grid_up(alone.saturating_sub(slack(refresh)), refresh)
             };
-            shown_ns >= alone + refresh / 2
+            // Half a refresh past it on a fixed display; on a ProMotion
+            // panel, more than the tick a frame a hair late is shown after.
+            shown_ns >= alone + refresh - self.display.grid(refresh) / 2
         };
         let queued_before = self.queued_run;
         self.queued_run = if queued {
@@ -1157,7 +1280,7 @@ impl PresentPacer {
         }
         if self.queued_run == 1 && queued_before == 0
             || self.queued_run == 0 && queued_before >= 4
-            || self.queued_run != 0 && self.queued_run % 120 == 0
+            || self.queued_run != 0 && self.queued_run.is_multiple_of(120)
         {
             self.note(format!(
                 "queued #{}: run {} -> {}, took {} (soonest {}), retest_run {} tested {} futile {}",
@@ -1196,7 +1319,11 @@ impl PresentPacer {
             self.note(format!(
                 "test result #{}: {} (took {} vs {} before the drop)",
                 watch.seq,
-                if emptied { "emptied a refresh" } else { "no queue" },
+                if emptied {
+                    "emptied a refresh"
+                } else {
+                    "no queue"
+                },
                 took_own,
                 self.tested_took_ns
             ));
@@ -1242,7 +1369,9 @@ impl PresentPacer {
             self.display.free(),
             self.len
         ) + &format!(
-            " late {} tested {} queued {} futile {} took {} edge {:?} {:?}",
+            " grid {} most {} late {} tested {} queued {} futile {} took {} edge {:?} {:?}",
+            self.display.grid_ns,
+            self.display.most_ns,
             self.late_run,
             self.tested,
             self.queued_run,
@@ -1407,7 +1536,7 @@ impl PresentPacer {
     /// sooner now and then at its own time, and the frame after it find its
     /// refresh taken: it is handed the later.
     const fn edge_side(&self, t: u64, likely: u64) -> u64 {
-        if self.display.edge() == 0 {
+        if !self.display.varies() {
             return likely;
         }
         let sure = self.display.sure(t, self.refresh_ns);
@@ -1442,6 +1571,9 @@ impl PresentPacer {
         self.since_test = PROBE_FRAMES + 1;
         self.probe = false;
         self.display = Display::UNKNOWN;
+        if adaptive {
+            self.display.tick_ns = adaptive_grid(refresh_ns);
+        }
         self.last_shown_ns = 0;
         for k in 0..self.len {
             self.followed[(self.head + k) % FOLLOWED].expect_ns = 0;

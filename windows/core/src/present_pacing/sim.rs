@@ -37,8 +37,13 @@
 //!   each land up to a jitter off the grid. A free adaptive panel starts a
 //!   refresh for a frame at once, no sooner than its shortest interval after
 //!   the last refresh; with no frame for its longest interval it repeats the
-//!   last one, which starts the shortest interval again. The presenter is
-//!   told the fixed period, or the free panel's shortest interval.
+//!   last one, which starts the shortest interval again. A `ProMotion` panel
+//!   refreshes on the ticks of a 240 Hz clock, two or more ticks apart: a
+//!   frame is shown on the first tick at or after it reaches the panel and
+//!   two ticks after the last refresh, so a frame a hair late for a tick is
+//!   shown a tick later, and its compositor takes up to 2.5 ms more for some
+//!   frames. The presenter is told the fixed period, the free panel's
+//!   shortest interval, or the `ProMotion` panel's (two ticks).
 //! * **Presented handler.** It runs half a millisecond after the refresh,
 //!   and reports the refresh's time give or take a jitter, or 0 for a
 //!   drawable never shown, which takes no refresh.
@@ -116,6 +121,24 @@ pub enum Display {
     },
     /// An adaptive panel free to start a refresh between `min_ns` and `max_ns` after the last.
     Free { min_ns: u64, max_ns: u64 },
+    /// A `ProMotion` panel: refreshes on ticks of a 240 Hz clock, at least two ticks apart.
+    ///
+    /// A frame is shown on the first tick at or after it reaches the panel,
+    /// two or more after the last refresh: one a hair late for a tick waits
+    /// for the next, so the panel's refreshes move a tick, half its fastest
+    /// refresh, and the ones after follow from there.
+    ProMotion { phase_ns: u64 },
+}
+
+/// Wraps a `ProMotion` panel's frames may take while the pacer learns how late frames come.
+const PROMOTION_LEARNING_WRAPS: u64 = 2;
+
+/// A `ProMotion` panel's tick, to the nanosecond.
+pub const PROMOTION_TICK_NS: u64 = 4_166_667;
+
+/// A `ProMotion` panel's tick: 240 Hz.
+fn promotion_tick() -> ClockPeriod {
+    ClockPeriod::from_hz(240, 1).expect("a rate")
 }
 
 /// Something that throws the game, the GPU, the presenter or the display off its steady pace.
@@ -388,9 +411,8 @@ impl Scenario {
                     jitter_ns: rng.range(10_000, 100_000),
                 }
             }
-            8 => Display::Free {
-                min_ns: 8_333_333,
-                max_ns: 41_666_666,
+            8 => Display::ProMotion {
+                phase_ns: rng.range(0, PROMOTION_TICK_NS),
             },
             _ => Display::Free {
                 min_ns: 6_944_444,
@@ -413,6 +435,11 @@ impl Scenario {
             disturbances: Vec::new(),
             work_ns: Vec::new(),
         };
+        // A ProMotion panel's compositor is seen to take up to 2.5 ms more for some frames.
+        if let Display::ProMotion { .. } = display {
+            scenario.latency_jitter_ns = rng.range(0, 2_500_000);
+            scenario.latency_jitter_permille = u32::try_from(rng.range(0, 500)).expect("small");
+        }
         if disturbed && frames > WARMUP + 2 * K {
             let count = rng.range(1, 2 + u64::from(frames) / 600);
             for _ in 0..count {
@@ -463,6 +490,7 @@ impl Scenario {
             Display::Fixed { period, .. } => format!("fixed {}", rate_label(period)),
             Display::Held { period, .. } => format!("held {}", rate_label(period)),
             Display::Free { min_ns, .. } => format!("free from {} us", min_ns / 1000),
+            Display::ProMotion { .. } => "ProMotion".to_owned(),
         };
         format!(
             "{} on {display}{}",
@@ -493,6 +521,7 @@ impl Scenario {
             Display::Free { min_ns, max_ns } => {
                 format!("adaptive free {min_ns}..{max_ns} ns")
             }
+            Display::ProMotion { phase_ns } => format!("ProMotion phase {phase_ns} ns"),
         };
         format!(
             "seed {:#x}: clock {} on {display}, queue {}, latency {} us, {} frames, cpu {} \
@@ -571,10 +600,11 @@ impl Screen {
         match self.display {
             Display::Fixed { period, .. } | Display::Held { period, .. } => period.whole_ns(),
             Display::Free { min_ns, .. } => min_ns,
+            Display::ProMotion { .. } => 2 * PROMOTION_TICK_NS,
         }
     }
 
-    /// When refresh `m` of a fixed or held display falls.
+    /// When refresh `m` of a fixed or held display falls (a `ProMotion` panel's tick `m`).
     fn refresh_time(&self, m: u64) -> u64 {
         match self.display {
             Display::Fixed { period, phase_ns } => period.tick(DISPLAY_START_NS + phase_ns, m),
@@ -585,6 +615,9 @@ impl Screen {
             } => {
                 period.tick(DISPLAY_START_NS + phase_ns, m) - jitter_ns
                     + uniform(self.seed, HELD, m, 0, 2 * jitter_ns)
+            }
+            Display::ProMotion { phase_ns } => {
+                promotion_tick().tick(DISPLAY_START_NS + phase_ns, m)
             }
             Display::Free { .. } => unreachable!("a free panel has no grid"),
         }
@@ -599,6 +632,7 @@ impl Screen {
                 phase_ns,
                 jitter_ns,
             } => (period, DISPLAY_START_NS + phase_ns, jitter_ns),
+            Display::ProMotion { phase_ns } => (promotion_tick(), DISPLAY_START_NS + phase_ns, 0),
             Display::Free { .. } => unreachable!("a free panel has no grid"),
         };
         let mut m = period
@@ -626,7 +660,14 @@ impl Screen {
         } else {
             let (mut m, _) = self.first_at(earliest);
             if let Some((last, _)) = self.last {
-                m = m.max(last + 1);
+                // A ProMotion panel's refreshes are two ticks apart at the least.
+                m = m.max(
+                    last + if matches!(self.display, Display::ProMotion { .. }) {
+                        2
+                    } else {
+                        1
+                    },
+                );
             }
             (m, self.refresh_time(m))
         };
@@ -657,6 +698,7 @@ impl Screen {
                 phase_ns,
                 jitter_ns,
             } => (period, phase_ns, placed.max(2 * jitter_ns)),
+            Display::ProMotion { phase_ns } => (promotion_tick(), phase_ns, placed),
             Display::Free { .. } => return false,
         };
         let t = frame.ideal_ns() + latency_ns;
@@ -675,6 +717,7 @@ impl Screen {
                 period, jitter_ns, ..
             } => period.whole_ns() + 1 + 2 * jitter_ns,
             Display::Free { min_ns, .. } => min_ns,
+            Display::ProMotion { .. } => 2 * PROMOTION_TICK_NS + 1,
         }
     }
 }
@@ -1064,9 +1107,10 @@ pub fn run(scenario: &Scenario) -> Run {
 }
 
 /// The period ratio `(num, den)` of the display's rate, or `None` for a free panel.
-const fn display_period(display: Display) -> Option<ClockPeriod> {
+fn display_period(display: Display) -> Option<ClockPeriod> {
     match display {
         Display::Fixed { period, .. } | Display::Held { period, .. } => Some(period),
+        Display::ProMotion { .. } => ClockPeriod::from_hz(120, 1),
         Display::Free { .. } => None,
     }
 }
@@ -1191,12 +1235,17 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
             Fate::Shown { at_ns, .. } => {
                 // A free adaptive panel keeps up to a quarter refresh of a
                 // late frame's delay rather than drop a frame for it.
-                let allowed = if matches!(scenario.display, Display::Free { .. }) {
-                    screen.refresh_ns() / 4
-                } else {
-                    0
+                // A ProMotion panel shows a frame that reaches it sooner than
+                // the most latency a tick sooner, which the pacer cannot hold
+                // off; and once a frame is a tick late the frames after it
+                // stay a tick late, as no refresh comes sooner than two ticks
+                // after the last, and only a dropped frame catches up.
+                let (early, allowed) = match scenario.display {
+                    Display::Free { .. } => (0, screen.refresh_ns() / 4),
+                    Display::ProMotion { .. } => (PROMOTION_TICK_NS, PROMOTION_TICK_NS),
+                    _ => (0, 0),
                 };
-                if at_ns < slot || at_ns > slot + allowed {
+                if at_ns + early < slot || at_ns > slot + allowed {
                     let late = at_ns.saturating_sub(slot);
                     let back = frames[n..]
                         .iter()
@@ -1230,9 +1279,22 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
         }
     }
     // Cadence: at a whole multiple of the clock's rate, each steady frame lasts the period.
+    // (A ProMotion panel's refreshes are counted in its ticks.)
+    let display_period = if matches!(scenario.display, Display::ProMotion { .. }) {
+        Some(promotion_tick())
+    } else {
+        display_period
+    };
     if let Some(display) = display_period {
         if let Some(m) = cadence(scenario.clock, display) {
-            let allowed = drift_wraps(scenario.clock, display, m, scenario.frames);
+            // A ProMotion panel's frames wrap a tick a time more until the
+            // pacer has seen the most latency frames take.
+            let allowed = drift_wraps(scenario.clock, display, m, scenario.frames)
+                + if matches!(scenario.display, Display::ProMotion { .. }) {
+                    PROMOTION_LEARNING_WRAPS
+                } else {
+                    0
+                };
             let mut wraps = 0;
             for n in 1..frames.len() {
                 if !steady(frames, n) {
