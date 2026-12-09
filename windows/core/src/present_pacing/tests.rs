@@ -341,10 +341,12 @@ fn on_promotion(
     latency_ns: u64,
     jitter_ns: u64,
     permille: u32,
+    told_ticks: u64,
 ) -> Scenario {
     Scenario {
         display: Display::ProMotion {
             phase_ns: sim::PROMOTION_TICK_NS * phase / 8,
+            told_ticks,
         },
         latency_ns,
         latency_jitter_ns: jitter_ns,
@@ -393,14 +395,26 @@ fn uneven_gaps(scenario: &Scenario, settle: usize) -> usize {
 #[test]
 fn on_a_promotion_panel_frames_come_evenly() {
     let settle = 480;
+    // Told the panel's fastest refresh (two ticks), or a 60 Hz game's display
+    // mode (four), as a host that names the game's mode does.
+    let told = |clock: ClockPeriod| {
+        if clock.whole_ns() > 3 * sim::PROMOTION_TICK_NS {
+            vec![2, 4]
+        } else {
+            vec![2]
+        }
+    };
     for clock in promotion_clocks() {
-        for phase in 0..8 {
+        for (told_ticks, phase) in told(clock)
+            .into_iter()
+            .flat_map(|told| (0..8).map(move |phase| (told, phase)))
+        {
             for (latency, jitter, permille) in [
                 (50_000, 0, 0),
                 (300_000, 1_200_000, 500),
                 (1_000_000, 2_500_000, 200),
             ] {
-                let scenario = on_promotion(clock, phase, latency, jitter, permille);
+                let scenario = on_promotion(clock, phase, latency, jitter, permille, told_ticks);
                 assert_paced(&scenario);
                 // The drift across the run's ticks, a gap a tick out for each, and two for learning.
                 let ticks = clock.whole_ns().div_ceil(sim::PROMOTION_TICK_NS);

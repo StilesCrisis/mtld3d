@@ -166,12 +166,30 @@ const PROMOTION_TICK_NS: u64 = 4_166_667;
 
 /// The grid an adaptive display of fastest refresh `refresh_ns` may show frames on.
 ///
-/// A `ProMotion` panel's tick, where its fastest refresh is two of them (to a
-/// percent); any other adaptive display's refresh: it has no finer grid, and
-/// one that starts a refresh for each frame is found to have none at all.
+/// A `ProMotion` panel's tick, where the refresh is a whole number of them,
+/// two or more (to a percent): its fastest refresh is two, and a host may name
+/// a display mode's rate instead (60 Hz, four). Any other adaptive display's
+/// refresh: it has no finer grid, and one that starts a refresh for each frame
+/// is found to have none at all.
 const fn adaptive_grid(refresh_ns: u64) -> u64 {
-    if refresh_ns.abs_diff(2 * PROMOTION_TICK_NS) <= 2 * PROMOTION_TICK_NS / 100 {
-        refresh_ns / 2
+    let ticks = (refresh_ns + PROMOTION_TICK_NS / 2) / PROMOTION_TICK_NS;
+    if ticks >= 2 && refresh_ns.abs_diff(ticks * PROMOTION_TICK_NS) <= refresh_ns / 100 {
+        refresh_ns / ticks
+    } else {
+        refresh_ns
+    }
+}
+
+/// The fastest refresh of an adaptive display told a refresh of `refresh_ns`.
+///
+/// A `ProMotion` panel's is two ticks whatever rate a host names (a 60 Hz
+/// display mode is four): a frame a tick late is shown a tick later, not a
+/// named refresh later, and a frame half that refresh after the last can be
+/// shown. Any other display's is the refresh it is told.
+const fn fastest_refresh(refresh_ns: u64, adaptive: bool) -> u64 {
+    let tick = adaptive_grid(refresh_ns);
+    if adaptive && tick < refresh_ns {
+        2 * tick
     } else {
         refresh_ns
     }
@@ -474,8 +492,9 @@ struct Display {
     /// The tick an adaptive display may turn out to show frames on ([`adaptive_grid`]; 0: none).
     ///
     /// Its grid once a frame is seen shown half a refresh off the grid of
-    /// refreshes: a panel held at its rate shows a late frame a refresh
-    /// later, a `ProMotion` panel a tick later.
+    /// refreshes, or an odd number of ticks after the frame before: a panel
+    /// held at its rate shows a late frame a refresh later, a `ProMotion`
+    /// panel a tick later.
     tick_ns: u64,
 }
 
@@ -736,7 +755,7 @@ impl Display {
         } else {
             self.sure(request_ns, refresh_ns)
         };
-        self.place(shown_ns, refresh_ns);
+        self.place(previous_ns, shown_ns, refresh_ns);
         self.since_miss = self.since_miss.saturating_add(1);
         // Misses that show the latency varies count within two windows of
         // frames; once enough have, what they showed is kept until the
@@ -860,9 +879,25 @@ impl Display {
     }
 
     /// Move the grid to a refresh seen at `shown_ns`; count it off the grid if it is.
-    const fn place(&mut self, shown_ns: u64, refresh_ns: u64) {
+    const fn place(&mut self, previous_ns: u64, shown_ns: u64, refresh_ns: u64) {
         let anchor = self.anchor_ns;
         let grid = self.grid(refresh_ns);
+        // Two frames shown an odd number of ticks apart: the panel shows frames
+        // on its ticks. Every gap of a panel held at its rate is whole refreshes,
+        // and frames alternating a tick either side of the grid of refreshes (3
+        // and 5 ticks apart) leave no single frame a tick off the anchor, which
+        // moves half way to each.
+        if self.grid_ns == 0
+            && self.tick_ns != 0
+            && self.tick_ns < grid
+            && previous_ns != 0
+            && shown_ns > previous_ns
+            && ((shown_ns - previous_ns) % grid).abs_diff(self.tick_ns) <= grid / 16
+        {
+            self.grid_ns = self.tick_ns;
+            self.anchor_ns = shown_ns;
+            return;
+        }
         if anchor == 0 || grid == 0 {
             self.anchor_ns = shown_ns;
             return;
@@ -972,6 +1007,7 @@ impl PresentPacer {
         refresh_ns: u64,
         adaptive: bool,
     ) -> Next {
+        let refresh_ns = fastest_refresh(refresh_ns, adaptive);
         self.set_refresh(refresh_ns, adaptive);
         // A frame no clock timed (one queued before a `Reset` took the device
         // to the clock) gives way to any newer one.

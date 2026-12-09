@@ -43,7 +43,8 @@
 //!   two ticks after the last refresh, so a frame a hair late for a tick is
 //!   shown a tick later, and its compositor takes up to 2.5 ms more for some
 //!   frames. The presenter is told the fixed period, the free panel's
-//!   shortest interval, or the `ProMotion` panel's (two ticks).
+//!   shortest interval, or for the `ProMotion` panel its own (two ticks) or
+//!   a display mode's rate the host named (four ticks: 60 Hz).
 //! * **Presented handler.** It runs half a millisecond after the refresh,
 //!   and reports the refresh's time give or take a jitter, or 0 for a
 //!   drawable never shown, which takes no refresh.
@@ -126,8 +127,10 @@ pub enum Display {
     /// A frame is shown on the first tick at or after it reaches the panel,
     /// two or more after the last refresh: one a hair late for a tick waits
     /// for the next, so the panel's refreshes move a tick, half its fastest
-    /// refresh, and the ones after follow from there.
-    ProMotion { phase_ns: u64 },
+    /// refresh, and the ones after follow from there. The presenter is told
+    /// a refresh of `told_ticks` ticks: 2, the panel's fastest, or the rate
+    /// of a display mode the host named (4 for 60 Hz).
+    ProMotion { phase_ns: u64, told_ticks: u64 },
 }
 
 /// Wraps a `ProMotion` panel's frames may take while the pacer learns how late frames come.
@@ -413,6 +416,12 @@ impl Scenario {
             }
             8 => Display::ProMotion {
                 phase_ns: rng.range(0, PROMOTION_TICK_NS),
+                // A host names the game's rate: four ticks for a game of 60 Hz or less.
+                told_ticks: if clock.whole_ns() > 3 * PROMOTION_TICK_NS && rng.range(0, 2) == 0 {
+                    4
+                } else {
+                    2
+                },
             },
             _ => Display::Free {
                 min_ns: 6_944_444,
@@ -521,7 +530,10 @@ impl Scenario {
             Display::Free { min_ns, max_ns } => {
                 format!("adaptive free {min_ns}..{max_ns} ns")
             }
-            Display::ProMotion { phase_ns } => format!("ProMotion phase {phase_ns} ns"),
+            Display::ProMotion {
+                phase_ns,
+                told_ticks,
+            } => format!("ProMotion phase {phase_ns} ns, told {told_ticks} ticks"),
         };
         format!(
             "seed {:#x}: clock {} on {display}, queue {}, latency {} us, {} frames, cpu {} \
@@ -600,7 +612,7 @@ impl Screen {
         match self.display {
             Display::Fixed { period, .. } | Display::Held { period, .. } => period.whole_ns(),
             Display::Free { min_ns, .. } => min_ns,
-            Display::ProMotion { .. } => 2 * PROMOTION_TICK_NS,
+            Display::ProMotion { told_ticks, .. } => told_ticks * PROMOTION_TICK_NS,
         }
     }
 
@@ -616,7 +628,7 @@ impl Screen {
                 period.tick(DISPLAY_START_NS + phase_ns, m) - jitter_ns
                     + uniform(self.seed, HELD, m, 0, 2 * jitter_ns)
             }
-            Display::ProMotion { phase_ns } => {
+            Display::ProMotion { phase_ns, .. } => {
                 promotion_tick().tick(DISPLAY_START_NS + phase_ns, m)
             }
             Display::Free { .. } => unreachable!("a free panel has no grid"),
@@ -632,7 +644,9 @@ impl Screen {
                 phase_ns,
                 jitter_ns,
             } => (period, DISPLAY_START_NS + phase_ns, jitter_ns),
-            Display::ProMotion { phase_ns } => (promotion_tick(), DISPLAY_START_NS + phase_ns, 0),
+            Display::ProMotion { phase_ns, .. } => {
+                (promotion_tick(), DISPLAY_START_NS + phase_ns, 0)
+            }
             Display::Free { .. } => unreachable!("a free panel has no grid"),
         };
         let mut m = period
@@ -698,7 +712,7 @@ impl Screen {
                 phase_ns,
                 jitter_ns,
             } => (period, phase_ns, placed.max(2 * jitter_ns)),
-            Display::ProMotion { phase_ns } => (promotion_tick(), phase_ns, placed),
+            Display::ProMotion { phase_ns, .. } => (promotion_tick(), phase_ns, placed),
             Display::Free { .. } => return false,
         };
         let t = frame.ideal_ns() + latency_ns;
