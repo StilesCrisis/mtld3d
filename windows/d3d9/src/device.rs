@@ -17486,6 +17486,6 @@ pub fn resolve_layer_pacing(
         refresh_hz,
         cfg.present_max_fps,
         requested_mode_rate(pp),
-        cfg.present_clock_micro_hz,
+        mtld3d_core::native_host::host_clock_micro_hz().unwrap_or(cfg.present_clock_micro_hz),
     )
 }

@@ -170,6 +170,15 @@ typedef void (*D3D9MetalPresentParamsHook)(void *user, int32_t kind, void *devic
 void d3d9metal_set_present_params_hook(D3D9MetalPresentParamsHook hook, void *user);
 
 /*
+ * The present clock's period, num / den nanoseconds, over present.clock; 0, 0
+ * turns it off. A device created or reset after the call takes it, for the
+ * vsync intervals present.clock clocks: a host that shows a fullscreen game in
+ * a window of its own names the game's rate from its present-parameters hook,
+ * before the call goes on. Process-wide.
+ */
+void d3d9metal_set_present_clock(uint64_t num, uint64_t den);
+
+/*
  * The host's overlay: draw(user, command_buffer, texture) runs on the presenter
  * thread for every frame presented, after the frame is scaled onto the
  * drawable and before its presentDrawable. command_buffer is the frame's
