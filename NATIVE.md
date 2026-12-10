@@ -246,10 +246,12 @@ When `reserve` returns NULL:
 
 Under `present.clock` ([Configuration and logging](#configuration-and-logging)),
 `Present` returns on the ticks of a clock of its own, and a thread of the
-device's, `mtld3d-show`, shows the frames: each at its tick plus a fixed
-headroom, in order. A host that wants to choose when each frame is shown
-names a pacer before it creates a device, written in Rust against the
-`mtld3d-frame-pacer` crate (`unix/frame-pacer`):
+device's, `mtld3d-show`, shows the frames as the device's pacer decides.
+mtld3d's own, `DefaultPacer`, shows each frame at its tick plus a fixed
+headroom of 4 ms (at most one clock period), in order. A host that wants to
+choose when each frame is shown names its own pacer before it creates a
+device, written in Rust against the `mtld3d-frame-pacer` crate
+(`unix/frame-pacer`):
 
 ```rust
 use mtld3d_frame_pacer::{FramePacer, HostTable, Schedule};
@@ -257,13 +259,13 @@ use mtld3d_frame_pacer::{FramePacer, HostTable, Schedule};
 struct MyPacer;
 
 impl FramePacer for MyPacer {
-    fn schedule(&mut self, tick_ns: u64, newer: bool, now_ns: u64) -> Schedule {
-        if newer { Schedule::Drop } else { Schedule::At(tick_ns + 4_000_000) }
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Schedule {
+        if newer { Schedule::Drop } else { Schedule::At(tick_ns + period_ns / 4) }
     }
     fn report(&mut self, tick_ns: u64, shown_ns: u64) {}
 }
 
-let table = HostTable::new(|| Some(Box::new(MyPacer) as Box<dyn FramePacer>));
+let table = HostTable::new(|| Box::new(MyPacer));
 // Pass `table` (a `*const HostTable`) to mtld3d_set_frame_pacer.
 ```
 
@@ -277,16 +279,17 @@ another layout version is refused.
   of another layout version, and a second call.
 - A device's show thread starts with its first clocked frame and asks the
   host's function for its pacer then; a device whose thread started before
-  keeps the default. The function returns that one device's pacer, or
-  `None` for the default. Each clocked device gets its own, dropped when the
+  keeps `DefaultPacer`. The function returns that one device's pacer
+  (`Box::new(DefaultPacer)` for mtld3d's own). Each clocked device gets its own, dropped when the
   device's show thread ends.
 
 All times are host-clock nanoseconds, the base of `CACurrentMediaTime` and
 of `mach_absolute_time` scaled to nanoseconds.
 
-`schedule(tick_ns, newer, now_ns)` is asked about the oldest frame waiting
-to be shown: `Present` returned it on `tick_ns`, it is `now_ns`, and `newer`
-says whether another frame waits behind it. It is asked when the frame
+`schedule(tick_ns, period_ns, newer, now_ns)` is asked about the oldest
+frame waiting to be shown: `Present` returned it on `tick_ns`, the clock
+ticks every `period_ns` (0: unknown), it is `now_ns`, and `newer` says
+whether another frame waits behind it. It is asked when the frame
 reaches the front of the queue, and again after a `Later`, when that time
 comes or a newer frame is queued. It answers:
 

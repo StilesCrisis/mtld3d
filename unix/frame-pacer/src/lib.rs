@@ -2,11 +2,11 @@
 //!
 //! Under `present.clock` the presenter holds each `Present` to its tick and
 //! renders the frame into a ring slot; a show thread then shows the frames
-//! waiting there. By default it shows each at its tick plus a fixed
-//! headroom, first in, first out. A host that implements [`FramePacer`]
-//! decides instead, frame by frame, when each is shown or whether it is
-//! dropped, and is told when the display showed it. `Present` still
-//! returns on its tick, whatever the pacer decides.
+//! waiting there, as a [`FramePacer`] decides: frame by frame, when each is
+//! shown or whether it is dropped, told when the display showed it.
+//! `Present` returns on its tick, whatever the pacer decides. Each device's
+//! pacer is [`DefaultPacer`], which shows every frame at its tick plus a
+//! fixed headroom, first in, first out, unless the host names its own.
 //!
 //! A host makes a [`HostTable`] from a function that gives each clocked
 //! device its pacer, and passes it to libd3d9metal's
@@ -49,12 +49,13 @@ pub enum Schedule {
 pub trait FramePacer: Send {
     /// When to show the oldest frame waiting, the one whose `Present` returned on `tick_ns`.
     ///
-    /// It is `now_ns`, and `newer` says whether another frame waits behind
-    /// it. Called on the show thread for the oldest frame in its queue: once
-    /// when it reaches the front, and again when a `Later` time passes or a
-    /// newer frame is queued. The thread holds no drawable when it asks.
+    /// The clock ticks every `period_ns` (0: unknown), it is `now_ns`, and
+    /// `newer` says whether another frame waits behind it. Called on the
+    /// show thread for the oldest frame in its queue: once when it reaches
+    /// the front, and again when a `Later` time passes or a newer frame is
+    /// queued. The thread holds no drawable when it asks.
     /// Must not block: every clocked frame of the device waits behind it.
-    fn schedule(&mut self, tick_ns: u64, newer: bool, now_ns: u64) -> Schedule;
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Schedule;
 
     /// Report that the frame for `tick_ns` reached the screen at `shown_ns` (0: never).
     ///
@@ -65,8 +66,42 @@ pub trait FramePacer: Send {
     fn report(&mut self, tick_ns: u64, shown_ns: u64);
 }
 
-/// What a host's function gives each clocked device: its pacer, or `None` for the default.
-type Make = dyn Fn() -> Option<Box<dyn FramePacer>> + Send + Sync;
+/// mtld3d's own pacer: each frame at its tick plus a fixed headroom, in order.
+///
+/// The show thread commits a frame as soon as it has a drawable, mostly a
+/// period or more before the tick, so the time follows from the tick alone
+/// and the commit's jitter does not pick the refresh. It drops nothing and
+/// never waits: a frame taken after its time is shown at once.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DefaultPacer;
+
+impl DefaultPacer {
+    /// How long after its tick a frame asks to be shown, in ns: 4 ms.
+    ///
+    /// 6.25 ms is no steadier and 2.5 ms later to the screen.
+    pub const HEADROOM_NS: u64 = 4_000_000;
+
+    /// The headroom on a clock of `period_ns` (0: unknown): never more than one period.
+    #[must_use]
+    pub const fn headroom_ns(period_ns: u64) -> u64 {
+        if period_ns == 0 || period_ns > Self::HEADROOM_NS {
+            Self::HEADROOM_NS
+        } else {
+            period_ns
+        }
+    }
+}
+
+impl FramePacer for DefaultPacer {
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, _newer: bool, _now_ns: u64) -> Schedule {
+        Schedule::At(tick_ns.saturating_add(Self::headroom_ns(period_ns)))
+    }
+
+    fn report(&mut self, _tick_ns: u64, _shown_ns: u64) {}
+}
+
+/// What a host's function gives each clocked device: its pacer.
+type Make = dyn Fn() -> Box<dyn FramePacer> + Send + Sync;
 
 /// The table's layout version; a library refuses a table of another.
 const ABI: u32 = 1;
@@ -91,6 +126,7 @@ pub struct HostTable {
     schedule: unsafe extern "C" fn(
         pacer: *mut c_void,
         tick_ns: u64,
+        period_ns: u64,
         newer: bool,
         now_ns: u64,
         at_ns: *mut u64,
@@ -101,15 +137,14 @@ pub struct HostTable {
 }
 
 impl HostTable {
-    /// The table of a host whose `make` gives each clocked device its pacer (`None`: the default).
+    /// The table of a host whose `make` gives each clocked device its pacer.
     ///
     /// The table and `make` live for the rest of the process, as
     /// libd3d9metal keeps them once named. `make` runs on each clocked
-    /// device's show thread as it starts.
+    /// device's show thread as it starts; a device the host leaves to
+    /// mtld3d gets a [`DefaultPacer`].
     #[must_use]
-    pub fn new(
-        make: impl Fn() -> Option<Box<dyn FramePacer>> + Send + Sync + 'static,
-    ) -> &'static Self {
+    pub fn new(make: impl Fn() -> Box<dyn FramePacer> + Send + Sync + 'static) -> &'static Self {
         let make: Box<Box<Make>> = Box::new(Box::new(make));
         Box::leak(Box::new(Self {
             abi: ABI,
@@ -138,27 +173,25 @@ pub struct Pacers {
     table: HostTable,
 }
 
-// SAFETY: the table's functions are this crate's trampolines over a `Send +
-// Sync` function and `Send` pacers ([`HostTable::new`]), so they may be
-// called from any thread; its pointers are only passed back to them.
+// SAFETY: the table holds only this crate's functions and a pointer to the
+// host's function, which `HostTable::new` requires to be `Send + Sync`, so
+// any thread may call them.
 unsafe impl Send for Pacers {}
-// SAFETY: as `Send`: a shared `Pacers` only calls `make`, which takes `&`.
+// SAFETY: a shared `Pacers` only calls the host's function, which is `Sync`.
 unsafe impl Sync for Pacers {}
 
 impl Pacers {
-    /// A device's pacer, or `None` when the host gives this device the default.
+    /// A device's pacer, as the host's function gives it.
     #[must_use]
-    pub fn make(&self) -> Option<Box<dyn FramePacer>> {
-        // SAFETY: `user` is the `Box<Make>` `HostTable::new` leaked for
-        // `make`, which `pacers` checked by the table's layout version.
+    pub fn make(&self) -> Box<dyn FramePacer> {
+        // SAFETY: `user` is the table's own pointer to the host's function.
+        // `pacers` accepts only a table of this crate's layout, which only
+        // `HostTable::new` makes, and nothing ever frees that function.
         let pacer = unsafe { (self.table.make)(self.table.user) };
-        if pacer.is_null() {
-            return None;
-        }
-        Some(Box::new(Remote {
+        Box::new(Remote {
             table: self.table,
             pacer,
-        }))
+        })
     }
 }
 
@@ -168,16 +201,26 @@ struct Remote {
     pacer: *mut c_void,
 }
 
-// SAFETY: as `Pacers`; the host's pacer is `Send`.
+// SAFETY: the host's pacer is `Send` (`FramePacer` requires it), and the
+// table may be used from any thread, as for `Pacers`.
 unsafe impl Send for Remote {}
 
 impl FramePacer for Remote {
-    fn schedule(&mut self, tick_ns: u64, newer: bool, now_ns: u64) -> Schedule {
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Schedule {
         let mut at_ns = 0;
-        // SAFETY: `pacer` came from `make`, and `destroy` has not run; `at_ns`
-        // is a live local.
-        let kind =
-            unsafe { (self.table.schedule)(self.pacer, tick_ns, newer, now_ns, &raw mut at_ns) };
+        // SAFETY: `pacer` came from `make` and is freed only when this
+        // `Remote` drops; `&mut self` means no other call is using it now.
+        // `at_ns` is a local the call may write.
+        let kind = unsafe {
+            (self.table.schedule)(
+                self.pacer,
+                tick_ns,
+                period_ns,
+                newer,
+                now_ns,
+                &raw mut at_ns,
+            )
+        };
         match kind {
             DROP => Schedule::Drop,
             LATER => Schedule::Later(at_ns),
@@ -193,45 +236,52 @@ impl FramePacer for Remote {
 
 impl Drop for Remote {
     fn drop(&mut self) {
-        // SAFETY: `pacer` came from `make`; nothing calls it after this.
+        // SAFETY: `pacer` came from `make`, and this drop is its last use.
         unsafe { (self.table.destroy)(self.pacer) };
     }
 }
 
-/// The host's `make` through the table: a pacer boxed for the other calls, or null.
+// The table's four functions. The table may not name a Rust type, so each
+// takes the host's data as an untyped pointer and turns it back into the
+// type it really is. The compiler cannot check that the pointer is the
+// right one, so each function is `unsafe` and says which pointer it needs.
+
+/// Make a device's pacer with the host's function, and return it as an untyped pointer.
 ///
 /// # Safety
 ///
-/// `user` is the `Box<Make>` [`HostTable::new`] leaked.
+/// `user` must be the table's own `user`: the pointer to the host's
+/// function that [`HostTable::new`] stored there, which is never freed.
 unsafe extern "C" fn host_make(user: *const c_void) -> *mut c_void {
-    // SAFETY: the caller's contract; the box lives for the process.
+    // SAFETY: `user` points at the host's function (the caller's contract).
     let make = unsafe { &*user.cast::<Box<Make>>() };
-    make().map_or(core::ptr::null_mut(), |pacer| {
-        Box::into_raw(Box::new(pacer)).cast()
-    })
+    Box::into_raw(Box::new(make())).cast()
 }
 
 /// [`FramePacer::schedule`] through the table.
 ///
 /// # Safety
 ///
-/// `pacer` came from [`host_make`] and is not destroyed; `at_ns` is writable.
+/// `pacer` must be a pointer [`host_make`] returned that [`host_destroy`]
+/// has not freed, and no other call may be using it. `at_ns` must point at
+/// a `u64` this call may write.
 unsafe extern "C" fn host_schedule(
     pacer: *mut c_void,
     tick_ns: u64,
+    period_ns: u64,
     newer: bool,
     now_ns: u64,
     at_ns: *mut u64,
 ) -> u32 {
-    // SAFETY: the caller's contract; the library calls one pacer one call
-    // at a time.
+    // SAFETY: `pacer` is a live pacer from `host_make` that no other call is
+    // using (the caller's contract).
     let pacer = unsafe { &mut *pacer.cast::<Box<dyn FramePacer>>() };
-    let (kind, at) = match pacer.schedule(tick_ns, newer, now_ns) {
+    let (kind, at) = match pacer.schedule(tick_ns, period_ns, newer, now_ns) {
         Schedule::At(at) => (AT, at),
         Schedule::Drop => (DROP, 0),
         Schedule::Later(at) => (LATER, at),
     };
-    // SAFETY: the caller's contract.
+    // SAFETY: `at_ns` points at a `u64` this call may write (the caller's contract).
     unsafe { at_ns.write(at) };
     kind
 }
@@ -240,9 +290,10 @@ unsafe extern "C" fn host_schedule(
 ///
 /// # Safety
 ///
-/// As [`host_schedule`]'s `pacer`.
+/// `pacer` must be as [`host_schedule`] needs it.
 unsafe extern "C" fn host_report(pacer: *mut c_void, tick_ns: u64, shown_ns: u64) {
-    // SAFETY: the caller's contract.
+    // SAFETY: `pacer` is a live pacer from `host_make` that no other call is
+    // using (the caller's contract).
     let pacer = unsafe { &mut *pacer.cast::<Box<dyn FramePacer>>() };
     pacer.report(tick_ns, shown_ns);
 }
@@ -251,9 +302,11 @@ unsafe extern "C" fn host_report(pacer: *mut c_void, tick_ns: u64, shown_ns: u64
 ///
 /// # Safety
 ///
-/// As [`host_schedule`]'s `pacer`; it is not used again.
+/// `pacer` must be a pointer [`host_make`] returned, freed nowhere else
+/// and never used after this call.
 unsafe extern "C" fn host_destroy(pacer: *mut c_void) {
-    // SAFETY: the caller's contract: the box `host_make` leaked, once.
+    // SAFETY: `pacer` is the box `host_make` made, and this is its only free
+    // (the caller's contract).
     drop(unsafe { Box::from_raw(pacer.cast::<Box<dyn FramePacer>>()) });
 }
 

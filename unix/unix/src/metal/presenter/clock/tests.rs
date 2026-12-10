@@ -8,9 +8,10 @@
 //! wait for the one being shown, which another thread frees, that only an
 //! idle wait waits for a committed copy to complete, and that leaving waits
 //! out the last show time; that two devices on one window keep rings of
-//! their own and a stop takes its device's away; the rate rule; and that a
-//! host pacer's drops free their slots and its held frame gives way to a
-//! newer one.
+//! their own and a stop takes its device's away; the rate rule; that
+//! mtld3d's own pacer takes the oldest frame at its tick plus the headroom;
+//! and that a host pacer's drops free their slots and its held frame gives
+//! way to a newer one.
 //! `pipeline` runs the ring and the queue against a model of the display.
 
 use std::{sync::mpsc, thread, time::Duration};
@@ -456,15 +457,15 @@ fn a_device_that_stops_frees_its_ring_and_leaves_the_other_presenting() {
 ///
 /// With `hold`, it asks again much later about a frame alone in the queue
 /// instead, so only a newer frame ends the wait. Counts its reports.
-struct NewestPacer {
+struct TestPacer {
     hold: bool,
     reports: Arc<Mutex<Vec<(u64, u64)>>>,
 }
 
 const LEAD_NS: u64 = 5_000_000;
 
-impl FramePacer for NewestPacer {
-    fn schedule(&mut self, _tick_ns: u64, newer: bool, now_ns: u64) -> Schedule {
+impl FramePacer for TestPacer {
+    fn schedule(&mut self, _tick_ns: u64, _period_ns: u64, newer: bool, now_ns: u64) -> Schedule {
         if newer {
             Schedule::Drop
         } else if self.hold {
@@ -484,22 +485,34 @@ impl FramePacer for NewestPacer {
 
 fn with_pacer(clock: &ClockState, hold: bool) -> Arc<Mutex<Vec<(u64, u64)>>> {
     let reports = Arc::new(Mutex::new(Vec::new()));
-    *clock.pacer() = Some(Box::new(NewestPacer {
+    *clock.pacer() = Box::new(TestPacer {
         hold,
         reports: Arc::clone(&reports),
-    }));
+    });
     reports
 }
 
-/// With no host pacer the show thread takes the oldest frame, at no time of a pacer's.
+/// mtld3d's own pacer takes the oldest frame, at its tick plus the headroom.
 #[test]
-fn without_a_pacer_the_oldest_frame_is_taken() {
+fn the_default_pacer_takes_the_oldest_frame_at_its_headroom() {
     let (view, att) = window(0x70);
     let clock = ClockState::new();
-    queue(&clock, &att, 1, 0);
-    queue(&clock, &att, 2, 1);
+    let (tick, host_tick) = host_clock_now();
+    let ticked = |seq, slot| {
+        let mut frame = frame_at(&att, seq, slot, tick, PAL_CLOCK);
+        frame.tick_ns = host_seconds_to_ns(host_tick);
+        frame
+    };
+    queue_frame_of(&clock, ticked(1, 0));
+    queue_frame_of(&clock, ticked(2, 1));
     let (frame, at) = take(&clock).expect("a frame waits");
-    assert_eq!((frame.seq, at), (1, None));
+    assert_eq!(frame.seq, 1);
+    let target = PAL_CLOCK.show_target(tick, tick);
+    let off = at.max(target) - at.min(target);
+    assert!(
+        off < Duration::from_micros(100),
+        "{off:?} from the tick plus the headroom"
+    );
     assert_eq!(queued_seqs(&clock), [2]);
     drop(frame);
     stop_and_join(&clock);
@@ -517,7 +530,6 @@ fn a_pacer_drops_older_frames_and_times_the_newest() {
     queue(&clock, &att, 3, 2);
     let before = Instant::now();
     let (frame, at) = take(&clock).expect("a frame waits");
-    let at = at.expect("the pacer timed it");
     assert_eq!(frame.seq, 3);
     assert!(at > before && at <= Instant::now() + Duration::from_nanos(LEAD_NS));
     assert_eq!(
@@ -539,7 +551,7 @@ fn a_held_frame_gives_way_when_a_newer_one_comes() {
     let (tx, rx) = mpsc::channel();
     let waiter = Arc::clone(&clock);
     let handle = thread::spawn(move || {
-        let taken = take(&waiter).map(|(frame, at)| (frame.seq, at.is_some()));
+        let taken = take(&waiter).map(|(frame, _)| frame.seq);
         tx.send(taken).expect("the test waits for the answer");
     });
     assert!(rx.recv_timeout(PARKED).is_err(), "a held frame waits");
@@ -560,7 +572,7 @@ fn a_held_frame_gives_way_when_a_newer_one_comes() {
     unregister(view);
 }
 
-/// A report reaches the device's pacer, and is dropped quietly when it has none.
+/// A report reaches the device's pacer.
 #[test]
 fn a_report_reaches_the_pacer() {
     let clock = ClockState::new();

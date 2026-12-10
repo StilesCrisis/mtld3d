@@ -3,13 +3,13 @@
 //! The pacer itself, and the table a host passes to name it, are
 //! [`mtld3d_frame_pacer`]'s, which a host builds against too. This module
 //! keeps the table `mtld3d_set_frame_pacer` names and makes each clocked
-//! device's pacer from it. With none named, each frame is shown at its tick
-//! plus a fixed headroom.
+//! device's pacer from it. With none named, each device gets mtld3d's own
+//! [`DefaultPacer`].
 
 use std::sync::{Mutex, PoisonError};
 
 use mtld3d_frame_pacer::Pacers;
-pub use mtld3d_frame_pacer::{FramePacer, HostTable, Schedule};
+pub use mtld3d_frame_pacer::{DefaultPacer, FramePacer, HostTable, Schedule};
 
 /// The host's pacers, named once by `mtld3d_set_frame_pacer`.
 ///
@@ -32,11 +32,14 @@ pub fn install(table: HostTable) -> bool {
     true
 }
 
-/// A new device's pacer, or `None` for the default: no host pacer, or none for this device.
+/// A new device's pacer: the host's, or a [`DefaultPacer`] when the host named none.
 #[must_use]
-pub fn create() -> Option<Box<dyn FramePacer>> {
-    let pacers = (*HOST_PACERS.lock().unwrap_or_else(PoisonError::into_inner))?;
-    pacers.make()
+pub fn create() -> Box<dyn FramePacer> {
+    let pacers = *HOST_PACERS.lock().unwrap_or_else(PoisonError::into_inner);
+    pacers.map_or_else(
+        || Box::new(DefaultPacer) as Box<dyn FramePacer>,
+        |pacers| pacers.make(),
+    )
 }
 
 #[cfg(test)]

@@ -18,11 +18,11 @@
 //! taken gives way. That is the one place a frame is dropped for being
 //! behind; the show thread shows every frame it takes, however late.
 //!
-//! A host's frame pacer ([`mtld3d_core::frame_pacing`]) can take the show
-//! thread's choices over: for the oldest frame it says when to show it,
-//! to drop it, or to ask again later, and it is told when the display
-//! showed each frame it timed. Without one, each frame is shown at its
-//! tick plus the headroom, in order.
+//! The device's frame pacer ([`mtld3d_core::frame_pacing`]) makes the show
+//! thread's choices: for the oldest frame it says when to show it, to drop
+//! it, or to ask again later, and it is told when the display showed each
+//! frame it timed. mtld3d's own shows each frame at its tick plus the
+//! headroom, in order; a native host may name another.
 //!
 //! Lock order: this state's `inner`, then its `pacer`, then a window's
 //! rings; the presenter's `inner` is above all three. This device's ring changes only under this
@@ -38,7 +38,7 @@ use std::{
 };
 
 use block2::RcBlock;
-use mtld3d_core::frame_pacing::{self, FramePacer, Schedule};
+use mtld3d_core::frame_pacing::{self, DefaultPacer, FramePacer, Schedule};
 use mtld3d_shared::{
     mtl_handle::{CAMetalLayerKind, MTLCommandQueueKind, MetalHandle},
     perf::NanosSetTimer,
@@ -89,13 +89,12 @@ pub struct ClockState {
     /// Set by a claim, cleared when a leave takes the device's last ring.
     /// Both run on the presenter thread, which alone reads it ([`settle`]).
     has_rings: AtomicBool,
-    /// The host's pacer for this device's frames, made when the show thread starts.
+    /// The pacer of this device's frames: mtld3d's own, or the host's once the show thread starts.
     ///
-    /// `None`: no host pacer, and each frame is shown at its tick plus the
-    /// headroom. Its own lock is the one [`FramePacer`] promises around each
-    /// call: the show thread schedules under it, with `inner` held, and the
-    /// presented handlers report under it alone.
-    pacer: Mutex<Option<Box<dyn FramePacer>>>,
+    /// Its own lock is the one [`FramePacer`] promises around each call: the
+    /// show thread schedules under it, with `inner` held, and the presented
+    /// handlers report under it alone.
+    pacer: Mutex<Box<dyn FramePacer>>,
 }
 
 /// A frame released on the clock, from the presenter's claim to the show thread's copy.
@@ -128,7 +127,7 @@ struct ClockInner {
 }
 
 impl ClockState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Mutex::new(ClockInner {
                 queue: VecDeque::new(),
@@ -141,7 +140,7 @@ impl ClockState {
             thread: Mutex::new(None),
             stalled: AtomicBool::new(false),
             has_rings: AtomicBool::new(false),
-            pacer: Mutex::new(None),
+            pacer: Mutex::new(Box::new(DefaultPacer)),
         }
     }
 
@@ -150,15 +149,13 @@ impl ClockState {
     }
 
     /// The device's pacer, locked for one call.
-    fn pacer(&self) -> MutexGuard<'_, Option<Box<dyn FramePacer>>> {
+    fn pacer(&self) -> MutexGuard<'_, Box<dyn FramePacer>> {
         self.pacer.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Report the frame for `tick_ns` shown at `shown_ns` (0: never) to the device's pacer.
     fn report(&self, tick_ns: u64, shown_ns: u64) {
-        if let Some(pacer) = self.pacer().as_mut() {
-            pacer.report(tick_ns, shown_ns);
-        }
+        self.pacer().report(tick_ns, shown_ns);
     }
 
     /// Count a copy's command buffer completed and wake the idle wait.
@@ -601,13 +598,9 @@ fn show_main(record: &Arc<DeviceRecord>, queue: MetalHandle<MTLCommandQueueKind>
         return;
     };
     let clock = &record.present().clock;
-    let pacer = frame_pacing::create();
-    if pacer.is_some() {
-        log::info!(target: LOG_TARGET, "presenter: the host's frame pacer times clocked frames");
-    }
-    *clock.pacer() = pacer;
+    *clock.pacer() = frame_pacing::create();
     while objc2::rc::autoreleasepool(|_| show_frame(record, &queue)) {}
-    let pacer = clock.pacer().take();
+    let pacer = core::mem::replace(&mut *clock.pacer(), Box::new(DefaultPacer));
     drop(pacer);
 }
 
@@ -618,9 +611,7 @@ fn show_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLCommandQ
         return false;
     };
     if let Err(outcome) = show(record, queue, &frame, at) {
-        if at.is_some() {
-            clock.report(frame.tick_ns, 0);
-        }
+        clock.report(frame.tick_ns, 0);
         finish(clock, frame, outcome);
     }
     true
@@ -628,11 +619,10 @@ fn show_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLCommandQ
 
 /// Wait for a frame to show and take it, with the time the pacer gave it; `None` once stopped.
 ///
-/// With no pacer, the oldest frame, at no time of the pacer's. With one,
-/// the pacer is asked about the oldest frame: a frame it drops is freed
+/// The pacer is asked about the oldest frame: a frame it drops is freed
 /// here and the next asked about, and a later time waits until then or
 /// until the queue changes, a newer frame queued or the oldest given way.
-fn take(clock: &ClockState) -> Option<(ClockFrame, Option<Instant>)> {
+fn take(clock: &ClockState) -> Option<(ClockFrame, Instant)> {
     let mut inner = clock.lock();
     loop {
         inner = clock
@@ -643,23 +633,22 @@ fn take(clock: &ClockState) -> Option<(ClockFrame, Option<Instant>)> {
             return None;
         }
         let (front, back) = match (inner.queue.front(), inner.queue.back()) {
-            (Some(front), Some(back)) => ((front.seq, front.tick_ns), back.seq),
+            (Some(front), Some(back)) => (
+                (front.seq, front.tick_ns, front.clock.period_ns()),
+                back.seq,
+            ),
             _ => continue,
         };
         let newer = inner.queue.len() > 1;
         let (now, host_now) = host_clock_now();
         let now_ns = host_seconds_to_ns(host_now);
-        let schedule = clock
-            .pacer()
-            .as_mut()
-            .map(|pacer| pacer.schedule(front.1, newer, now_ns));
+        let schedule = clock.pacer().schedule(front.1, front.2, newer, now_ns);
         match schedule {
-            None => return inner.take_front().map(|frame| (frame, None)),
-            Some(Schedule::At(at_ns)) => {
+            Schedule::At(at_ns) => {
                 let at = instant_at(at_ns, now, now_ns);
-                return inner.take_front().map(|frame| (frame, Some(at)));
+                return inner.take_front().map(|frame| (frame, at));
             }
-            Some(Schedule::Drop) => {
+            Schedule::Drop => {
                 let Some(frame) = inner.queue.pop_front() else {
                     continue;
                 };
@@ -670,7 +659,7 @@ fn take(clock: &ClockState) -> Option<(ClockFrame, Option<Instant>)> {
                 drop(frame);
                 inner = clock.lock();
             }
-            Some(Schedule::Later(until_ns)) => {
+            Schedule::Later(until_ns) => {
                 let wait = Duration::from_nanos(until_ns.saturating_sub(now_ns));
                 inner = clock
                     .changed
@@ -717,7 +706,7 @@ fn show(
     record: &Arc<DeviceRecord>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     frame: &ClockFrame,
-    at: Option<Instant>,
+    at: Instant,
 ) -> Result<(), &'static str> {
     let state = record.present();
     if frame.att.window_occluded() && !state.present_occluded {
@@ -752,14 +741,9 @@ fn show(
         return Err("drop-copy");
     }
     let (now, host_now) = host_clock_now();
-    let show_target = at.map_or_else(
-        || frame.clock.show_target(frame.tick, now),
-        |at| at.max(now),
-    );
+    let show_target = at.max(now);
     let show_at = host_seconds_at(show_target, now, host_now);
-    if at.is_some() {
-        report_when_shown(&drawable, record, frame.tick_ns);
-    }
+    report_when_shown(&drawable, record, frame.tick_ns);
     cb.presentDrawable_atTime(ProtocolObject::from_ref(&*drawable), show_at);
     frame
         .att

@@ -225,7 +225,7 @@ pub unsafe extern "C" fn d3d9metal_set_present_params_hook(
 /// `HostTable::new`. `D3D_OK` once. `D3DERR_INVALIDCALL`, leaving the pacer
 /// where it was, for a null `table`, one of another layout version, and a
 /// second call. A device's show thread makes its pacer when it starts, so a
-/// device that already shows clocked frames keeps the default.
+/// device that already shows clocked frames keeps mtld3d's own pacer.
 ///
 /// # Safety
 ///
