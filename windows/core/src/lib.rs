@@ -50,6 +50,7 @@ pub mod format;
 pub mod format_probe;
 pub mod fpu;
 pub mod frame_latency;
+pub mod frame_pacing;
 pub mod fullscreen_log;
 pub mod fullscreen_resize;
 pub mod gamma;

@@ -159,6 +159,9 @@ windows/core/src/encoder_data.rs VbibWarmupEntry Clone,Copy
 windows/core/src/ff_state.rs FfVsDirty Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/ff_state.rs FogConfig Clone,Copy
 windows/core/src/format.rs StandaloneSurfaceKind Clone,Copy
+windows/core/src/frame_pacing.rs HostPacerFns Clone,Copy
+windows/core/src/frame_pacing.rs PacerFns Clone,Copy
+windows/core/src/frame_pacing.rs Schedule Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/fullscreen_resize.rs ExternalResizeAction Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/gpu_caps.rs GpuCaps Clone,Copy,Debug
 windows/core/src/guest_completions.rs CompletionPool Clone

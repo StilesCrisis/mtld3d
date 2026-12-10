@@ -17,12 +17,13 @@ use std::{path::Path, sync::Once};
 use mtld3d_core::{
     address_space::FreeSpace,
     capture_chord,
+    frame_pacing::{self, HostPacerFns},
     native_host::{self, InstallError, NativeHost},
     page_box::PageSource,
     shared_texture::{RECORD_LEN, RecordReadError, ShareCreateError},
 };
 use mtld3d_lock_memory::{LockHeap, Reserve};
-use mtld3d_shared::{Thunks, identity};
+use mtld3d_shared::{Thunks, ValueIn, identity};
 use mtld3d_types::{D3D_OK, D3DERR_INVALIDCALL, STATUS_NOT_SUPPORTED};
 
 use crate::{LOG_TARGET, create9, create9_ex, surface::SurfaceDcSource};
@@ -216,6 +217,35 @@ pub unsafe extern "C" fn d3d9metal_set_present_params_hook(
 ) {
     // SAFETY: the caller's contract is the setter's.
     unsafe { mtld3d_core::native_host::set_present_params_hook(hook, user) };
+}
+
+/// `mtld3d_set_frame_pacer`: time the present clock's frames by the host's pacer.
+///
+/// `D3D_OK` once. `D3DERR_INVALIDCALL`, leaving the pacer where it was, for
+/// a null `fns` or one with a null function, and for a second call. A
+/// device's show thread makes its pacer when it starts, so a device that
+/// already shows clocked frames keeps the default. NATIVE.md gives the host
+/// the contract below.
+///
+/// # Safety
+///
+/// `fns` is null or points at a [`HostPacerFns`], copied before this
+/// returns. For the rest of the process its functions may be called from
+/// any thread: `create` with its `user`, the others with a pointer `create`
+/// returned, which `destroy` ends, one call at a time for each such
+/// pointer. They return without blocking or calling into the library.
+#[unsafe(export_name = "mtld3d_set_frame_pacer")]
+pub unsafe extern "system" fn set_frame_pacer(fns: *const HostPacerFns) -> i32 {
+    // SAFETY: the caller's contract: null or a live `HostPacerFns`.
+    let Some(fns) = (unsafe { ValueIn::<HostPacerFns>::read_opt(fns.cast()) }) else {
+        return D3DERR_INVALIDCALL;
+    };
+    // SAFETY: the caller's contract is `install`'s.
+    if unsafe { frame_pacing::install(fns) } {
+        D3D_OK
+    } else {
+        D3DERR_INVALIDCALL
+    }
 }
 
 /// Where Lock memory comes from: the host's source once named, else the global allocator.

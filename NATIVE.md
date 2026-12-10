@@ -44,7 +44,7 @@ The library is ad-hoc signed by the linker, with no Team ID. A host built
 with the Hardened Runtime and library validation loads it only after signing
 it with the host's own identity, as it signs its other bundled libraries.
 
-It exports these four functions and no other symbol:
+It exports these five functions and no other symbol:
 
 ```c
 IDirect3D9 *Direct3DCreate9(UINT SDKVersion);
@@ -52,6 +52,7 @@ HRESULT Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex **ppD3D);
 IDirect3D8 *Direct3DCreate8(UINT SDKVersion);
 HRESULT mtld3d_set_lock_memory_source(void *(*reserve)(void *user, size_t len, size_t align),
                                       void *user);
+HRESULT mtld3d_set_frame_pacer(const MtlFramePacer *pacer);
 ```
 
 - `SDKVersion` is not checked.
@@ -63,6 +64,8 @@ HRESULT mtld3d_set_lock_memory_source(void *(*reserve)(void *user, size_t len, s
   memory and configuration included. It returns null when the `IDirect3D9`
   cannot be made.
 - `mtld3d_set_lock_memory_source` is optional; [Lock memory](#lock-memory)
+  describes it.
+- `mtld3d_set_frame_pacer` is optional; [Frame pacing](#frame-pacing)
   describes it.
 
 The library's cursor is an `NSCursor` subclass it registers with the
@@ -238,6 +241,62 @@ When `reserve` returns NULL:
   takes new memory, panics. The library installs no panic hook, as the
   first-call setup above says: Rust's panic message goes to stderr, then the
   process aborts with `SIGABRT`.
+
+## Frame pacing
+
+Under `present.clock` ([Configuration and logging](#configuration-and-logging)),
+`Present` returns on the ticks of a clock of its own, and a thread of the
+device's, `mtld3d-show`, shows the frames: each at its tick plus a fixed
+headroom, in order. A host that wants to choose when each frame is shown
+names a pacer before it creates a device:
+
+```c
+typedef struct MtlFramePacer {
+    void *(*create)(void *user);
+    uint32_t (*schedule)(void *pacer, uint64_t tick_ns, bool newer, uint64_t now_ns,
+                         uint64_t *at_ns);
+    void (*report)(void *pacer, uint64_t tick_ns, uint64_t shown_ns);
+    void (*destroy)(void *pacer);
+    void *user;
+} MtlFramePacer;
+```
+
+- It returns `D3D_OK` the first time, and copies the structure.
+- It returns `D3DERR_INVALIDCALL` and changes nothing for a null `pacer`,
+  for one with a null function, and for a second call.
+- A device's show thread starts with its first clocked frame and calls
+  `create(user)` then; a device whose thread started before keeps the
+  default. `create` returns the pacer of that one device, or NULL for the
+  default. Each clocked device gets its own; `destroy` frees it when the
+  device's show thread ends.
+
+All times are host-clock nanoseconds, the base of `CACurrentMediaTime` and
+of `mach_absolute_time` scaled to nanoseconds. `bool` is C's, not `BOOL`.
+
+`schedule(pacer, tick_ns, newer, now_ns, at_ns)` is asked about the oldest
+frame waiting to be shown: `Present` returned it on `tick_ns`, it is `now_ns`,
+and `newer` says whether another frame waits behind it. It is asked when the
+frame reaches the front of the queue, and again after an answer of 2, when
+that time comes or a newer frame is queued. It answers:
+
+| Answer | Meaning |
+| --- | --- |
+| 0 | Show the frame at `*at_ns`, or at once if that time has passed. |
+| 1 | Drop the frame unshown, and ask about the next. |
+| 2 | Ask again at `*at_ns`, or sooner if a newer frame is queued. |
+
+Any other answer shows the frame at `tick_ns`, and the log warns once.
+
+`report(pacer, tick_ns, shown_ns)` tells the pacer when the frame of
+`tick_ns` reached the screen: the drawable's `presentedTime`, or 0 when it
+never did. It comes once for every frame answered 0, never for one answered
+1, from a Metal thread.
+
+The library makes one call at a time on each pacer, so a pacer needs no lock
+of its own, but the calls come from different threads. They must return
+promptly, never block, and never call into the library: every clocked frame
+of the device waits behind `schedule`. A frame the ring has no room for
+gives way before the pacer is asked about it, as it does without one.
 
 ## Back buffer size
 
