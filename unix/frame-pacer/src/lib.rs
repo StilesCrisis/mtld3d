@@ -35,6 +35,8 @@ pub enum Pacing {
     /// waiting frame.
     Discard,
     /// Decide later: ask again about it at this host time, or sooner if a newer frame arrives.
+    ///
+    /// The time must be after `now_ns`.
     Defer(u64),
 }
 

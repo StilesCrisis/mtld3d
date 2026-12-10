@@ -297,7 +297,7 @@ comes or a newer frame is queued. It answers:
 | --- | --- |
 | `Pacing::Show(t)` | Show the frame at `t`, or at once if that time has passed. |
 | `Pacing::Discard` | Discard the frame unshown, and ask about the next. |
-| `Pacing::Defer(t)` | Ask again at `t`, or sooner if a newer frame is queued. |
+| `Pacing::Defer(t)` | Ask again at `t`, which must be after `now_ns`, or sooner if a newer frame is queued. |
 
 `report(tick_ns, shown_ns)` tells the pacer when the frame of `tick_ns`
 reached the screen: the drawable's `presentedTime`, or 0 when it never did.
