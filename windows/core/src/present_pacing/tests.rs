@@ -936,3 +936,50 @@ fn the_ticks_phase_follows_reports() {
             < 2_000
     );
 }
+
+/// A 120 Hz clock on a 60 Hz display misses no refresh as it drifts across one.
+///
+/// Two frames come each refresh, and the newer shown. At each wrap the drift
+/// carries the newer one's time past the refresh it made, and the older one
+/// of the pair takes it: half a refresh more latency, no refresh without a
+/// frame. Frames are aimed half a refresh before their refresh, so a latency
+/// the pacer has not learned costs a frame or two as it resyncs at the start,
+/// and none after; two wraps in 133 s, at latencies from 0.5 to 17 ms, some
+/// frames up to 4 ms later still.
+#[test]
+fn a_120_hz_clock_on_a_60_hz_display_misses_no_refresh_at_a_wrap() {
+    let clock = ClockPeriod::from_ns(CLOCK_120_NS, 1).expect("a period");
+    let display = ClockPeriod::from_hz(60, 1).expect("a rate");
+    let mut failed = Vec::new();
+    for latency in [
+        500_000, 2_000_000, 4_000_000, 8_000_000, 12_000_000, 17_000_000,
+    ] {
+        for (jitter, permille) in [(0, 0), (2_000_000, 300), (4_000_000, 100)] {
+            let mut scenario = at_rate(clock, display, 0, 0);
+            scenario.frames = 16_000;
+            scenario.latency_ns = latency;
+            scenario.latency_jitter_ns = jitter;
+            scenario.latency_jitter_permille = permille;
+            let run = sim::run(&scenario);
+            let shown: Vec<(usize, u64)> = run
+                .frames
+                .iter()
+                .enumerate()
+                .filter_map(|(i, f)| f.shown_ns().map(|t| (i, t)))
+                .collect();
+            // (After the first 5 s, and before the last frame, which waits for none.)
+            let missed: Vec<usize> = shown
+                .windows(2)
+                .filter(|w| w[1].1 - w[0].1 > display.whole_ns() * 3 / 2)
+                .map(|w| w[1].0)
+                .filter(|&n| n > 600 && n + 1 < run.frames.len())
+                .collect();
+            if !missed.is_empty() {
+                failed.push(format!(
+                    "latency {latency} jitter {jitter}: refreshes missed before {missed:?}"
+                ));
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}

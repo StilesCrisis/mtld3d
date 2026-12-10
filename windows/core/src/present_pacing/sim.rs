@@ -137,6 +137,9 @@ pub enum Display {
 /// Wraps a `ProMotion` panel's frames may take while the pacer learns how late frames come.
 const PROMOTION_LEARNING_WRAPS: u64 = 2;
 
+/// Slack for a refresh rounded to whole nanoseconds.
+const ROUNDING_NS: u64 = 1_000;
+
 /// A `ProMotion` panel's tick, to the nanosecond.
 pub const PROMOTION_TICK_NS: u64 = 4_166_667;
 
@@ -1275,10 +1278,14 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                 // off; and once a frame is a tick late the frames after it
                 // stay a tick late, as no refresh comes sooner than two ticks
                 // after the last, and only a dropped frame catches up.
+                // On any grid the pacer keeps a frame up to a refresh past
+                // its slot rather than aim at the refresh's edge: a frame
+                // whose time and latency fall that close to a refresh lands
+                // on it or the next as it happens to arrive.
                 let (early, allowed) = match scenario.display {
                     Display::Free { .. } => (0, screen.refresh_ns() / 4),
                     Display::ProMotion { .. } => (PROMOTION_TICK_NS, PROMOTION_TICK_NS),
-                    _ => (0, 0),
+                    _ => (0, screen.refresh_ns() + ROUNDING_NS),
                 };
                 if at_ns + early < slot || at_ns > slot + allowed {
                     let late = at_ns.saturating_sub(slot);
@@ -1299,7 +1306,7 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                         },
                     );
                 }
-                if at_ns.saturating_sub(f.ideal_ns()) > most_latency(n) + longest {
+                if at_ns.saturating_sub(f.ideal_ns()) > most_latency(n) + longest + allowed {
                     note(&mut out, Violation::at(LATENCY, n));
                 }
             }
@@ -1440,7 +1447,13 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
             let ready = g.push_ns <= g.ideal_ns().min(known_by)
                 && g.gpu_done_ns + PRESENT_GPU_NS <= g.ideal_ns()
                 && !matches!(g.fate, Fate::NeverShown);
-            if ready && screen.slot(g.ideal_ns(), most_latency(i)) <= shown {
+            // (On a fixed grid a frame may be shown a refresh past its slot:
+            // the one before it is then shown on that slot.)
+            let allowed = match scenario.display {
+                Display::Fixed { .. } | Display::Held { .. } => screen.refresh_ns() + ROUNDING_NS,
+                _ => 0,
+            };
+            if ready && screen.slot(g.ideal_ns(), most_latency(i)) + allowed <= shown {
                 note(
                     &mut out,
                     Violation {

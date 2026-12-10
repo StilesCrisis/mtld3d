@@ -1189,18 +1189,18 @@ impl PresentPacer {
         } else {
             self.ticks.up(busy + refresh - tick / 4)
         };
-        // Newest first: a frame is kept only if its tick comes a refresh
-        // before the next kept one's.
-        let mut next_target = u64::MAX;
-        let mut i = frames.count();
-        while i > 0 {
-            i -= 1;
-            let target = self.ticks.target(frames.frame(i).1.at_ns, soonest);
-            if next_target != u64::MAX && target + refresh > next_target {
-                frames.drop_frame(i, Dropped::Superseded);
-                continue;
+        // Each tick goes to the newest frame that can make it: the oldest
+        // gives way while the next could be shown on the tick it would take,
+        // behind the frames before, or sooner.
+        while frames.count() > 1 {
+            let first = self
+                .ticks
+                .target(frames.frame(0).1.at_ns, soonest)
+                .max(not_before);
+            if self.ticks.target(frames.frame(1).1.at_ns, soonest) > first {
+                break;
             }
-            next_target = target;
+            frames.drop_frame(0, Dropped::Superseded);
         }
         let (seq, schedule) = frames.frame(0);
         let own = schedule.at_ns;
@@ -1211,7 +1211,7 @@ impl PresentPacer {
             chosen
         };
         // The first tick a frame of the most latency seen makes.
-        let slot = self.ticks.up(own + self.display.upper());
+        let slot = self.ticks.up(own + self.ticks.latency());
         if target > chosen && self.ticks.behind(own, target) && target > slot + tick {
             // Held past the band by the frames before (a frame shown late, or
             // a clock a hair faster than the panel's), more than a tick past
@@ -1236,10 +1236,19 @@ impl PresentPacer {
         // the last commit that makes the tick, so the newer is shown if it
         // comes (a game catching up after a stall sends them back to back).
         if frames.count() == 1 {
-            let deadline = ticks::Ticks::deadline(target, commit_margin(refresh));
-            let next_own = schedule.next_at(now_ns);
-            if now_ns < deadline && self.ticks.target(next_own, soonest) <= target {
-                return Next::Wait { until_ns: deadline };
+            // (The tick it had when first seen: one chosen afresh as time
+            // passes moves on, and the frame would wait for good.)
+            let first = self
+                .ticks
+                .target(own, self.seen.1 + commit_margin(refresh))
+                .max(not_before);
+            let deadline = ticks::Ticks::deadline(first, commit_margin(refresh));
+            // Until the next frame's own time, as it was when this one came:
+            // one not there by then is not coming soon (a stall, or the last).
+            let next_own = schedule.next_at(self.seen.1);
+            let until = deadline.min(next_own);
+            if now_ns < until && self.ticks.target(next_own, soonest) <= target {
+                return Next::Wait { until_ns: until };
             }
         }
         let (_, lead_before) = self.ticks.parts();
@@ -1273,11 +1282,15 @@ impl PresentPacer {
     /// a display that refreshes for each frame: the frames go back to the
     /// grid of refreshes, for good.
     fn follow_ticks(&mut self, frame: &Followed, previous_ns: u64, shown_ns: u64) {
-        if self.display.grid_ns == 0 {
+        let grid = if self.display.grid_ns != 0 {
+            self.display.grid_ns
+        } else if self.adaptive {
             return;
-        }
+        } else {
+            self.refresh_ns
+        };
         if !self.ticks.known() {
-            self.ticks = ticks::Ticks::new(self.display.grid_ns, shown_ns, frame.own_ns);
+            self.ticks = ticks::Ticks::new(grid, shown_ns, frame.own_ns);
             return;
         }
         if self.ticks.observe(shown_ns) {
@@ -1294,10 +1307,28 @@ impl PresentPacer {
         if frame.expect_ns == 0 || !frame.on_tick {
             return;
         }
-        let tick = self.display.grid_ns;
-        let late = shown_ns >= frame.expect_ns + tick / 2;
-        if late && previous_ns != 0 && shown_ns < previous_ns + self.refresh_ns + tick / 2 {
+        // A frame aimed half a tick before its target lands on it whatever
+        // error of under half a tick the latency thought has: one on another
+        // tick resyncs it by half a tick, unless the frame before held it.
+        let late = shown_ns >= frame.expect_ns + grid / 2;
+        if late && previous_ns != 0 && shown_ns < previous_ns + self.refresh_ns + grid / 2 {
             self.ticks.held(frame.own_ns, shown_ns);
+        } else if late {
+            self.note(format!(
+                "tick late #{}: latency {} us -> {} us",
+                frame.seq,
+                self.ticks.latency() / 1000,
+                (self.ticks.latency() + grid / 2) / 1000
+            ));
+            self.ticks.late();
+        } else if shown_ns + grid / 2 <= frame.expect_ns {
+            self.note(format!(
+                "tick early #{}: latency {} us -> {} us",
+                frame.seq,
+                self.ticks.latency() / 1000,
+                self.ticks.latency().saturating_sub(grid / 2) / 1000
+            ));
+            self.ticks.early();
         }
     }
 

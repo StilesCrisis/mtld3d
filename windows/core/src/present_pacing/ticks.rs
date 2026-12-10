@@ -28,6 +28,9 @@
 /// a tick of the first tick a frame could make.
 const HYSTERESIS_NS: u64 = 250_000;
 
+/// How late a presenter waiting for a time may wake.
+const WAKE_SLACK_NS: u64 = 500_000;
+
 /// Frames in a row shown off the ticks that show a display not of ticks.
 pub(super) const OFF_TICKS_LIMIT: u32 = 3;
 
@@ -41,6 +44,8 @@ pub(super) struct Ticks {
     lead_ns: u64,
     /// Frames in a row shown more than a quarter tick off the ticks.
     off_run: u32,
+    /// The most a frame takes from its time to the screen, as the display has shown (0: unknown).
+    latency_ns: u64,
 }
 
 impl Ticks {
@@ -50,6 +55,7 @@ impl Ticks {
         phase_ns: 0,
         lead_ns: 0,
         off_run: 0,
+        latency_ns: 0,
     };
 
     /// Ticks of `tick_ns`, one of them at `shown_ns`, which showed a frame of own time `own_ns`.
@@ -62,6 +68,7 @@ impl Ticks {
             phase_ns: shown_ns,
             lead_ns: shown_ns.saturating_sub(own_ns),
             off_run: 0,
+            latency_ns: 0,
         }
     }
 
@@ -87,10 +94,29 @@ impl Ticks {
 
     /// How long before its target a frame is handed its time, the least lead a target may have.
     ///
-    /// Half a tick: clear of the panel's latch on the tick before, and of
-    /// the frame's way to the panel. A frame's time is never before its own.
+    /// The most latency seen and a guard, so the frame reaches the panel
+    /// before its tick; half a tick at the least, clear of a `ProMotion`
+    /// panel's latch on the tick before. A frame's time is never before its
+    /// own.
     const fn need(&self) -> u64 {
-        self.tick_ns / 2
+        self.latency_ns.saturating_add(self.tick_ns / 2)
+    }
+
+    /// A frame reached the panel after its tick, by itself: the latency is half a tick longer than thought.
+    ///
+    /// Its time had half a tick to spare before the tick; it took more.
+    pub(super) const fn late(&mut self) {
+        self.latency_ns = self.latency_ns.saturating_add(self.tick_ns / 2);
+    }
+
+    /// A frame reached the panel before the tick before its target: the latency is half a tick shorter than thought.
+    pub(super) const fn early(&mut self) {
+        self.latency_ns = self.latency_ns.saturating_sub(self.tick_ns / 2);
+    }
+
+    /// How long a frame is thought to take from its time to the panel.
+    pub(super) const fn latency(&self) -> u64 {
+        self.latency_ns
     }
 
     /// The tick for a frame of own time `own_ns`, reaching the panel no sooner than `soonest_ns`.
@@ -131,8 +157,10 @@ impl Ticks {
     }
 
     /// The last commit, `margin_ns` before it reaches the panel, that makes the tick `target_ns`.
+    ///
+    /// [`WAKE_SLACK_NS`] sooner, as a presenter waiting for it may wake that late.
     pub(super) const fn deadline(target_ns: u64, margin_ns: u64) -> u64 {
-        target_ns.saturating_sub(HYSTERESIS_NS + margin_ns)
+        target_ns.saturating_sub(HYSTERESIS_NS + margin_ns + WAKE_SLACK_NS)
     }
 
     /// A frame was shown at `shown_ns`: the ticks' phase follows it.
