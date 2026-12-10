@@ -143,6 +143,10 @@ pub fn attach_metal_layer(
     att.set_min_present_duration(min_duration);
     att.set_refresh_period(1.0 / f64::from(panel_hz));
     att.set_display_synced(request.pacing.vsync_requested);
+    // The host names the display by its whole rate: the present clock's
+    // display rate, which says whether the clock outruns it.
+    att.set_display_rate(panel_hz.saturating_mul(1_000_000));
+    att.set_clock_rate(request.clock_micro_hz);
     attachment::publish_backing_scale(&att, 1);
     info!(
         target: LOG_TARGET,
@@ -208,9 +212,12 @@ pub fn present_client_surface(
 }
 
 /// Apply a `Reset`'s new present pacing to the layer's record.
+///
+/// `clock_micro_hz` is the present clock's new rate, `0` for none.
 pub fn set_display_sync_enabled(
     layer_handle: MetalHandle<CAMetalLayerKind>,
     pacing: &PresentPacing,
+    clock_micro_hz: u32,
 ) {
     let addr = usize::try_from(layer_handle.raw()).expect("a 64-bit host addresses every layer");
     let Some(att) = attachment::find_by_layer(addr) else {
@@ -222,6 +229,7 @@ pub fn set_display_sync_enabled(
         return;
     };
     att.set_pacing_bits(pack_pacing(pacing));
+    att.set_clock_rate(clock_micro_hz);
     // The host keeps the layer alive while a device presents into it, and
     // the device resetting is one.
     if let Some(layer) = IntoRetainedLayer::into_retained(layer_handle) {
