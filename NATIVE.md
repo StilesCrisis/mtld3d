@@ -44,7 +44,7 @@ The library is ad-hoc signed by the linker, with no Team ID. A host built
 with the Hardened Runtime and library validation loads it only after signing
 it with the host's own identity, as it signs its other bundled libraries.
 
-It exports these four functions and no other symbol:
+It exports these five functions and no other symbol:
 
 ```c
 IDirect3D9 *Direct3DCreate9(UINT SDKVersion);
@@ -52,6 +52,7 @@ HRESULT Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex **ppD3D);
 IDirect3D8 *Direct3DCreate8(UINT SDKVersion);
 HRESULT mtld3d_set_lock_memory_source(void *(*reserve)(void *user, size_t len, size_t align),
                                       void *user);
+HRESULT mtld3d_set_frame_pacer(const void *table);
 ```
 
 - `SDKVersion` is not checked.
@@ -63,6 +64,8 @@ HRESULT mtld3d_set_lock_memory_source(void *(*reserve)(void *user, size_t len, s
   memory and configuration included. It returns null when the `IDirect3D9`
   cannot be made.
 - `mtld3d_set_lock_memory_source` is optional; [Lock memory](#lock-memory)
+  describes it.
+- `mtld3d_set_frame_pacer` is optional; [Frame pacing](#frame-pacing)
   describes it.
 
 The library's cursor is an `NSCursor` subclass it registers with the
@@ -238,6 +241,75 @@ When `reserve` returns NULL:
   takes new memory, panics. The library installs no panic hook, as the
   first-call setup above says: Rust's panic message goes to stderr, then the
   process aborts with `SIGABRT`.
+
+## Frame pacing
+
+Under `present.clock` ([Configuration and logging](#configuration-and-logging)),
+`Present` returns on the ticks of a clock of its own, and a thread of the
+device's, `mtld3d-show`, shows the frames as the device's pacer decides.
+mtld3d's own, `DefaultPacer`, shows each frame at its tick plus a fixed
+headroom of 4 ms (at most one clock period), in order. A host that wants to
+choose when each frame is shown names its own pacer before it creates a
+device, written in Rust against the `mtld3d-frame-pacer` crate
+(`unix/frame-pacer`):
+
+```rust
+use mtld3d_frame_pacer::{FramePacer, HostTable, Pacing};
+
+struct MyPacer;
+
+impl FramePacer for MyPacer {
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Pacing {
+        if newer { Pacing::Discard } else { Pacing::Show(tick_ns + period_ns / 4) }
+    }
+    fn report(&mut self, tick_ns: u64, shown_ns: u64) {}
+}
+
+let table = HostTable::new(|| Box::new(MyPacer));
+// Pass `table` (a `*const HostTable`) to mtld3d_set_frame_pacer.
+```
+
+The table carries no Rust type across: it holds the crate's own functions,
+built into the host, and an opaque pointer to the host's function. Build
+against the crate of the same mtld3d release as the library; a table of
+another layout version is refused.
+
+- `mtld3d_set_frame_pacer` returns `D3D_OK` the first time.
+- It returns `D3DERR_INVALIDCALL` and changes nothing for a null table, one
+  of another layout version, and a second call.
+- A device's show thread starts with its first clocked frame and asks the
+  host's function for its pacer then; a device whose thread started before
+  keeps `DefaultPacer`. The function returns that one device's pacer
+  (`Box::new(DefaultPacer)` for mtld3d's own). Each clocked device gets its own, dropped when the
+  device's show thread ends.
+
+All times are host-clock nanoseconds, the base of `CACurrentMediaTime` and
+of `mach_absolute_time` scaled to nanoseconds.
+
+`schedule(tick_ns, period_ns, newer, now_ns)` is asked about the oldest
+frame waiting to be shown: `Present` returned it on `tick_ns`, the clock
+ticks every `period_ns` (0: unknown), it is `now_ns`, and `newer` says
+whether another frame waits behind it. It is asked when the frame
+reaches the front of the queue, and again after a `Defer`, when that time
+comes or a newer frame is queued. It answers:
+
+| Answer | Meaning |
+| --- | --- |
+| `Pacing::Show(t)` | Show the frame at `t`, or at once if that time has passed. |
+| `Pacing::Discard` | Discard the frame unshown, and ask about the next. |
+| `Pacing::Defer(t)` | Ask again at `t`, or sooner if a newer frame is queued. |
+
+`report(tick_ns, shown_ns)` tells the pacer when the frame of `tick_ns`
+reached the screen: the drawable's `presentedTime`, or 0 when it never did.
+It comes once for every frame shown, never for one discarded, from a
+Metal thread.
+
+The library makes one call at a time on each pacer, so a pacer needs no lock
+of its own, but the calls come from different threads (`FramePacer` is
+`Send`). They must return promptly, never block, and never call into the
+library: every clocked frame of the device waits behind `schedule`. A frame
+the ring has no room for gives way before the pacer is asked about it, as it
+does without one.
 
 ## Back buffer size
 

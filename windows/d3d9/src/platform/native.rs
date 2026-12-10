@@ -13,11 +13,12 @@ use std::{path::Path, sync::Once};
 
 use mtld3d_core::{
     address_space::FreeSpace,
+    frame_pacing::{self, HostTable},
     page_box::PageSource,
     shared_texture::{RECORD_LEN, RecordReadError, ShareCreateError},
 };
 use mtld3d_lock_memory::{LockHeap, Reserve};
-use mtld3d_shared::identity;
+use mtld3d_shared::{ValueIn, identity};
 use mtld3d_types::{D3D_OK, D3DERR_INVALIDCALL, STATUS_NOT_SUPPORTED};
 
 use crate::{LOG_TARGET, create9, create9_ex, surface::SurfaceDcSource};
@@ -108,6 +109,31 @@ pub unsafe extern "system" fn set_lock_memory_source(
     };
     // SAFETY: the caller's contract is the one the heap relies on.
     if unsafe { mtld3d_lock_memory::set_source(reserve, user) } {
+        D3D_OK
+    } else {
+        D3DERR_INVALIDCALL
+    }
+}
+
+/// `mtld3d_set_frame_pacer`: time the present clock's frames by the host's pacer.
+///
+/// `table` is a [`HostTable`] the host made with `mtld3d-frame-pacer`'s
+/// `HostTable::new`. `D3D_OK` once. `D3DERR_INVALIDCALL`, leaving the pacer
+/// where it was, for a null `table`, one of another layout version, and a
+/// second call. A device's show thread makes its pacer when it starts, so a
+/// device that already shows clocked frames keeps mtld3d's own pacer.
+///
+/// # Safety
+///
+/// `table` is null or the pointer `HostTable::new` returned in this
+/// process, which lives for the rest of it.
+#[unsafe(export_name = "mtld3d_set_frame_pacer")]
+pub unsafe extern "system" fn set_frame_pacer(table: *const HostTable) -> i32 {
+    // SAFETY: the caller's contract: null or a live `HostTable`.
+    let Some(table) = (unsafe { ValueIn::<HostTable>::read_opt(table.cast()) }) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if frame_pacing::install(table) {
         D3D_OK
     } else {
         D3DERR_INVALIDCALL

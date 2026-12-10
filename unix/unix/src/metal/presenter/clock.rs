@@ -18,8 +18,14 @@
 //! taken gives way. That is the one place a frame is dropped for being
 //! behind; the show thread shows every frame it takes, however late.
 //!
-//! Lock order: this state's `inner`, then a window's rings; the presenter's
-//! `inner` is above both. This device's ring changes only under this
+//! The device's frame pacer ([`mtld3d_core::frame_pacing`]) makes the show
+//! thread's choices: for the oldest frame it says when to show it, to drop
+//! it, or to ask again later, and it is told when the display showed each
+//! frame it timed. mtld3d's own shows each frame at its tick plus the
+//! headroom, in order; a native host may name another.
+//!
+//! Lock order: this state's `inner`, then its `pacer`, then a window's
+//! rings; the presenter's `inner` is above all three. This device's ring changes only under this
 //! state's `inner`, so a wait on its condition variable sees every change.
 //! None is held across `nextDrawable`, a texture's creation or a GPU wait.
 
@@ -28,16 +34,19 @@ use std::{
     collections::VecDeque,
     sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
     thread::{self, JoinHandle},
-    time::Instant,
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
+use mtld3d_core::frame_pacing::{self, DefaultPacer, FramePacer, Pacing};
 use mtld3d_shared::{
     mtl_handle::{CAMetalLayerKind, MTLCommandQueueKind, MetalHandle},
     perf::NanosSetTimer,
 };
 use objc2::{rc::Retained, runtime::ProtocolObject};
-use objc2_metal::{MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLPixelFormat, MTLTexture};
+use objc2_metal::{
+    MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLDrawable, MTLPixelFormat, MTLTexture,
+};
 use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
 use crate::{
@@ -80,6 +89,12 @@ pub struct ClockState {
     /// Set by a claim, cleared when a leave takes the device's last ring.
     /// Both run on the presenter thread, which alone reads it ([`settle`]).
     has_rings: AtomicBool,
+    /// The pacer of this device's frames: mtld3d's own, or the host's once the show thread starts.
+    ///
+    /// Its own lock is the one [`FramePacer`] promises around each call: the
+    /// show thread schedules under it, with `inner` held, and the presented
+    /// handlers report under it alone.
+    pacer: Mutex<Box<dyn FramePacer>>,
 }
 
 /// A frame released on the clock, from the presenter's claim to the show thread's copy.
@@ -92,6 +107,8 @@ pub struct ClockFrame {
     layer: MetalHandle<CAMetalLayerKind>,
     slot: usize,
     tick: Instant,
+    /// `tick` on the host clock, read once so the pacer's calls name the frame alike.
+    tick_ns: u64,
     clock: PresentClock,
     /// The width and height of the frame's source, for the drawable's log line.
     source: (usize, usize),
@@ -110,7 +127,7 @@ struct ClockInner {
 }
 
 impl ClockState {
-    pub const fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             inner: Mutex::new(ClockInner {
                 queue: VecDeque::new(),
@@ -123,11 +140,22 @@ impl ClockState {
             thread: Mutex::new(None),
             stalled: AtomicBool::new(false),
             has_rings: AtomicBool::new(false),
+            pacer: Mutex::new(Box::new(DefaultPacer)),
         }
     }
 
     fn lock(&self) -> MutexGuard<'_, ClockInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The device's pacer, locked for one call.
+    fn pacer(&self) -> MutexGuard<'_, Box<dyn FramePacer>> {
+        self.pacer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Report the frame for `tick_ns` shown at `shown_ns` (0: never) to the device's pacer.
+    fn report(&self, tick_ns: u64, shown_ns: u64) {
+        self.pacer().report(tick_ns, shown_ns);
     }
 
     /// Count a copy's command buffer completed and wake the idle wait.
@@ -160,12 +188,14 @@ impl ClockFrame {
         // address; the handle carries it until `Drop` releases it.
         let layer =
             unsafe { MetalHandle::<CAMetalLayerKind>::new(Retained::into_raw(layer) as u64) };
+        let (now, host_now) = host_clock_now();
         Self {
             seq,
             att,
             layer,
             slot,
             tick,
+            tick_ns: host_seconds_to_ns(host_seconds_at(tick, now, host_now)),
             clock,
             source,
         }
@@ -567,32 +597,93 @@ fn show_main(record: &Arc<DeviceRecord>, queue: MetalHandle<MTLCommandQueueKind>
         log::error!(target: LOG_TARGET, "presenter: show thread queue retain failed ({queue:#x})");
         return;
     };
+    let clock = &record.present().clock;
+    *clock.pacer() = frame_pacing::create();
     while objc2::rc::autoreleasepool(|_| show_frame(record, &queue)) {}
+    let pacer = core::mem::replace(&mut *clock.pacer(), Box::new(DefaultPacer));
+    drop(pacer);
 }
 
 /// Take the next frame and show it, or drop it by the rules; `false` once the state stopped.
 fn show_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLCommandQueue>) -> bool {
     let clock = &record.present().clock;
-    let Some(frame) = take(clock) else {
+    let Some((frame, at)) = take(clock) else {
         return false;
     };
-    if let Err(outcome) = show(record, queue, &frame) {
+    if let Err(outcome) = show(record, queue, &frame, at) {
+        clock.report(frame.tick_ns, 0);
         finish(clock, frame, outcome);
     }
     true
 }
 
-/// Wait for a frame and take it; `None` once the state stopped.
-fn take(clock: &ClockState) -> Option<ClockFrame> {
-    let inner = clock.lock();
-    let mut inner = clock
-        .changed
-        .wait_while(inner, |inner| inner.queue.is_empty() && !inner.stop)
-        .unwrap_or_else(PoisonError::into_inner);
-    if inner.stop {
-        return None;
+/// Wait for a frame to show and take it, with the time the pacer gave it; `None` once stopped.
+///
+/// The pacer is asked about the oldest frame: a frame it drops is freed
+/// here and the next asked about, and a later time waits until then or
+/// until the queue changes, a newer frame queued or the oldest given way.
+fn take(clock: &ClockState) -> Option<(ClockFrame, Instant)> {
+    let mut inner = clock.lock();
+    loop {
+        inner = clock
+            .changed
+            .wait_while(inner, |inner| inner.queue.is_empty() && !inner.stop)
+            .unwrap_or_else(PoisonError::into_inner);
+        if inner.stop {
+            return None;
+        }
+        let (front, back) = match (inner.queue.front(), inner.queue.back()) {
+            (Some(front), Some(back)) => (
+                (front.seq, front.tick_ns, front.clock.period_ns()),
+                back.seq,
+            ),
+            _ => continue,
+        };
+        let newer = inner.queue.len() > 1;
+        let (now, host_now) = host_clock_now();
+        let now_ns = host_seconds_to_ns(host_now);
+        let schedule = clock.pacer().schedule(front.1, front.2, newer, now_ns);
+        match schedule {
+            Pacing::Show(at_ns) => {
+                let at = instant_at(at_ns, now, now_ns);
+                return inner.take_front().map(|frame| (frame, at));
+            }
+            Pacing::Discard => {
+                let Some(frame) = inner.queue.pop_front() else {
+                    continue;
+                };
+                inner.free(&frame.att, frame.slot);
+                drop(inner);
+                clock.changed.notify_all();
+                log_drop(&frame, "drop-paced");
+                drop(frame);
+                inner = clock.lock();
+            }
+            Pacing::Defer(until_ns) => {
+                let wait = Duration::from_nanos(until_ns.saturating_sub(now_ns));
+                inner = clock
+                    .changed
+                    .wait_timeout_while(inner, wait, |inner| {
+                        !inner.stop
+                            && inner.queue.front().map(|frame| frame.seq) == Some(front.0)
+                            && inner.queue.back().map(|frame| frame.seq) == Some(back)
+                    })
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
     }
-    inner.take_front()
+}
+
+/// The moment of host time `at_ns`, through one moment `now` read as `now_ns`.
+fn instant_at(at_ns: u64, now: Instant, now_ns: u64) -> Instant {
+    if at_ns >= now_ns {
+        now.checked_add(Duration::from_nanos(at_ns - now_ns))
+            .unwrap_or(now)
+    } else {
+        now.checked_sub(Duration::from_nanos(now_ns - at_ns))
+            .unwrap_or(now)
+    }
 }
 
 /// Copy `frame`'s slot onto a drawable of its layer and present it at the frame's time.
@@ -615,6 +706,7 @@ fn show(
     record: &Arc<DeviceRecord>,
     queue: &ProtocolObject<dyn MTLCommandQueue>,
     frame: &ClockFrame,
+    at: Instant,
 ) -> Result<(), &'static str> {
     let state = record.present();
     if frame.att.window_occluded() && !state.present_occluded {
@@ -649,8 +741,9 @@ fn show(
         return Err("drop-copy");
     }
     let (now, host_now) = host_clock_now();
-    let show_target = frame.clock.show_target(frame.tick, now);
+    let show_target = at.max(now);
     let show_at = host_seconds_at(show_target, now, host_now);
+    report_when_shown(&drawable, record, frame.tick_ns);
     cb.presentDrawable_atTime(ProtocolObject::from_ref(&*drawable), show_at);
     frame
         .att
@@ -684,6 +777,30 @@ fn show(
     }
     commit_copy(&state.clock, frame, || cb.commit());
     Ok(())
+}
+
+/// Report when the display showed `drawable` to the device's pacer, as the frame for `tick_ns`.
+///
+/// The presented handler runs on a Metal thread once the drawable is shown
+/// or dropped (`presentedTime` 0). Registered before the drawable is
+/// presented, as Metal requires.
+fn report_when_shown(
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    record: &Arc<DeviceRecord>,
+    tick_ns: u64,
+) {
+    let owner = Arc::clone(record);
+    let handler = RcBlock::new(
+        move |shown: core::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
+            // SAFETY: Metal invokes the block with the presented drawable;
+            // the pointer is valid for the handler's duration.
+            let shown_ns = host_seconds_to_ns(unsafe { shown.as_ref() }.presentedTime());
+            owner.present().clock.report(tick_ns, shown_ns);
+        },
+    );
+    // SAFETY: objc2 typed binding; Metal copies (retains) the block on
+    // registration, so the local `handler` may drop when this returns.
+    unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
 }
 
 /// Drop `frame` unshown: trace it, log the window's first drop, free its slot.

@@ -1,5 +1,5 @@
 [workspace]
-members = ["unix", "shared", "conformance", "e2e", "lock-memory"]
+members = ["unix", "shared", "conformance", "e2e", "lock-memory", "frame-pacer"]
 resolver = "2"
 
 [workspace.package]

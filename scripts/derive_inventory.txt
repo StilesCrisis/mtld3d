@@ -6,6 +6,10 @@ unix/conformance/src/model.rs Subtest Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Deb
 unix/conformance/src/model.rs Variant Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
 unix/e2e/src/run.rs ExitKind Debug,Clone,Copy,PartialEq,Eq
 unix/e2e/src/run.rs Loader Debug,Clone,PartialEq,Eq
+unix/frame-pacer/src/lib.rs DefaultPacer Clone,Copy,Debug,Default
+unix/frame-pacer/src/lib.rs HostTable Clone,Copy
+unix/frame-pacer/src/lib.rs Pacers Clone,Copy
+unix/frame-pacer/src/lib.rs Pacing Clone,Copy,Debug,PartialEq,Eq
 unix/shared/src/commands.rs BlitCommand Clone,Copy
 unix/shared/src/commands.rs BlitCommandType Clone,Copy,Debug,PartialEq,Eq,FromRepr
 unix/shared/src/commands.rs Command Clone,Copy
