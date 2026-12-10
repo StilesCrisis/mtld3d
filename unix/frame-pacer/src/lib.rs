@@ -35,9 +35,6 @@ pub enum Pacing {
     /// waiting frame.
     Discard,
     /// Decide later: ask again about it at this host time, or sooner if a newer frame arrives.
-    ///
-    /// This is not a time to show it: the pacer is asked again then, and
-    /// answers anew.
     Defer(u64),
 }
 
@@ -80,8 +77,6 @@ pub struct DefaultPacer;
 
 impl DefaultPacer {
     /// How long after its tick a frame asks to be shown, in ns: 4 ms.
-    ///
-    /// 6.25 ms is no steadier and 2.5 ms later to the screen.
     pub const HEADROOM_NS: u64 = 4_000_000;
 
     /// The headroom on a clock of `period_ns` (0: unknown): never more than one period.
