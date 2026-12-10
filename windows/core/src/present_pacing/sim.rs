@@ -137,6 +137,14 @@ pub enum Display {
 /// Wraps a `ProMotion` panel's frames may take while the pacer learns how late frames come.
 const PROMOTION_LEARNING_WRAPS: u64 = 2;
 
+/// How long a queue a disturbance leaves may hold frames late: frames, then runs.
+const QUEUE_RUN: u32 = 8;
+const RETEST_RUN: u32 = 60;
+const MAX_RETEST_DOUBLINGS: u32 = 5;
+
+/// How far before a frame's time and latency a refresh of the grid may fall and still show it.
+const GRID_SLACK_NS: u64 = 100_000;
+
 /// Slack for a refresh rounded to whole nanoseconds.
 const ROUNDING_NS: u64 = 1_000;
 
@@ -591,17 +599,13 @@ impl Scenario {
                 n >= from && n < from + frames
             }
             // The frames behind it are a refresh late until the pacer's queue test drops one.
-            Kind::LostRefresh => n >= from && n <= from + super::QUEUE_RUN + 3,
+            Kind::LostRefresh => n >= from && n <= from + QUEUE_RUN + 3,
             // Any frame may miss while the compositor holds the drawables
             // longer; the queue it leaves is then tested for.
             // Tests while it lasts back off the one that finds the queue it leaves.
             Kind::Composite { frames, .. } => {
                 n >= from
-                    && n <= from
-                        + frames
-                        + (super::RETEST_RUN << super::MAX_RETEST_DOUBLINGS)
-                        + super::QUEUE_RUN
-                        + 3
+                    && n <= from + frames + (RETEST_RUN << MAX_RETEST_DOUBLINGS) + QUEUE_RUN + 3
             }
             _ => n == from,
         }
@@ -714,7 +718,7 @@ impl Screen {
         // The pacer places refreshes from reports a jitter off them, to its
         // grid slack: a frame closer than that to a refresh could be judged
         // on either side of it.
-        let placed = super::GRID_SLACK_NS + 2 * shown_jitter_ns;
+        let placed = GRID_SLACK_NS + 2 * shown_jitter_ns;
         let (period, phase_ns, edge) = match self.display {
             Display::Fixed { period, phase_ns } => (period, phase_ns, placed),
             Display::Held {
@@ -1285,7 +1289,10 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
                 let (early, allowed) = match scenario.display {
                     Display::Free { .. } => (0, screen.refresh_ns() / 4),
                     Display::ProMotion { .. } => (PROMOTION_TICK_NS, PROMOTION_TICK_NS),
-                    _ => (0, screen.refresh_ns() + ROUNDING_NS),
+                    Display::Held { jitter_ns, .. } => {
+                        (0, screen.refresh_ns() + 2 * jitter_ns + ROUNDING_NS)
+                    }
+                    Display::Fixed { .. } => (0, screen.refresh_ns() + ROUNDING_NS),
                 };
                 if at_ns + early < slot || at_ns > slot + allowed {
                     let late = at_ns.saturating_sub(slot);
@@ -1447,11 +1454,16 @@ pub fn check(scenario: &Scenario, run: &Run) -> Vec<Violation> {
             let ready = g.push_ns <= g.ideal_ns().min(known_by)
                 && g.gpu_done_ns + PRESENT_GPU_NS <= g.ideal_ns()
                 && !matches!(g.fate, Fate::NeverShown);
-            // (On a fixed grid a frame may be shown a refresh past its slot:
-            // the one before it is then shown on that slot.)
+            // (On a grid a frame may be shown a refresh, or a `ProMotion`
+            // tick, past its slot: the one before it is then shown on that
+            // slot.)
             let allowed = match scenario.display {
-                Display::Fixed { .. } | Display::Held { .. } => screen.refresh_ns() + ROUNDING_NS,
-                _ => 0,
+                Display::Fixed { .. } => screen.refresh_ns() + ROUNDING_NS,
+                Display::Held { jitter_ns, .. } => {
+                    screen.refresh_ns() + 2 * jitter_ns + ROUNDING_NS
+                }
+                Display::ProMotion { .. } => PROMOTION_TICK_NS + ROUNDING_NS,
+                Display::Free { .. } => 0,
             };
             if ready && screen.slot(g.ideal_ns(), most_latency(i)) + allowed <= shown {
                 note(

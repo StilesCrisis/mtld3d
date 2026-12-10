@@ -28,6 +28,31 @@
 /// a tick of the first tick a frame could make.
 const HYSTERESIS_NS: u64 = 250_000;
 
+/// Frames in a row on the wrong tick, the same way, that resync the schedule.
+pub(super) const VOTES: u32 = 2;
+
+/// Where a frame meant for a tick was shown.
+pub(super) enum Landed {
+    OnTick,
+    /// A tick or more after it, by itself: its time and latency came after the tick.
+    Late,
+    /// A tick or more before it: its time and latency came before the tick before.
+    Early,
+    /// A refresh after the frame before, past its tick.
+    ///
+    /// The display holds a frame more than it was given ticks for.
+    Queued,
+}
+
+/// What the schedule does about frames on the wrong tick.
+pub(super) enum Resync {
+    None,
+    /// The latency thought moved half a tick.
+    Latency,
+    /// A tick goes without a frame, so the display shows the one it holds on it.
+    Drain,
+}
+
 /// How late a presenter waiting for a time may wake.
 const WAKE_SLACK_NS: u64 = 500_000;
 
@@ -44,8 +69,10 @@ pub(super) struct Ticks {
     lead_ns: u64,
     /// Frames in a row shown more than a quarter tick off the ticks.
     off_run: u32,
-    /// The most a frame takes from its time to the screen, as the display has shown (0: unknown).
+    /// How long a frame is thought to take from its time to the panel.
     latency_ns: u64,
+    /// The last frames on the wrong tick: how, and how many in a row.
+    votes: (Landed, u32),
 }
 
 impl Ticks {
@@ -56,19 +83,20 @@ impl Ticks {
         lead_ns: 0,
         off_run: 0,
         latency_ns: 0,
+        votes: (Landed::OnTick, 0),
     };
 
-    /// Ticks of `tick_ns`, one of them at `shown_ns`, which showed a frame of own time `own_ns`.
+    /// Ticks of `tick_ns`, one of them at `shown_ns`.
     ///
-    /// The frames after it keep its lead, so the schedule takes over from
-    /// the one before without moving them.
-    pub(super) const fn new(tick_ns: u64, shown_ns: u64, own_ns: u64) -> Self {
+    /// The frame after it takes the first tick the least lead allows.
+    pub(super) const fn new(tick_ns: u64, shown_ns: u64) -> Self {
         Self {
             tick_ns,
             phase_ns: shown_ns,
-            lead_ns: shown_ns.saturating_sub(own_ns),
+            lead_ns: 0,
             off_run: 0,
             latency_ns: 0,
+            votes: (Landed::OnTick, 0),
         }
     }
 
@@ -94,24 +122,12 @@ impl Ticks {
 
     /// How long before its target a frame is handed its time, the least lead a target may have.
     ///
-    /// The most latency seen and a guard, so the frame reaches the panel
-    /// before its tick; half a tick at the least, clear of a `ProMotion`
-    /// panel's latch on the tick before. A frame's time is never before its
-    /// own.
+    /// The latency thought and half a tick: the frame reaches the panel mid
+    /// way through the tick before its own, as a UART samples a bit at its
+    /// middle, so an error of under half a tick in the latency thought
+    /// still lands it on its tick. A frame's time is never before its own.
     const fn need(&self) -> u64 {
         self.latency_ns.saturating_add(self.tick_ns / 2)
-    }
-
-    /// A frame reached the panel after its tick, by itself: the latency is half a tick longer than thought.
-    ///
-    /// Its time had half a tick to spare before the tick; it took more.
-    pub(super) const fn late(&mut self) {
-        self.latency_ns = self.latency_ns.saturating_add(self.tick_ns / 2);
-    }
-
-    /// A frame reached the panel before the tick before its target: the latency is half a tick shorter than thought.
-    pub(super) const fn early(&mut self) {
-        self.latency_ns = self.latency_ns.saturating_sub(self.tick_ns / 2);
     }
 
     /// How long a frame is thought to take from its time to the panel.
@@ -186,14 +202,48 @@ impl Ticks {
         false
     }
 
-    /// A frame of own time `own_ns` was shown at `shown_ns`, held there by the frame before it.
+    /// A frame meant for a tick was shown on another, `how`: what the schedule does about it.
     ///
-    /// The panel shows no two frames nearer than its fastest refresh, so the
-    /// frames after it are shown at least as late: they keep its lead.
-    pub(super) const fn held(&mut self, own_ns: u64, shown_ns: u64) {
-        let lead = shown_ns.saturating_sub(own_ns);
-        if lead > self.lead_ns {
-            self.lead_ns = lead;
+    /// As a UART's receiver votes on a bit, one frame early or queued changes
+    /// nothing; [`VOTES`] in a row the same way do. A frame late by itself
+    /// leaves the display a frame more than it was given ticks for, which
+    /// costs a frame however it came, and resyncs at once.
+    pub(super) const fn landed(&mut self, how: Landed) -> Resync {
+        let run = match how {
+            Landed::OnTick => {
+                self.votes = (Landed::OnTick, 0);
+                return Resync::None;
+            }
+            // Late by itself costs a frame each time on a display that
+            // queues: the latency thought grows at once.
+            Landed::Late => VOTES,
+            _ if matches!(
+                (&how, &self.votes.0),
+                (Landed::Late, Landed::Late)
+                    | (Landed::Early, Landed::Early)
+                    | (Landed::Queued, Landed::Queued)
+            ) =>
+            {
+                self.votes.1 + 1
+            }
+            _ => 1,
+        };
+        if run < VOTES {
+            self.votes = (how, run);
+            return Resync::None;
+        }
+        self.votes = (Landed::OnTick, 0);
+        match how {
+            Landed::Late => {
+                self.latency_ns = self.latency_ns.saturating_add(self.tick_ns / 2);
+                Resync::Latency
+            }
+            Landed::Early => {
+                self.latency_ns = self.latency_ns.saturating_sub(self.tick_ns / 2);
+                Resync::Latency
+            }
+            Landed::Queued => Resync::Drain,
+            Landed::OnTick => Resync::None,
         }
     }
 

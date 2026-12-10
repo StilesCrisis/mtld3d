@@ -868,7 +868,7 @@ fn a_drift_across_a_refresh_on_a_compositor_late_now_and_then_keeps_pace() {
 #[test]
 fn a_frame_on_ticks_is_handed_a_time_mid_way_through_the_tick_before() {
     let tick = sim::PROMOTION_TICK_NS;
-    let ticks = super::ticks::Ticks::new(tick, 1_000 * tick, 1_000 * tick - 1_000_000);
+    let ticks = super::ticks::Ticks::new(tick, 1_000 * tick);
     for own in (0..2 * tick).step_by(97_013).map(|k| 1_010 * tick + k) {
         let target = ticks.target(own, 0);
         let request = ticks.request(target);
@@ -886,7 +886,7 @@ fn drifting_frames_change_tick_once_a_wrap() {
     let tick = sim::PROMOTION_TICK_NS;
     let drift = 3_000;
     let first = 1_000 * tick;
-    let mut ticks = super::ticks::Ticks::new(tick, first, first - 5_000_000);
+    let mut ticks = super::ticks::Ticks::new(tick, first);
     let mut changes = 0;
     let mut last_lead: Option<u64> = None;
     let frames = 5_000;
@@ -917,7 +917,7 @@ fn drifting_frames_change_tick_once_a_wrap() {
 fn the_ticks_phase_follows_reports() {
     let tick = sim::PROMOTION_TICK_NS;
     let start = 1_000 * tick;
-    let mut ticks = super::ticks::Ticks::new(tick, start, start);
+    let mut ticks = super::ticks::Ticks::new(tick, start);
     for k in 1..200 {
         ticks.observe(start + k * tick + 80_000);
     }
