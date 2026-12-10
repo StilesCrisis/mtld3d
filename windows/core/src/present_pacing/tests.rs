@@ -860,7 +860,7 @@ fn a_drift_across_a_refresh_on_a_compositor_late_now_and_then_keeps_pace() {
     }
 }
 
-/// A frame's time on a panel of ticks falls half way through the tick before its target, never near a tick.
+/// A frame on a panel of ticks is handed a time mid-way through the tick before its target.
 ///
 /// A time on a tick is shown on it or the next as the frame happens to land,
 /// and frames alternate 3 and 5 ticks apart; one just past the tick before
@@ -880,7 +880,7 @@ fn a_frame_on_ticks_is_handed_a_time_mid_way_through_the_tick_before() {
     }
 }
 
-/// A clock drifting against the panel's ticks moves its frames a tick once a wrap, not back and forth.
+/// A clock drifting against the ticks moves its frames a tick once a wrap, not back and forth.
 #[test]
 fn drifting_frames_change_tick_once_a_wrap() {
     let tick = sim::PROMOTION_TICK_NS;

@@ -32,7 +32,6 @@ const HYSTERESIS_NS: u64 = 250_000;
 pub(super) const OFF_TICKS_LIMIT: u32 = 3;
 
 /// The schedule of frames on a panel of ticks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Ticks {
     /// The panel's tick (0: not a panel of ticks).
     tick_ns: u64,
@@ -41,7 +40,7 @@ pub(super) struct Ticks {
     /// The last target's lead over its frame's own time (0: none chosen yet).
     lead_ns: u64,
     /// Frames in a row shown more than a quarter tick off the ticks.
-    off_ticks: u32,
+    off_run: u32,
 }
 
 impl Ticks {
@@ -50,7 +49,7 @@ impl Ticks {
         tick_ns: 0,
         phase_ns: 0,
         lead_ns: 0,
-        off_ticks: 0,
+        off_run: 0,
     };
 
     /// Ticks of `tick_ns`, one of them at `shown_ns`, which showed a frame of own time `own_ns`.
@@ -62,7 +61,7 @@ impl Ticks {
             tick_ns,
             phase_ns: shown_ns,
             lead_ns: shown_ns.saturating_sub(own_ns),
-            off_ticks: 0,
+            off_run: 0,
         }
     }
 
@@ -131,8 +130,8 @@ impl Ticks {
         target_ns.saturating_sub(self.need())
     }
 
-    /// The last commit, `margin_ns` before it reaches the panel, that makes the tick at `target_ns`.
-    pub(super) const fn deadline(&self, target_ns: u64, margin_ns: u64) -> u64 {
+    /// The last commit, `margin_ns` before it reaches the panel, that makes the tick `target_ns`.
+    pub(super) const fn deadline(target_ns: u64, margin_ns: u64) -> u64 {
         target_ns.saturating_sub(HYSTERESIS_NS + margin_ns)
     }
 
@@ -147,10 +146,10 @@ impl Ticks {
         let on = self.nearest(shown_ns);
         let quarter = self.tick_ns / 4;
         if shown_ns.abs_diff(on) > quarter {
-            self.off_ticks += 1;
-            return self.off_ticks >= OFF_TICKS_LIMIT;
+            self.off_run += 1;
+            return self.off_run >= OFF_TICKS_LIMIT;
         }
-        self.off_ticks = 0;
+        self.off_run = 0;
         self.phase_ns = if shown_ns >= on {
             on + (shown_ns - on) / 8
         } else {

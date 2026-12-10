@@ -1236,7 +1236,7 @@ impl PresentPacer {
         // the last commit that makes the tick, so the newer is shown if it
         // comes (a game catching up after a stall sends them back to back).
         if frames.count() == 1 {
-            let deadline = self.ticks.deadline(target, commit_margin(refresh));
+            let deadline = ticks::Ticks::deadline(target, commit_margin(refresh));
             let next_own = schedule.next_at(now_ns);
             if now_ns < deadline && self.ticks.target(next_own, soonest) <= target {
                 return Next::Wait { until_ns: deadline };
@@ -1264,7 +1264,7 @@ impl PresentPacer {
         })
     }
 
-    /// The ticks' phase and schedule follow a frame shown at `shown_ns`, the one before at `previous_ns`.
+    /// The ticks follow a frame shown at `shown_ns`, the one before at `previous_ns`.
     ///
     /// The schedule starts once the display model has seen frames on ticks
     /// ([`Display::place`]). A frame shown a tick or more late right a
