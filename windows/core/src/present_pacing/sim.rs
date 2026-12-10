@@ -131,7 +131,15 @@ pub enum Display {
     /// refresh, and the ones after follow from there. The presenter is told
     /// a refresh of `told_ticks` ticks: 2, the panel's fastest, or the rate
     /// of a display mode the host named (4 for 60 Hz).
-    ProMotion { phase_ns: u64, told_ticks: u64 },
+    ///
+    /// With `judder`, the panel keeps three and five ticks between refreshes
+    /// in turn, as macOS has a `ProMotion` panel do for a 60 Hz game: every
+    /// other frame a tick late, however early it comes.
+    ProMotion {
+        phase_ns: u64,
+        told_ticks: u64,
+        judder: bool,
+    },
 }
 
 /// Wraps a `ProMotion` panel's frames may take while the pacer learns how late frames come.
@@ -440,6 +448,7 @@ impl Scenario {
                 } else {
                     2
                 },
+                judder: false,
             },
             _ => Display::Free {
                 min_ns: 6_944_444,
@@ -551,7 +560,11 @@ impl Scenario {
             Display::ProMotion {
                 phase_ns,
                 told_ticks,
-            } => format!("ProMotion phase {phase_ns} ns, told {told_ticks} ticks"),
+                judder,
+            } => format!(
+                "ProMotion phase {phase_ns} ns, told {told_ticks} ticks{}",
+                if judder { ", 3/5 judder" } else { "" }
+            ),
         };
         format!(
             "seed {:#x}: clock {} on {display}, queue {}, latency {} us, {} frames, cpu {} \
@@ -618,6 +631,8 @@ struct Screen {
     seed: u64,
     /// The last refresh that showed a frame: its number and time.
     last: Option<(u64, u64)>,
+    /// A juddering `ProMotion` panel's next gap is its longer one.
+    long_next: bool,
 }
 
 impl Screen {
@@ -690,10 +705,16 @@ impl Screen {
             if let Some((last, _)) = self.last {
                 // A ProMotion panel's refreshes are two ticks apart at the least.
                 m = m.max(
-                    last + if matches!(self.display, Display::ProMotion { .. }) {
-                        2
-                    } else {
-                        1
+                    last + match self.display {
+                        Display::ProMotion { judder: true, .. } => {
+                            if self.long_next {
+                                5
+                            } else {
+                                3
+                            }
+                        }
+                        Display::ProMotion { .. } => 2,
+                        _ => 1,
                     },
                 );
             }
@@ -701,6 +722,7 @@ impl Screen {
         };
         if take {
             self.last = Some(shown);
+            self.long_next = !self.long_next;
         }
         shown
     }
@@ -912,6 +934,7 @@ pub fn run(scenario: &Scenario) -> Run {
         display: scenario.display,
         seed,
         last: None,
+        long_next: true,
     };
     let refresh = screen.refresh_ns();
     let mut pacer = PresentPacer::new();

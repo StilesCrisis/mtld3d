@@ -28,6 +28,11 @@
 /// a tick of the first tick a frame could make.
 const HYSTERESIS_NS: u64 = 250_000;
 
+/// Frames on their ticks after a drain within which lateness again is the latency's.
+///
+/// Half a second at 120 Hz.
+const DRAIN_MEMORY: u32 = 64;
+
 /// Frames in a row on the wrong tick, the same way, that resync the schedule.
 pub(super) const VOTES: u32 = 2;
 
@@ -49,8 +54,10 @@ pub(super) enum Resync {
     None,
     /// The latency thought moved half a tick.
     Latency,
-    /// A tick goes without a frame, so the display shows the one it holds on it.
+    /// The display holds a frame more than it was given ticks for: a frame is dropped.
     Drain,
+    /// Both: lateness a drain did not end is the latency's.
+    LatencyAndDrain,
 }
 
 /// How late a presenter waiting for a time may wake.
@@ -73,6 +80,10 @@ pub(super) struct Ticks {
     latency_ns: u64,
     /// The last frames on the wrong tick: how, and how many in a row.
     votes: (Landed, u32),
+    /// Frames on their ticks still to come before a drain is forgotten (0: none to remember).
+    drained: u32,
+    /// A queued frame is among the last frames on the wrong tick.
+    run_queued: bool,
 }
 
 impl Ticks {
@@ -84,6 +95,8 @@ impl Ticks {
         off_run: 0,
         latency_ns: 0,
         votes: (Landed::OnTick, 0),
+        drained: 0,
+        run_queued: false,
     };
 
     /// Ticks of `tick_ns`, one of them at `shown_ns`.
@@ -97,6 +110,8 @@ impl Ticks {
             off_run: 0,
             latency_ns: 0,
             votes: (Landed::OnTick, 0),
+            drained: 0,
+            run_queued: false,
         }
     }
 
@@ -204,46 +219,76 @@ impl Ticks {
 
     /// A frame meant for a tick was shown on another, `how`: what the schedule does about it.
     ///
-    /// As a UART's receiver votes on a bit, one frame early or queued changes
-    /// nothing; [`VOTES`] in a row the same way do. A frame late by itself
-    /// leaves the display a frame more than it was given ticks for, which
-    /// costs a frame however it came, and resyncs at once.
-    pub(super) const fn landed(&mut self, how: Landed) -> Resync {
-        let run = match how {
+    /// One frame on the wrong tick changes nothing; [`VOTES`] in a row the
+    /// same way do, so a panel that holds every other frame a tick by its
+    /// own choice (a `ProMotion` panel's judder at 60 Hz) moves nothing.
+    /// Frames late with a queued one among them show a queue: it is drained
+    /// first. Late again right after, the lateness is the latency's: it
+    /// grows half a tick, and the queue that left is drained too. Late with
+    /// none queued (a panel that shows each frame on its own tick), the
+    /// latency grows at once.
+    pub(super) const fn landed(&mut self, how: &Landed) -> Resync {
+        match how {
             Landed::OnTick => {
                 self.votes = (Landed::OnTick, 0);
-                return Resync::None;
-            }
-            // Late by itself costs a frame each time on a display that
-            // queues: the latency thought grows at once.
-            Landed::Late => VOTES,
-            _ if matches!(
-                (&how, &self.votes.0),
-                (Landed::Late, Landed::Late)
-                    | (Landed::Early, Landed::Early)
-                    | (Landed::Queued, Landed::Queued)
-            ) =>
-            {
-                self.votes.1 + 1
-            }
-            _ => 1,
-        };
-        if run < VOTES {
-            self.votes = (how, run);
-            return Resync::None;
-        }
-        self.votes = (Landed::OnTick, 0);
-        match how {
-            Landed::Late => {
-                self.latency_ns = self.latency_ns.saturating_add(self.tick_ns / 2);
-                Resync::Latency
+                self.drained = self.drained.saturating_sub(1);
+                Resync::None
             }
             Landed::Early => {
+                let run = if matches!(self.votes.0, Landed::Early) {
+                    self.votes.1 + 1
+                } else {
+                    1
+                };
+                if run < VOTES {
+                    self.votes = (Landed::Early, run);
+                    return Resync::None;
+                }
+                self.votes = (Landed::OnTick, 0);
                 self.latency_ns = self.latency_ns.saturating_sub(self.tick_ns / 2);
                 Resync::Latency
             }
-            Landed::Queued => Resync::Drain,
-            Landed::OnTick => Resync::None,
+            Landed::Late | Landed::Queued => {
+                let behind = matches!(self.votes.0, Landed::Late | Landed::Queued);
+                let (first_late, run) = if behind {
+                    (matches!(self.votes.0, Landed::Late), self.votes.1 + 1)
+                } else {
+                    self.run_queued = false;
+                    (matches!(how, Landed::Late), 1)
+                };
+                if matches!(how, Landed::Queued) {
+                    self.run_queued = true;
+                }
+                if run < VOTES {
+                    self.votes = (
+                        if first_late {
+                            Landed::Late
+                        } else {
+                            Landed::Queued
+                        },
+                        run,
+                    );
+                    return Resync::None;
+                }
+                self.votes = (Landed::OnTick, 0);
+                if self.drained > 0 && first_late {
+                    // Late by itself again soon after a drain: the margin
+                    // is too thin for the latency, not a queue.
+                    self.drained = DRAIN_MEMORY;
+                    self.latency_ns = self.latency_ns.saturating_add(self.tick_ns / 2);
+                    if self.run_queued {
+                        Resync::LatencyAndDrain
+                    } else {
+                        Resync::Latency
+                    }
+                } else if self.run_queued {
+                    self.drained = DRAIN_MEMORY;
+                    Resync::Drain
+                } else {
+                    self.latency_ns = self.latency_ns.saturating_add(self.tick_ns / 2);
+                    Resync::Latency
+                }
+            }
         }
     }
 

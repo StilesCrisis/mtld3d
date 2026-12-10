@@ -347,6 +347,7 @@ fn on_promotion(
         display: Display::ProMotion {
             phase_ns: sim::PROMOTION_TICK_NS * phase / 8,
             told_ticks,
+            judder: false,
         },
         latency_ns,
         latency_jitter_ns: jitter_ns,
@@ -982,4 +983,44 @@ fn a_120_hz_clock_on_a_60_hz_display_misses_no_refresh_at_a_wrap() {
         }
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// A `ProMotion` panel that judders a 60 Hz game's frames adds no latency the pacer chose.
+///
+/// macOS keeps three and five ticks between such a panel's refreshes in
+/// turn, so every other frame is shown a tick late however early it comes.
+/// No time handed earlier changes that: the pacer keeps its frames where
+/// they were, at most a tick of aim and the tick the panel adds past their
+/// time and latency.
+#[test]
+fn a_juddering_promotion_panel_adds_no_latency() {
+    let tick = sim::PROMOTION_TICK_NS;
+    for latency in [100_000, MS, 2 * MS] {
+        let clock = ClockPeriod::from_hz(60, 1).expect("a rate");
+        let mut scenario = at_rate(clock, clock, 0, 0);
+        scenario.display = Display::ProMotion {
+            phase_ns: 0,
+            told_ticks: 2,
+            judder: true,
+        };
+        scenario.latency_ns = latency;
+        scenario.frames = 3000;
+        let run = sim::run(&scenario);
+        let mut late: Vec<u64> = run
+            .frames
+            .iter()
+            .skip(usize::try_from(sim::WARMUP).expect("small"))
+            .filter_map(|f| {
+                f.shown_ns()
+                    .map(|s| s.saturating_sub(f.ideal_ns() + latency))
+            })
+            .collect();
+        late.sort_unstable();
+        let worst = late[late.len() * 99 / 100];
+        assert!(
+            worst <= 2 * tick + 100_000,
+            "latency {latency}: p99 {worst} ns past each frame's time and latency (at most {} ns)",
+            2 * tick + 100_000
+        );
+    }
 }

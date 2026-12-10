@@ -271,6 +271,16 @@ pub struct PresentPacer {
     last_target_ns: u64,
     /// The time the last frame committed was handed (0: none).
     last_at_ns: u64,
+    /// The display holds a frame more than it was given ticks for: the next tick goes without one.
+    drain: bool,
+    /// The tick a drain leaves without a frame (0: none).
+    skip_ns: u64,
+    /// The last frame committed.
+    last_seq: u64,
+    /// The first frame committed after the schedule last resynced.
+    ///
+    /// Frames before it were aimed by the schedule it changed.
+    settle_seq: u64,
     /// The oldest frame waiting when the pacer last looked, and when it first saw it.
     seen: (u64, u64),
     /// Events for the presenter's log ([`Self::take_events`]).
@@ -280,8 +290,6 @@ pub struct PresentPacer {
 /// A committed frame the pacer follows until the display shows it.
 struct Followed {
     seq: u64,
-    /// The time it was handed.
-    at_ns: u64,
     /// The tick it was given (0: presented at its own time).
     expect_ns: u64,
 }
@@ -289,7 +297,6 @@ struct Followed {
 impl Followed {
     const EMPTY: Self = Self {
         seq: 0,
-        at_ns: 0,
         expect_ns: 0,
     };
 }
@@ -318,6 +325,10 @@ impl PresentPacer {
             last_shown_ns: 0,
             last_target_ns: 0,
             last_at_ns: 0,
+            drain: false,
+            skip_ns: 0,
+            last_seq: 0,
+            settle_seq: 0,
             seen: (0, 0),
             events: Vec::new(),
         }
@@ -413,6 +424,9 @@ impl PresentPacer {
     /// the band of leads gives way to the next, so the frames after it come
     /// at a lead the band allows.
     fn next_ticked(&mut self, frames: &mut impl WaitingFrames, now_ns: u64) -> Next {
+        if frames.count() == 0 {
+            return Next::Idle;
+        }
         let refresh = self.refresh_ns;
         let soonest = now_ns + commit_margin(refresh);
         let busy = self.busy_ns();
@@ -439,6 +453,20 @@ impl PresentPacer {
         let own = schedule.at_ns;
         let chosen = self.ticks.target(own, soonest);
         let target = chosen.max(not_before);
+        // A drain leaves the next tick without a frame, so the display shows
+        // the one it holds on it: every frame meant for it is dropped, and the
+        // frames after keep their own ticks.
+        if self.drain {
+            self.drain = false;
+            self.skip_ns = target;
+        }
+        if self.skip_ns != 0 {
+            if target <= self.skip_ns {
+                frames.drop_frame(0, Dropped::Superseded);
+                return self.next_ticked(frames, now_ns);
+            }
+            self.skip_ns = 0;
+        }
         // The first tick a frame of the latency thought makes.
         let slot = self.ticks.up(own + self.ticks.latency());
         if target > chosen && self.ticks.behind(own, target) && target > slot + tick {
@@ -519,10 +547,10 @@ impl PresentPacer {
         }
         self.last_target_ns = present.expect_ns;
         self.last_at_ns = present.schedule.at_ns;
+        self.last_seq = present.seq;
         let slot = (self.head + self.len) % FOLLOWED;
         self.followed[slot] = Followed {
             seq: present.seq,
-            at_ns: present.schedule.at_ns,
             expect_ns: present.expect_ns,
         };
         self.len += 1;
@@ -551,10 +579,10 @@ impl PresentPacer {
     /// The first frame shown places them. A frame aimed half a tick before
     /// its tick lands on it whatever error of under half a tick the latency
     /// thought has. Frames in a row on the wrong tick resync the schedule
-    /// ([`ticks::Ticks::landed`]): late or early by themselves, the latency
-    /// thought moves half a tick; late right behind the frame before, the
-    /// display holds a frame more than it was given, and a tick goes without
-    /// one.
+    /// ([`ticks::Ticks::landed`]): a queue is drained by a tick without a
+    /// frame, and lateness a drain did not end moves the latency thought half
+    /// a tick. Frames committed before a resync do not vote on the next.
+    ///
     /// [`ticks::OFF_TICKS_LIMIT`] in a row shown off the ticks show an
     /// adaptive display that refreshes between them: a `ProMotion` panel's
     /// 240 Hz clock is tried, and off that, frames are presented at their own
@@ -591,11 +619,15 @@ impl PresentPacer {
             return;
         }
         let late = shown_ns >= frame.expect_ns + grid / 2;
-        let how = if late && previous_ns != 0 && shown_ns < previous_ns + self.refresh_ns + grid / 2
-        {
+        // Queued: shown right behind the frame before, or a whole refresh or
+        // more past its tick, further than any latency under one carries it.
+        let queued = previous_ns != 0 && shown_ns < previous_ns + self.refresh_ns + grid / 2
+            || shown_ns >= frame.expect_ns + self.refresh_ns + grid / 2;
+        let how = if late && queued {
             ticks::Landed::Queued
-        } else if late && ready_ns > frame.at_ns {
-            // Its GPU work done after its time: late by it, not the latency.
+        } else if late && ready_ns + grid / 2 > frame.expect_ns {
+            // Its GPU work done into its tick's last half: late by it, not
+            // the latency.
             ticks::Landed::OnTick
         } else if late {
             ticks::Landed::Late
@@ -612,8 +644,17 @@ impl PresentPacer {
         ) {
             return;
         }
+        // Frames committed before the last resync were aimed by the schedule
+        // it changed: what they landed on says nothing of the new one.
+        if frame.seq < self.settle_seq {
+            return;
+        }
         let latency_before = self.ticks.latency();
-        match self.ticks.landed(how) {
+        let resync = self.ticks.landed(&how);
+        if !matches!(resync, ticks::Resync::None) {
+            self.settle_seq = self.last_seq + 1;
+        }
+        match resync {
             ticks::Resync::None => {}
             ticks::Resync::Latency => self.note(format!(
                 "tick resync #{}: latency {} us -> {} us",
@@ -621,12 +662,22 @@ impl PresentPacer {
                 latency_before / 1000,
                 self.ticks.latency() / 1000
             )),
+            ticks::Resync::LatencyAndDrain => {
+                self.note(format!(
+                    "tick resync #{}: latency {} us -> {} us, and a frame queued",
+                    frame.seq,
+                    latency_before / 1000,
+                    self.ticks.latency() / 1000
+                ));
+                self.drain = true;
+            }
             ticks::Resync::Drain => {
                 // The display holds a frame more than it was given ticks for
-                // (a refresh it lost): the next tick goes without one, and the
-                // display shows the one it holds on it.
+                // (a refresh it lost, or frames it took slower than they
+                // came): the next tick goes without a frame, and the display
+                // shows the one it holds on its tick.
                 self.note(format!("tick drain #{}: a frame queued", frame.seq));
-                self.last_target_ns = self.busy_ns() + self.refresh_ns;
+                self.drain = true;
             }
         }
     }
