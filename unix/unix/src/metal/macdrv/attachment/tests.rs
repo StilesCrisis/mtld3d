@@ -56,8 +56,8 @@ use super::{
     NewestSurface, UNDISPLAYED_PACED_LIMIT, all_on_layer, find, find_by_layer, live,
     next_clock_tick, next_unshown_release, publish_backing_scale, publish_screen_sizes,
     publish_shown_present, refreshes_between, register, request_client_surface,
-    request_cursor_kick_all, retain_newest_surface_on, takes_refresh,
-    test_address_block, undisplayed_run_edge, unregister,
+    request_cursor_kick_all, retain_newest_surface_on, takes_refresh, test_address_block,
+    undisplayed_run_edge, unregister,
 };
 use crate::metal::{
     command::PresentGeometry,

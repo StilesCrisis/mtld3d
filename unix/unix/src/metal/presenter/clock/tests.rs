@@ -61,6 +61,7 @@ fn window(hwnd: u64) -> (usize, Arc<Attachment>) {
             cursor_kick_sink: 0,
             client_surface_request_sink: 0,
             screen_sizes_sink: 0,
+            present_stats_sink: 0,
             client_surface: 0,
         },
     );
