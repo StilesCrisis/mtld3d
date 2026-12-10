@@ -14,6 +14,14 @@
 //! where the show thread waited for most of its drawables. A replay drives
 //! the same ring and queue with the drawable times a trace logged instead of
 //! the model's.
+//!
+//! The display keeps no queue: it shows each present at the first refresh
+//! its own asked-for time allows, so a refresh it loses delays one frame and
+//! the next are on time again. A compositor that holds a present arriving
+//! while it is behind until those before it are shown keeps a lost refresh
+//! as a refresh of latency for every frame after, until one is dropped; the
+//! window's pacer finds the frames landing late and drops one (a drain).
+//! The model does not exercise that: it is not covered here.
 
 use std::collections::VecDeque;
 
@@ -30,10 +38,27 @@ const SLOW_COPY: Duration = Duration::from_millis(10);
 const READY_AFTER_TICK: Duration = Duration::from_micros(45);
 /// The panel the traces came from.
 const PANEL_HZ: u32 = 120;
-/// The most a frame the show thread commits before its time waits from its tick to the panel.
+/// One refresh of the panel.
+const PANEL_REFRESH: Duration = Duration::from_nanos(1_000_000_000 / PANEL_HZ as u64);
+/// The most a frame committed before its time waits from its tick to the panel, once settled.
 ///
-/// The compositor's latency, the show headroom, and a refresh for the phase.
-const SETTLED_LATENCY: Duration = Duration::from_micros(16_000 + 4_000 + 8_334);
+/// The sum of four waits:
+///
+/// * [`pacing::HEADROOM_NS`], from the tick to the frame's own time, the
+///   earliest the pacer shows it: room for the game's frame to finish.
+/// * Half a refresh, the pacer's margin. It hands a present a time half a
+///   refresh before the refresh it is meant for ([`pacing`]'s `ticks`: never
+///   aim at an edge), so a present a few milliseconds early or late still
+///   lands on that refresh, and the refresh it means comes half a refresh or
+///   more after the frame's own time.
+/// * [`COMPOSITOR_LATENCY`], from the time a present asks for to the
+///   earliest refresh that can show it.
+/// * A refresh for the phase: the frame's own time falls anywhere between
+///   two refreshes.
+const SETTLED_LATENCY: Duration = Duration::from_nanos(pacing::HEADROOM_NS)
+    .saturating_add(Duration::from_nanos(500_000_000 / PANEL_HZ as u64))
+    .saturating_add(COMPOSITOR_LATENCY)
+    .saturating_add(PANEL_REFRESH);
 
 /// Where the show thread's drawables come from and its presents go.
 trait Screen {
@@ -41,6 +66,10 @@ trait Screen {
     fn next_drawable(&mut self, seq: u64, asked: Instant) -> Instant;
     /// When a present committed at `commit` that asked for `at` is shown.
     fn present(&mut self, commit: Instant, at: Instant) -> Instant;
+    /// The `presentedTime` Metal reports for a present shown at `shown`.
+    fn presented_time(&self, shown: Instant) -> Instant {
+        shown
+    }
 }
 
 /// The modelled display.
@@ -78,7 +107,8 @@ impl Display {
 
     /// How much later than the earliest refresh its tick allows a frame shown at `shown` was.
     fn behind(&self, clock: PresentClock, tick: Instant, shown: Instant) -> Duration {
-        let earliest = self.refresh_at_or_after(clock.show_target(tick, tick) + COMPOSITOR_LATENCY);
+        let headroom = Duration::from_nanos(pacing::HEADROOM_NS.min(clock.period_ns()));
+        let earliest = self.refresh_at_or_after(tick + headroom + COMPOSITOR_LATENCY);
         shown.saturating_duration_since(earliest)
     }
 }
@@ -116,6 +146,17 @@ impl Screen for Display {
         self.shown_at.push(shown);
         shown
     }
+
+    /// The refresh at or after the asked-for time that the frame was shown on.
+    ///
+    /// The compositor's latency is not in it.
+    /// Measured on a 60 Hz and a 120 Hz panel, `presentedTime` falls within
+    /// a refresh of the time a present asks for; the compositor's latency is
+    /// how long it keeps the drawable, which this model folds into the shown
+    /// time to run the pool dry.
+    fn presented_time(&self, shown: Instant) -> Instant {
+        self.refresh_at_or_after(shown.checked_sub(COMPOSITOR_LATENCY).unwrap_or(shown))
+    }
 }
 
 /// The time each frame got its drawable in a trace, by `seq`.
@@ -142,14 +183,20 @@ struct Run<S> {
     state: ClockState,
     screen: S,
     copy: Duration,
+    /// The moment the model's host clock reads 1 s at, so every time it hands the pacer is past 0.
+    origin: Instant,
     /// When each queued frame was queued, oldest first, beside the real queue.
     queued_at: VecDeque<Instant>,
-    /// When the show thread finished its last frame.
+    /// When the show thread next asks its pacer: after its last frame, or when a wait ends.
     idle_from: Instant,
-    /// The frame the show thread waits for a drawable for, and when it gets one.
-    holding: Option<(ClockFrame, Instant)>,
+    /// Whether the show thread waits as its pacer asked, so a newer frame queued wakes it.
+    deferred: bool,
+    /// The frame waiting on a drawable, the time its pacer gave, and when the drawable comes.
+    holding: Option<(ClockFrame, Instant, Instant)>,
     /// When each copy committed and not completed completes.
     copies: Vec<Instant>,
+    /// Reports not yet given to the pacer: a frame's `seq`, when it was shown, when committed.
+    reports: VecDeque<(u64, Instant, Instant)>,
     /// Each shown frame: its `seq`, its tick, and when the display showed it.
     shown: Vec<(u64, Instant, Instant)>,
     /// Each frame dropped after the rate rule, with why.
@@ -165,39 +212,98 @@ impl<S: Screen> Run<S> {
             state: ClockState::new(),
             screen,
             copy,
+            origin: start
+                .checked_sub(Duration::from_secs(1))
+                .expect("the test started a second after boot"),
             queued_at: VecDeque::new(),
             idle_from: start,
+            deferred: false,
             holding: None,
             copies: Vec::new(),
+            reports: VecDeque::new(),
             shown: Vec::new(),
             dropped: Vec::new(),
             most_queued: 0,
         }
     }
 
+    /// `at` on the model's host clock, in ns.
+    fn ns(&self, at: Instant) -> u64 {
+        u64::try_from(at.saturating_duration_since(self.origin).as_nanos()).expect("fits u64")
+    }
+
+    /// The moment the model's host clock reads `ns`.
+    fn instant(&self, ns: u64) -> Instant {
+        self.origin + Duration::from_nanos(ns)
+    }
+
+    /// Hand the pacer the reports of the frames shown by `now`, as presented handlers do.
+    fn report_until(&mut self, now: Instant) {
+        while let Some(&(seq, shown, committed)) = self.reports.front()
+            && shown <= now
+        {
+            self.reports.pop_front();
+            let (shown_ns, committed_ns) = (self.ns(shown), self.ns(committed));
+            self.state
+                .report(Arc::as_ptr(&self.att), seq, shown_ns, committed_ns);
+        }
+    }
+
     /// Run the show thread and the copies up to `to`.
+    ///
+    /// The show thread asks the window's pacer about the oldest frame, as
+    /// `take` does: a frame it drops leaves the queue, a frame it waits on is
+    /// asked about again when the wait ends or a newer frame is queued, and a
+    /// frame it shows gets a drawable and is presented at the time it gave.
     fn advance(&mut self, to: Instant) {
         loop {
-            if let Some((frame, drawable_at)) = self.holding.take() {
+            if let Some((frame, at, drawable_at)) = self.holding.take() {
                 if drawable_at > to {
-                    self.holding = Some((frame, drawable_at));
+                    self.holding = Some((frame, at, drawable_at));
                     break;
                 }
-                let at = frame.clock.show_target(frame.tick, drawable_at);
-                let shown = self.screen.present(drawable_at, at);
+                let shown = self.screen.present(drawable_at, at.max(drawable_at));
                 self.shown.push((frame.seq, frame.tick, shown));
+                self.reports
+                    .push_back((frame.seq, self.screen.presented_time(shown), drawable_at));
                 self.copies.push(drawable_at + self.copy);
                 commit_copy(&self.state, &frame, || {});
                 self.idle_from = drawable_at;
                 continue;
             }
-            let Some(queued) = self.queued_at.pop_front() else {
+            let Some(&queued) = self.queued_at.front() else {
                 break;
             };
-            let taken = self.idle_from.max(queued);
-            let frame = self.state.lock().take_front().expect("a queued frame");
-            let drawable_at = self.screen.next_drawable(frame.seq, taken);
-            self.holding = Some((frame, drawable_at));
+            let asked = self.idle_from.max(queued);
+            if asked > to {
+                break;
+            }
+            self.report_until(asked);
+            self.deferred = false;
+            let pacing = self.state.lock().pace(self.ns(asked));
+            match pacing {
+                Some(Pacing::Show(at_ns)) => {
+                    self.queued_at.pop_front();
+                    let frame = self.state.lock().take_front().expect("a queued frame");
+                    let drawable_at = self.screen.next_drawable(frame.seq, asked);
+                    self.holding = Some((frame, self.instant(at_ns), drawable_at));
+                }
+                Some(Pacing::Discard) => {
+                    self.queued_at.pop_front();
+                    let mut inner = self.state.lock();
+                    let frame = inner.queue.pop_front().expect("a queued frame");
+                    inner.free(&frame.att, frame.slot);
+                    drop(inner);
+                    self.dropped.push((frame.seq, "drop-paced"));
+                    self.idle_from = asked;
+                }
+                Some(Pacing::Defer(until_ns)) => {
+                    assert!(until_ns > self.ns(asked), "a wait ends later");
+                    self.idle_from = self.instant(until_ns);
+                    self.deferred = true;
+                }
+                None => break,
+            }
         }
         let before = self.copies.len();
         self.copies.retain(|&completes| completes > to);
@@ -209,14 +315,15 @@ impl<S: Screen> Run<S> {
     /// The presenter's claim at `at` for frame `seq` with tick `tick`, and its queueing.
     fn claim(&mut self, seq: u64, tick: Instant, clock: PresentClock, at: Instant) {
         self.advance(at);
+        let tick_ns = self.ns(tick);
         let claimed = {
             let mut inner = self.state.lock();
             self.most_queued = self.most_queued.max(inner.queue.len());
             let claimed = inner.claim_slot(&self.att);
             if let Ok((slot, _)) = claimed {
-                inner
-                    .queue
-                    .push_back(frame_at(&self.att, seq, slot, tick, clock));
+                let mut frame = frame_at(&self.att, seq, slot, tick, clock);
+                frame.tick_ns = tick_ns;
+                inner.queue.push_back(frame);
             }
             claimed
         };
@@ -227,6 +334,10 @@ impl<S: Screen> Run<S> {
                     self.dropped.push((overtaken.seq, "drop-overtaken"));
                 }
                 self.queued_at.push_back(at);
+                // A newer frame queued ends a wait the pacer asked for.
+                if self.deferred {
+                    self.idle_from = self.idle_from.min(at);
+                }
             }
             Err(outcome) => self.dropped.push((seq, outcome)),
         }
@@ -390,11 +501,13 @@ fn after_a_stall_a_clock_above_the_panel_rate_keeps_a_refresh_of_backlog() {
     }
 }
 
-/// 119.98218 on 120 drops nothing: each phase crossing shows one frame for two refreshes.
+/// 119.98218 on 120 drops nothing once settled: a phase crossing shows a frame for two refreshes.
 ///
 /// The clock gives the panel one frame less than it has refreshes every
 /// 56 seconds, so one refresh per crossing has no new frame; nothing else
-/// is lost, and the latency stays in its settled range. A copy that
+/// is lost after the first second, in which the window's pacer learns the
+/// display and drains what it finds queued, and the latency stays in its
+/// settled range. A copy that
 /// completes behind the next frame's draws changes nothing: its slot was
 /// free at its commit.
 #[test]
@@ -404,8 +517,15 @@ fn a_clock_just_below_the_panel_rate_drops_nothing_at_a_phase_crossing() {
     for (copy, hwnd) in [(FAST_COPY, 0x72), (SLOW_COPY, 0x79)] {
         let clock = clock_at(119_982_180);
         let run = run_clock_with(hwnd, clock, Display::at(start, 3), 130, start, copy);
-        assert_eq!(run.dropped, [], "{copy:?}");
-        let crossings = refreshes_without_a_frame(&run.shown, refresh, start);
+        assert!(
+            run.dropped
+                .iter()
+                .all(|&(seq, outcome)| seq < 120 && outcome == "drop-paced"),
+            "{copy:?}: {:?}",
+            run.dropped
+        );
+        let settled = start + Duration::from_secs(1);
+        let crossings = refreshes_without_a_frame(&run.shown, refresh, settled);
         assert_eq!(crossings.len(), 2, "{copy:?}: {crossings:?}");
         assert!(
             crossings
@@ -455,7 +575,8 @@ fn after_a_stall(
 ///
 /// The frames the show thread had committed or held when the panel
 /// stalled are shown late, a refresh apart; the ring meanwhile keeps the
-/// newest frames, the older ones giving way at each claim, so the next
+/// newest frames, the older ones giving way at each claim or dropped by the
+/// window's pacer as it drains what the display left queued, so the next
 /// frame is shown at its settled latency.
 #[test]
 fn after_a_stall_the_clock_shows_a_few_stale_frames_and_is_back() {
@@ -472,10 +593,12 @@ fn after_a_stall_the_clock_shows_a_few_stale_frames_and_is_back() {
     assert!(
         run.dropped
             .iter()
-            .all(|(_, outcome)| *outcome == "drop-overtaken")
+            .all(|(_, outcome)| matches!(*outcome, "drop-overtaken" | "drop-paced")),
+        "{:?}",
+        run.dropped
     );
     let (run, behind, back_after) = after_a_stall(0x74, 59_940_000, outage);
-    assert_eq!(behind.len(), 4, "{behind:?}");
+    assert_eq!(behind.len(), 3, "{behind:?}");
     assert!(
         behind
             .iter()
@@ -486,7 +609,9 @@ fn after_a_stall_the_clock_shows_a_few_stale_frames_and_is_back() {
     assert!(
         run.dropped
             .iter()
-            .all(|(_, outcome)| *outcome == "drop-overtaken")
+            .all(|(_, outcome)| matches!(*outcome, "drop-overtaken" | "drop-paced")),
+        "{:?}",
+        run.dropped
     );
 }
 

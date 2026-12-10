@@ -73,12 +73,14 @@ fn frame_at(
     tick: Instant,
     clock: PresentClock,
 ) -> ClockFrame {
+    let (now, host_now) = host_clock_now();
     ClockFrame {
         seq,
         att: Arc::clone(att),
         layer: MetalHandle::NULL,
         slot,
         tick,
+        tick_ns: host_seconds_to_ns(host_seconds_at(tick, now, host_now)),
         clock,
         source: (640, 480),
     }
@@ -600,4 +602,82 @@ fn a_clock_at_144_on_120_shows_one_frame_per_refresh_for_a_minute() {
             .all(|pair| pair[1] - pair[0] <= period * 2 + Duration::from_nanos(1)),
         "no two ticks in a row are dropped"
     );
+}
+
+/// A window's pacer is handed that window's frames alone, oldest first.
+#[test]
+fn a_windows_pacer_is_handed_its_own_frames_alone() {
+    let (view_a, a) = window(0x60);
+    let (view_b, b) = window(0x61);
+    let clock = ClockState::new();
+    queue(&clock, &b, 1, 0);
+    queue(&clock, &a, 2, 0);
+    queue(&clock, &b, 3, 1);
+    queue(&clock, &a, 4, 1);
+    let seqs = |att: &Arc<Attachment>| -> Vec<u64> {
+        clock
+            .lock()
+            .waiting_of(att)
+            .iter()
+            .map(|frame| frame.seq)
+            .collect()
+    };
+    assert_eq!(seqs(&a), [2, 4]);
+    assert_eq!(seqs(&b), [1, 3]);
+    unregister(view_a);
+    unregister(view_b);
+}
+
+/// Whether a minute's `wait_for_change` on its own thread wakes once `change` runs.
+fn wakes_on(clock: &ClockState, change: impl FnOnce()) -> bool {
+    let (sender, receiver) = mpsc::channel();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            drop(wait_for_change(
+                clock,
+                clock.lock(),
+                Duration::from_secs(60),
+            ));
+            let _ = sender.send(());
+        });
+        assert!(receiver.recv_timeout(PARKED).is_err(), "the wait is parked");
+        change();
+        let woke = receiver.recv_timeout(WOKEN).is_ok();
+        if !woke {
+            // Let the waiter go, so the test fails instead of hanging.
+            clock.lock().stop = true;
+            clock.changed.notify_all();
+        }
+        woke
+    })
+}
+
+/// The show thread waiting on a frame wakes when that frame gives way to a newer one at a claim.
+#[test]
+fn a_wait_ends_when_the_frame_waited_on_gives_way() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        eprintln!("MTLCreateSystemDefaultDevice returned nil, skipping");
+        return;
+    };
+    let (view, att) = window(0x62);
+    let clock = ClockState::new();
+    for slot in 0..CLOCK_SLOTS {
+        queue(&clock, &att, slot as u64 + 1, slot);
+    }
+    assert!(wakes_on(&clock, || {
+        claim(&clock, &att, SIZE, FORMAT, &device).expect("the oldest gives way");
+    }));
+    assert_eq!(queued_seqs(&clock), [2, 3]);
+    unregister(view);
+}
+
+/// The show thread waiting on a frame wakes when a settle drops it.
+#[test]
+fn a_wait_ends_when_a_settle_drops_the_frame_waited_on() {
+    let (view, att) = window(0x63);
+    let clock = ClockState::new();
+    queue(&clock, &att, 1, 0);
+    assert!(wakes_on(&clock, || settle(&clock, Some(&att))));
+    assert_eq!(queued_seqs(&clock), [] as [u64; 0]);
+    unregister(view);
 }

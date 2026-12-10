@@ -265,6 +265,11 @@ pub struct Attachment {
     /// reconciliation that finds the window on another display; each writes
     /// its own half. Read by the presenter per present.
     present_clock_bits: AtomicU64,
+    /// Whether the display under the window varies its refresh (`ProMotion`, Adaptive-Sync).
+    ///
+    /// Written with the display's rate, read by the show thread's pacer: an
+    /// adaptive panel shows frames on a finer grid than its refresh, or on none.
+    display_adaptive: AtomicBool,
     /// Where the present clock's ticks are counted from, `None` until the first clocked present.
     ///
     /// Locked by the presenter of each device presenting into the window, for
@@ -355,6 +360,7 @@ impl Attachment {
             unshown_release_ns: AtomicU64::new(0),
             undisplayed_paced: AtomicU32::new(0),
             present_clock_bits: AtomicU64::new(0),
+            display_adaptive: AtomicBool::new(false),
             clock_schedule: Mutex::new(None),
             clock_rings: Mutex::new(ClockRings::new()),
             present_pacing_bits: AtomicU64::new(latches.pacing_bits),
@@ -671,6 +677,16 @@ impl Attachment {
     /// Set the display's precise rate in micro-hertz, and keep the clock's.
     pub fn set_display_rate(&self, display_micro_hz: u32) {
         self.update_clock(|rate, _| (rate, display_micro_hz));
+    }
+
+    /// Whether the display under the window varies its refresh.
+    pub fn display_adaptive(&self) -> bool {
+        self.display_adaptive.load(Ordering::Relaxed)
+    }
+
+    /// Note whether the display under the window varies its refresh.
+    pub fn set_display_adaptive(&self, adaptive: bool) {
+        self.display_adaptive.store(adaptive, Ordering::Relaxed);
     }
 
     /// Rewrite the clock word's halves with `update(rate, display)`.

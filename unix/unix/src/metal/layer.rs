@@ -22,15 +22,6 @@ use super::bounded_cast;
 /// (5 ppm), a 144 Hz clock on a 120 Hz one does not.
 const RATE_TOLERANCE: f64 = 50e-6;
 
-/// How long after its tick a clocked frame asks the display to show it.
-///
-/// The show thread commits a frame as soon as it has a drawable, mostly a
-/// period or more before the tick, so the target time follows from the tick
-/// alone and the commit's jitter does not pick the refresh. Never more than
-/// one clock period ([`PresentClock::show_target`]). 6.25 ms is no steadier
-/// and 2.5 ms later to the screen.
-const CLOCK_SHOW_HEADROOM: Duration = Duration::from_millis(4);
-
 /// Drawables the layer hands out before one has to come back from the display.
 ///
 /// Three explicit drawables; two starves at 120 Hz under jitter. The count is
@@ -190,18 +181,24 @@ impl PresentClock {
         Duration::try_from_secs_f64(refresh_secs).ok()
     }
 
-    /// When a frame with tick `tick`, committed at `now`, asks to be shown.
-    ///
-    /// The tick plus [`CLOCK_SHOW_HEADROOM`], capped at one clock period, so
-    /// the target follows from the tick alone. A frame committed later than
-    /// that targets `now`, the next refresh: never a time in the past.
+    /// The clock's period in ns.
     #[must_use]
-    pub fn show_target(self, tick: Instant, now: Instant) -> Instant {
-        let headroom = Duration::try_from_secs_f64(self.period_secs())
-            .map_or(CLOCK_SHOW_HEADROOM, |period| {
-                period.min(CLOCK_SHOW_HEADROOM)
-            });
-        tick.checked_add(headroom).unwrap_or(tick).max(now)
+    pub fn period_ns(self) -> u64 {
+        Duration::try_from_secs_f64(self.period_secs()).map_or(0, |period| {
+            u64::try_from(period.as_nanos()).unwrap_or(u64::MAX)
+        })
+    }
+
+    /// The display's refresh period in ns; 0 while its rate is unknown.
+    #[must_use]
+    pub fn refresh_ns(self) -> u64 {
+        if self.display_micro_hz == 0 {
+            return 0;
+        }
+        Duration::try_from_secs_f64(1.0 / micro_hertz::hz(self.display_micro_hz))
+            .map_or(0, |refresh| {
+                u64::try_from(refresh.as_nanos()).unwrap_or(u64::MAX)
+            })
     }
 }
 
