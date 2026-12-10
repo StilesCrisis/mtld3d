@@ -44,6 +44,17 @@ pub type BlockingFn = unsafe extern "C" fn(user: *mut c_void);
 pub type PerformanceCounterFn = unsafe extern "C" fn(user: *mut c_void, media_time: f64) -> u64;
 /// `D3D9MetalHost::key_down`: whether a key, by Windows virtual-key code, is held.
 pub type KeyDownFn = unsafe extern "C" fn(user: *mut c_void, vkey: i32) -> i32;
+/// `D3D9MetalHost::frame_shown`: when the display showed a frame the present clock paced.
+pub type FrameShownFn = unsafe extern "C" fn(
+    user: *mut c_void,
+    hwnd: *mut c_void,
+    tick_ns: u64,
+    target_ns: u64,
+    shown_ns: u64,
+);
+/// `D3D9MetalHost::display_rate`: a window's display, its rate in µHz and whether it varies.
+pub type DisplayRateFn =
+    unsafe extern "C" fn(user: *mut c_void, hwnd: *mut c_void, adaptive: *mut i32) -> u32;
 
 /// One display mode a native host reports, `D3D9MetalDisplayMode` in the header.
 #[repr(C)]
@@ -76,6 +87,10 @@ pub struct NativeHost {
     pub performance_counter: Option<PerformanceCounterFn>,
     /// Whether a key is held, for `GetAsyncKeyState`; absent reads every key as up.
     pub key_down: Option<KeyDownFn>,
+    /// Told each clocked frame's tick, target and shown time; absent for none.
+    pub frame_shown: Option<FrameShownFn>,
+    /// The rate and kind of a window's display; absent for the first mode's, fixed.
+    pub display_rate: Option<DisplayRateFn>,
 }
 
 // The C layout `d3d9metal.h` declares, on the 64-bit hosts the build serves.
@@ -91,7 +106,9 @@ const _: () = {
     assert!(core::mem::offset_of!(NativeHost, mode_count) == 64);
     assert!(core::mem::offset_of!(NativeHost, performance_counter) == 72);
     assert!(core::mem::offset_of!(NativeHost, key_down) == 80);
-    assert!(size_of::<NativeHost>() == 88);
+    assert!(core::mem::offset_of!(NativeHost, frame_shown) == 88);
+    assert!(core::mem::offset_of!(NativeHost, display_rate) == 96);
+    assert!(size_of::<NativeHost>() == 104);
 };
 
 /// The display mode a host that names none reports, in pixels and Hz.
@@ -191,6 +208,34 @@ impl NativeHost {
         Some(unsafe { call(self.user, media_time) })
     }
 
+    /// Tell the host when the display showed a frame the present clock paced into `hwnd`.
+    ///
+    /// Times are host-clock nanoseconds; `shown_ns` 0 is a frame dropped or
+    /// never shown. Nothing when the host installed no `frame_shown`.
+    pub fn frame_shown(&self, hwnd: u64, tick_ns: u64, target_ns: u64, shown_ns: u64) {
+        if let Some(call) = self.frame_shown {
+            let hwnd = core::ptr::without_provenance_mut(usize::try_from(hwnd).unwrap_or(0));
+            // SAFETY: `install`'s contract: the callback stays callable from
+            // any thread for the process.
+            unsafe { call(self.user, hwnd, tick_ns, target_ns, shown_ns) };
+        }
+    }
+
+    /// The display `hwnd` is on: its rate in micro-hertz and whether it varies its refresh.
+    ///
+    /// `None` when the host installed no `display_rate` or does not know the
+    /// rate.
+    #[must_use]
+    pub fn display_rate(&self, hwnd: u64) -> Option<(u32, bool)> {
+        let call = self.display_rate?;
+        let hwnd = core::ptr::without_provenance_mut(usize::try_from(hwnd).unwrap_or(0));
+        let mut adaptive = 0;
+        // SAFETY: `install`'s contract: the callback stays callable from any
+        // thread for the process; `adaptive` is a live local.
+        let rate = unsafe { call(self.user, hwnd, &raw mut adaptive) };
+        (rate != 0).then_some((rate, adaptive != 0))
+    }
+
     /// Whether the host installed a `key_down`, so its keyboard can be read.
     #[must_use]
     pub const fn has_key_down(&self) -> bool {
@@ -239,6 +284,8 @@ pub unsafe fn install(host: *const NativeHost) -> Result<(), InstallError> {
         mode_count: 0,
         performance_counter: None,
         key_down: None,
+        frame_shown: None,
+        display_rate: None,
     };
     // SAFETY: the caller's contract makes `size` readable first.
     let size = unsafe { core::ptr::read_unaligned(host.cast::<u32>()) };

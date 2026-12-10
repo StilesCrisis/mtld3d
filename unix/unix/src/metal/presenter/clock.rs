@@ -733,6 +733,8 @@ fn show(
 /// Drop `frame` unshown: trace it, log the window's first drop, free its slot.
 fn finish(clock: &ClockState, frame: ClockFrame, outcome: &str) {
     log_drop(&frame, outcome);
+    #[cfg(feature = "presentation-pacer")]
+    presentation_pacer::tell_host(&frame.att, frame.tick_ns, frame.tick_ns, 0);
     free_slot(clock, &frame.att, frame.slot);
     drop(frame);
 }

@@ -3,7 +3,10 @@ use std::sync::Mutex;
 
 use mtld3d_types::D3DPRESENT_PARAMETERS;
 
-use super::{PresentParamsCall, PresentParamsSite, around_present_params, set_present_params_hook};
+use super::{
+    NativeHost, PresentParamsCall, PresentParamsSite, around_present_params,
+    set_present_params_hook,
+};
 
 /// One call of the hook, as the hook saw it.
 ///
@@ -162,4 +165,75 @@ fn null_parameters_skip_the_hook() {
     unsafe { set_present_params_hook(None, core::ptr::null_mut()) };
     assert_eq!(hr, 3);
     assert!(SEEN.lock().unwrap().is_empty());
+}
+
+/// One `frame_shown` call: user, hwnd, tick, target, shown.
+type Frame = (usize, usize, u64, u64, u64);
+
+/// What a `frame_shown` callback heard.
+static FRAMES: Mutex<Vec<Frame>> = Mutex::new(Vec::new());
+
+unsafe extern "C" fn frame_shown(
+    user: *mut c_void,
+    hwnd: *mut c_void,
+    tick_ns: u64,
+    target_ns: u64,
+    shown_ns: u64,
+) {
+    FRAMES
+        .lock()
+        .unwrap()
+        .push((user as usize, hwnd as usize, tick_ns, target_ns, shown_ns));
+}
+
+/// A table with no callbacks but `frame_shown`, when given one, for `user`.
+fn table(user: usize, shown: Option<super::FrameShownFn>) -> NativeHost {
+    NativeHost {
+        size: u32::try_from(size_of::<NativeHost>()).unwrap(),
+        user: core::ptr::without_provenance_mut(user),
+        metal_layer: None,
+        blocking_begin: None,
+        blocking_end: None,
+        vendor_id: 0,
+        device_id: 0,
+        cache_dir: core::ptr::null(),
+        modes: core::ptr::null(),
+        mode_count: 0,
+        performance_counter: None,
+        key_down: None,
+        frame_shown: shown,
+        display_rate: None,
+    }
+}
+
+#[test]
+fn a_host_hears_each_shown_frame_with_its_user_and_window() {
+    FRAMES.lock().unwrap().clear();
+    let host = table(0x77, Some(frame_shown));
+    host.frame_shown(0x1234, 100, 104, 116);
+    host.frame_shown(0x1234, 200, 200, 0);
+    assert_eq!(
+        *FRAMES.lock().unwrap(),
+        [(0x77, 0x1234, 100, 104, 116), (0x77, 0x1234, 200, 200, 0)]
+    );
+    table(0x77, None).frame_shown(0x1234, 300, 304, 316);
+    assert_eq!(FRAMES.lock().unwrap().len(), 2);
+}
+
+unsafe extern "C" fn promotion(_user: *mut c_void, hwnd: *mut c_void, adaptive: *mut i32) -> u32 {
+    if hwnd.is_null() {
+        return 0;
+    }
+    // SAFETY: `display_rate` hands a live local.
+    unsafe { adaptive.write(1) };
+    120_000_000
+}
+
+#[test]
+fn a_hosts_display_rate_names_the_rate_and_kind_and_zero_reads_as_unknown() {
+    let mut host = table(0, None);
+    assert_eq!(host.display_rate(0x1234), None);
+    host.display_rate = Some(promotion);
+    assert_eq!(host.display_rate(0x1234), Some((120_000_000, true)));
+    assert_eq!(host.display_rate(0), None);
 }
