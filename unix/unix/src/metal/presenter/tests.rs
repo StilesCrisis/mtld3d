@@ -696,6 +696,7 @@ fn a_clocked_window_is_paced_at_the_clock_period() {
             cursor_kick_sink: 0,
             client_surface_request_sink: 0,
             screen_sizes_sink: 0,
+            present_stats_sink: 0,
             client_surface: 0,
         },
     );
