@@ -330,6 +330,37 @@ pub unsafe fn set_present_params_hook(hook: Option<PresentParamsHookFn>, user: *
         hook.map(|hook| (hook, user as usize));
 }
 
+/// The present clock's rate the host named, in micro-hertz (`d3d9metal_set_present_clock`).
+///
+/// `None` until the host names one, and `present.clock` sets the rate;
+/// `Some(0)` turns the clock off. A static on the process-wide argument, as
+/// [`HOST`]: one process has one host application, which names the rate for
+/// the device it is about to create or reset, from its present-parameters
+/// hook.
+static HOST_CLOCK: std::sync::Mutex<Option<u32>> = std::sync::Mutex::new(None);
+
+/// Name the present clock's period, `num / den` ns, over `present.clock`; `(0, 0)` for none.
+pub fn set_host_clock(num: u64, den: u64) {
+    let micro_hz = if num == 0 || den == 0 {
+        0
+    } else {
+        let rate =
+            (u128::from(den) * 1_000_000_000_000_000 + u128::from(num) / 2) / u128::from(num);
+        u32::try_from(rate).unwrap_or(u32::MAX)
+    };
+    *HOST_CLOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(micro_hz);
+}
+
+/// The rate the host named, in micro-hertz, or `None` while it named none.
+#[must_use]
+pub fn host_clock_micro_hz() -> Option<u32> {
+    *HOST_CLOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 /// What a present-parameters call hands the hook.
 pub struct PresentParamsSite {
     pub kind: PresentParamsCall,

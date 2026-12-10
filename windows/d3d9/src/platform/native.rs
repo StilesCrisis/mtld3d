@@ -218,6 +218,16 @@ pub unsafe extern "C" fn d3d9metal_set_present_params_hook(
     unsafe { mtld3d_core::native_host::set_present_params_hook(hook, user) };
 }
 
+/// `d3d9metal_set_present_clock`: the present clock's period, `num / den` ns, over `present.clock`.
+///
+/// `0, 0` turns the clock off. A device created or reset after it takes it,
+/// for every vsync interval `present.clock` clocks
+/// ([`mtld3d_core::native_host::set_host_clock`]).
+#[unsafe(export_name = "d3d9metal_set_present_clock")]
+pub extern "C" fn d3d9metal_set_present_clock(num: u64, den: u64) {
+    mtld3d_core::native_host::set_host_clock(num, den);
+}
+
 /// Where Lock memory comes from: the host's source once named, else the global allocator.
 pub fn lock_pages() -> PageSource {
     if mtld3d_lock_memory::has_source() {
