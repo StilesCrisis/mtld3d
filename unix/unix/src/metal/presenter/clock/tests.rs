@@ -465,13 +465,13 @@ struct TestPacer {
 const LEAD_NS: u64 = 5_000_000;
 
 impl FramePacer for TestPacer {
-    fn schedule(&mut self, _tick_ns: u64, _period_ns: u64, newer: bool, now_ns: u64) -> Schedule {
+    fn schedule(&mut self, _tick_ns: u64, _period_ns: u64, newer: bool, now_ns: u64) -> Pacing {
         if newer {
-            Schedule::Drop
+            Pacing::Discard
         } else if self.hold {
-            Schedule::Later(now_ns + 60_000_000_000)
+            Pacing::Defer(now_ns + 60_000_000_000)
         } else {
-            Schedule::At(now_ns + LEAD_NS)
+            Pacing::Show(now_ns + LEAD_NS)
         }
     }
 

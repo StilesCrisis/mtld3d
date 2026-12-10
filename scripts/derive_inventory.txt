@@ -9,7 +9,7 @@ unix/e2e/src/run.rs Loader Debug,Clone,PartialEq,Eq
 unix/frame-pacer/src/lib.rs DefaultPacer Clone,Copy,Debug,Default
 unix/frame-pacer/src/lib.rs HostTable Clone,Copy
 unix/frame-pacer/src/lib.rs Pacers Clone,Copy
-unix/frame-pacer/src/lib.rs Schedule Clone,Copy,Debug,PartialEq,Eq
+unix/frame-pacer/src/lib.rs Pacing Clone,Copy,Debug,PartialEq,Eq
 unix/shared/src/commands.rs BlitCommand Clone,Copy
 unix/shared/src/commands.rs BlitCommandType Clone,Copy,Debug,PartialEq,Eq,FromRepr
 unix/shared/src/commands.rs Command Clone,Copy

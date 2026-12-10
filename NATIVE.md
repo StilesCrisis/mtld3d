@@ -254,13 +254,13 @@ device, written in Rust against the `mtld3d-frame-pacer` crate
 (`unix/frame-pacer`):
 
 ```rust
-use mtld3d_frame_pacer::{FramePacer, HostTable, Schedule};
+use mtld3d_frame_pacer::{FramePacer, HostTable, Pacing};
 
 struct MyPacer;
 
 impl FramePacer for MyPacer {
-    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Schedule {
-        if newer { Schedule::Drop } else { Schedule::At(tick_ns + period_ns / 4) }
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Pacing {
+        if newer { Pacing::Discard } else { Pacing::Show(tick_ns + period_ns / 4) }
     }
     fn report(&mut self, tick_ns: u64, shown_ns: u64) {}
 }
@@ -290,18 +290,18 @@ of `mach_absolute_time` scaled to nanoseconds.
 frame waiting to be shown: `Present` returned it on `tick_ns`, the clock
 ticks every `period_ns` (0: unknown), it is `now_ns`, and `newer` says
 whether another frame waits behind it. It is asked when the frame
-reaches the front of the queue, and again after a `Later`, when that time
+reaches the front of the queue, and again after a `Defer`, when that time
 comes or a newer frame is queued. It answers:
 
 | Answer | Meaning |
 | --- | --- |
-| `At(t)` | Show the frame at `t`, or at once if that time has passed. |
-| `Drop` | Drop the frame unshown, and ask about the next. |
-| `Later(t)` | Ask again at `t`, or sooner if a newer frame is queued. |
+| `Pacing::Show(t)` | Show the frame at `t`, or at once if that time has passed. |
+| `Pacing::Discard` | Discard the frame unshown, and ask about the next. |
+| `Pacing::Defer(t)` | Ask again at `t`, or sooner if a newer frame is queued. |
 
 `report(tick_ns, shown_ns)` tells the pacer when the frame of `tick_ns`
 reached the screen: the drawable's `presentedTime`, or 0 when it never did.
-It comes once for every frame answered `At`, never for one dropped, from a
+It comes once for every frame shown, never for one discarded, from a
 Metal thread.
 
 The library makes one call at a time on each pacer, so a pacer needs no lock

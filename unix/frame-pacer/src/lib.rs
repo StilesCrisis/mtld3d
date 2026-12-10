@@ -20,22 +20,25 @@
 
 use core::ffi::c_void;
 
-/// When a clocked frame is shown.
+/// What happens to a clocked frame: a pacer's answer to `schedule`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Schedule {
+pub enum Pacing {
     /// Show it at this host time.
     ///
     /// The show thread copies the frame's ring slot onto a drawable and calls
     /// `presentDrawable atTime:` with this time, or with now if it has
     /// passed.
-    At(u64),
-    /// Drop it unshown.
+    Show(u64),
+    /// Discard it unshown.
     ///
     /// The show thread frees its ring slot and asks again about the next
     /// waiting frame.
-    Drop,
-    /// Ask again at this host time, or sooner if a newer frame arrives.
-    Later(u64),
+    Discard,
+    /// Decide later: ask again about it at this host time, or sooner if a newer frame arrives.
+    ///
+    /// This is not a time to show it: the pacer is asked again then, and
+    /// answers anew.
+    Defer(u64),
 }
 
 /// Decides when a present clock's frames are shown.
@@ -52,17 +55,17 @@ pub trait FramePacer: Send {
     /// The clock ticks every `period_ns` (0: unknown), it is `now_ns`, and
     /// `newer` says whether another frame waits behind it. Called on the
     /// show thread for the oldest frame in its queue: once when it reaches
-    /// the front, and again when a `Later` time passes or a newer frame is
+    /// the front, and again when a `Defer` time passes or a newer frame is
     /// queued. The thread holds no drawable when it asks.
     /// Must not block: every clocked frame of the device waits behind it.
-    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Schedule;
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Pacing;
 
     /// Report that the frame for `tick_ns` reached the screen at `shown_ns` (0: never).
     ///
     /// Called from the drawable's presented handler, on a Metal thread, with
     /// the drawable's `presentedTime`; 0 when the drawable was dropped before
     /// reaching the screen or the frame could not be shown at all. Called
-    /// once for every frame scheduled `At` a time, never for one dropped.
+    /// once for every frame it showed, never for one discarded.
     fn report(&mut self, tick_ns: u64, shown_ns: u64);
 }
 
@@ -93,8 +96,8 @@ impl DefaultPacer {
 }
 
 impl FramePacer for DefaultPacer {
-    fn schedule(&mut self, tick_ns: u64, period_ns: u64, _newer: bool, _now_ns: u64) -> Schedule {
-        Schedule::At(tick_ns.saturating_add(Self::headroom_ns(period_ns)))
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, _newer: bool, _now_ns: u64) -> Pacing {
+        Pacing::Show(tick_ns.saturating_add(Self::headroom_ns(period_ns)))
     }
 
     fn report(&mut self, _tick_ns: u64, _shown_ns: u64) {}
@@ -106,10 +109,10 @@ type Make = dyn Fn() -> Box<dyn FramePacer> + Send + Sync;
 /// The table's layout version; a library refuses a table of another.
 const ABI: u32 = 1;
 
-/// [`HostTable`]'s answers to `schedule`.
-const AT: u32 = 0;
-const DROP: u32 = 1;
-const LATER: u32 = 2;
+/// [`Pacing`] across the table.
+const SHOW: u32 = 0;
+const DISCARD: u32 = 1;
+const DEFER: u32 = 2;
 
 /// A host's pacers, as it passes them to `mtld3d_set_frame_pacer`.
 ///
@@ -139,10 +142,14 @@ pub struct HostTable {
 impl HostTable {
     /// The table of a host whose `make` gives each clocked device its pacer.
     ///
-    /// The table and `make` live for the rest of the process, as
-    /// libd3d9metal keeps them once named. `make` runs on each clocked
-    /// device's show thread as it starts; a device the host leaves to
-    /// mtld3d gets a [`DefaultPacer`].
+    /// A host makes one table, once, at startup, and names it to
+    /// `mtld3d_set_frame_pacer` before its first device; the library takes
+    /// no second table. The table and `make` are never freed: the library
+    /// keeps them for the rest of the process and calls `make` whenever a
+    /// clocked device's show thread starts, so there is no moment when they
+    /// could safely go. That is one small allocation per process. The pacers
+    /// `make` returns are not kept: each is dropped when its device's show
+    /// thread ends.
     #[must_use]
     pub fn new(make: impl Fn() -> Box<dyn FramePacer> + Send + Sync + 'static) -> &'static Self {
         let make: Box<Box<Make>> = Box::new(Box::new(make));
@@ -184,9 +191,9 @@ impl Pacers {
     /// A device's pacer, as the host's function gives it.
     #[must_use]
     pub fn make(&self) -> Box<dyn FramePacer> {
-        // SAFETY: `user` is the table's own pointer to the host's function.
-        // `pacers` accepts only a table of this crate's layout, which only
-        // `HostTable::new` makes, and nothing ever frees that function.
+        // SAFETY: the table came from `HostTable::new` (the contract of
+        // `mtld3d_set_frame_pacer`, which takes it), so `user` points at the
+        // host's function, which is never freed (`HostTable::new`).
         let pacer = unsafe { (self.table.make)(self.table.user) };
         Box::new(Remote {
             table: self.table,
@@ -206,7 +213,7 @@ struct Remote {
 unsafe impl Send for Remote {}
 
 impl FramePacer for Remote {
-    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Schedule {
+    fn schedule(&mut self, tick_ns: u64, period_ns: u64, newer: bool, now_ns: u64) -> Pacing {
         let mut at_ns = 0;
         // SAFETY: `pacer` came from `make` and is freed only when this
         // `Remote` drops; `&mut self` means no other call is using it now.
@@ -222,9 +229,9 @@ impl FramePacer for Remote {
             )
         };
         match kind {
-            DROP => Schedule::Drop,
-            LATER => Schedule::Later(at_ns),
-            _ => Schedule::At(at_ns),
+            DISCARD => Pacing::Discard,
+            DEFER => Pacing::Defer(at_ns),
+            _ => Pacing::Show(at_ns),
         }
     }
 
@@ -277,9 +284,9 @@ unsafe extern "C" fn host_schedule(
     // using (the caller's contract).
     let pacer = unsafe { &mut *pacer.cast::<Box<dyn FramePacer>>() };
     let (kind, at) = match pacer.schedule(tick_ns, period_ns, newer, now_ns) {
-        Schedule::At(at) => (AT, at),
-        Schedule::Drop => (DROP, 0),
-        Schedule::Later(at) => (LATER, at),
+        Pacing::Show(at) => (SHOW, at),
+        Pacing::Discard => (DISCARD, 0),
+        Pacing::Defer(at) => (DEFER, at),
     };
     // SAFETY: `at_ns` points at a `u64` this call may write (the caller's contract).
     unsafe { at_ns.write(at) };

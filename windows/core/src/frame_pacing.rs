@@ -9,7 +9,7 @@
 use std::sync::{Mutex, PoisonError};
 
 use mtld3d_frame_pacer::Pacers;
-pub use mtld3d_frame_pacer::{DefaultPacer, FramePacer, HostTable, Schedule};
+pub use mtld3d_frame_pacer::{DefaultPacer, FramePacer, HostTable, Pacing};
 
 /// The host's pacers, named once by `mtld3d_set_frame_pacer`.
 ///

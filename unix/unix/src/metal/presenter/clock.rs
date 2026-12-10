@@ -38,7 +38,7 @@ use std::{
 };
 
 use block2::RcBlock;
-use mtld3d_core::frame_pacing::{self, DefaultPacer, FramePacer, Schedule};
+use mtld3d_core::frame_pacing::{self, DefaultPacer, FramePacer, Pacing};
 use mtld3d_shared::{
     mtl_handle::{CAMetalLayerKind, MTLCommandQueueKind, MetalHandle},
     perf::NanosSetTimer,
@@ -644,11 +644,11 @@ fn take(clock: &ClockState) -> Option<(ClockFrame, Instant)> {
         let now_ns = host_seconds_to_ns(host_now);
         let schedule = clock.pacer().schedule(front.1, front.2, newer, now_ns);
         match schedule {
-            Schedule::At(at_ns) => {
+            Pacing::Show(at_ns) => {
                 let at = instant_at(at_ns, now, now_ns);
                 return inner.take_front().map(|frame| (frame, at));
             }
-            Schedule::Drop => {
+            Pacing::Discard => {
                 let Some(frame) = inner.queue.pop_front() else {
                     continue;
                 };
@@ -659,7 +659,7 @@ fn take(clock: &ClockState) -> Option<(ClockFrame, Instant)> {
                 drop(frame);
                 inner = clock.lock();
             }
-            Schedule::Later(until_ns) => {
+            Pacing::Defer(until_ns) => {
                 let wait = Duration::from_nanos(until_ns.saturating_sub(now_ns));
                 inner = clock
                     .changed
