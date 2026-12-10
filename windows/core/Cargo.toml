@@ -8,6 +8,7 @@ description.workspace = true
 authors.workspace = true
 
 [dependencies]
+mtld3d-frame-pacer = { workspace = true }
 mtld3d-shared = { workspace = true }
 mtld3d-types = { workspace = true }
 bitflags = { workspace = true }
