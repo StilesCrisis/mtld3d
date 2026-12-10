@@ -109,6 +109,26 @@ typedef struct D3D9MetalHost {
      * Present.
      */
     int32_t (*key_down)(void *user, int32_t vkey);
+    /*
+     * Optional: a frame the present clock paced into window hwnd. tick_ns is
+     * the tick its Present returned on, target_ns the time it was asked to
+     * be shown at (the tick, for a frame dropped), and shown_ns when the
+     * display showed it, or 0 for a frame dropped or never shown; all on the
+     * host clock (mach_absolute_time in ns). Called once a frame, from the
+     * show thread or a thread Metal runs presented handlers on, never while
+     * the layer holds a lock the host may wait on.
+     */
+    void (*frame_shown)(void *user, void *hwnd, uint64_t tick_ns, uint64_t target_ns,
+                        uint64_t shown_ns);
+    /*
+     * Optional: the refresh rate in micro-hertz of the display hwnd is on,
+     * and in *adaptive nonzero when that display varies its refresh (a
+     * ProMotion panel, Adaptive-Sync), read when a device attaches to the
+     * window (CreateDevice, Reset). The present clock thins its ticks to this
+     * rate and paces its frames to it. 0 for unknown, or NULL, takes the rate
+     * of the first display mode and a fixed refresh.
+     */
+    uint32_t (*display_rate)(void *user, void *hwnd, int32_t *adaptive);
 } D3D9MetalHost;
 
 /* d3d9metal_init results. */

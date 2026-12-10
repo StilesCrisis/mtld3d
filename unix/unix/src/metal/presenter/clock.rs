@@ -668,6 +668,7 @@ fn show_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLCommandQ
     };
     if let Err(outcome) = show(record, queue, &frame, at) {
         clock.report(Arc::as_ptr(&frame.att), frame.seq, 0, 0);
+        tell_host(&frame.att, frame.tick_ns, frame.tick_ns, 0);
         finish(clock, frame, outcome);
     }
     true
@@ -706,6 +707,7 @@ fn take(clock: &ClockState) -> Option<(ClockFrame, Instant)> {
                 drop(inner);
                 clock.changed.notify_all();
                 log_drop(&frame, "drop-paced");
+                tell_host(&frame.att, frame.tick_ns, frame.tick_ns, 0);
                 drop(frame);
                 inner = clock.lock();
             }
@@ -807,7 +809,12 @@ fn show(
         &drawable,
         record,
         &frame.att,
-        (frame.seq, host_seconds_to_ns(host_now)),
+        &Shown {
+            seq: frame.seq,
+            committed_ns: host_seconds_to_ns(host_now),
+            tick_ns: frame.tick_ns,
+            target_ns: host_seconds_to_ns(show_at),
+        },
     );
     cb.presentDrawable_atTime(ProtocolObject::from_ref(&*drawable), show_at);
     frame
@@ -844,9 +851,20 @@ fn show(
     Ok(())
 }
 
-/// Tell the pacer of `att`'s frames when the display showed `drawable`.
+/// A clocked frame on its way to the display, as its presented handler reports it.
+struct Shown {
+    /// The window's frame number.
+    seq: u64,
+    /// When its copy committed, host-clock ns.
+    committed_ns: u64,
+    /// The tick its `Present` returned on, host-clock ns.
+    tick_ns: u64,
+    /// The time it was asked to be shown at, host-clock ns.
+    target_ns: u64,
+}
+
+/// Tell the pacer of `att`'s frames, and the host, when the display showed `drawable`.
 ///
-/// The drawable carries the window's frame `seq`, committed at `committed_ns`.
 /// The presented handler runs on a Metal thread once the drawable is shown
 /// or dropped (`presentedTime` 0). Registered before the drawable is
 /// presented, as Metal requires.
@@ -854,10 +872,17 @@ fn report_when_shown(
     drawable: &ProtocolObject<dyn CAMetalDrawable>,
     record: &Arc<DeviceRecord>,
     att: &Arc<Attachment>,
-    (seq, committed_ns): (u64, u64),
+    frame: &Shown,
 ) {
+    let &Shown {
+        seq,
+        committed_ns,
+        tick_ns,
+        target_ns,
+    } = frame;
     let owner = Arc::clone(record);
     let window = Arc::downgrade(att);
+    let hwnd = att.hwnd();
     let handler = RcBlock::new(
         move |shown: core::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
             // SAFETY: Metal invokes the block with the presented drawable;
@@ -867,11 +892,21 @@ fn report_when_shown(
                 .present()
                 .clock
                 .report(window.as_ptr(), seq, shown_ns, committed_ns);
+            if let Some(host) = mtld3d_core::native_host::get() {
+                host.frame_shown(hwnd, tick_ns, target_ns, shown_ns);
+            }
         },
     );
     // SAFETY: objc2 typed binding; Metal copies (retains) the block on
     // registration, so the local `handler` may drop when this returns.
     unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
+}
+
+/// Tell a native host that `att`'s frame of `tick_ns` was shown at `shown_ns` (0: dropped).
+fn tell_host(att: &Attachment, tick_ns: u64, target_ns: u64, shown_ns: u64) {
+    if let Some(host) = mtld3d_core::native_host::get() {
+        host.frame_shown(att.hwnd(), tick_ns, target_ns, shown_ns);
+    }
 }
 
 /// Drop `frame` unshown: trace it, log the window's first drop, free its slot.
