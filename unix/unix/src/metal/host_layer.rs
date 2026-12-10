@@ -143,9 +143,14 @@ pub fn attach_metal_layer(
     att.set_min_present_duration(min_duration);
     att.set_refresh_period(1.0 / f64::from(panel_hz));
     att.set_display_synced(request.pacing.vsync_requested);
-    // The host names the display by its whole rate: the present clock's
-    // display rate, which says whether the clock outruns it.
-    att.set_display_rate(panel_hz.saturating_mul(1_000_000));
+    // The display's own rate and kind when the host names them, else the
+    // first mode's whole rate on a fixed display: the present clock thins its
+    // ticks to that rate and paces its frames to its refreshes.
+    let (display_micro_hz, adaptive) = host
+        .display_rate(request.hwnd)
+        .unwrap_or_else(|| (panel_hz.saturating_mul(1_000_000), false));
+    att.set_display_rate(display_micro_hz);
+    att.set_display_adaptive(adaptive);
     att.set_clock_rate(request.clock_micro_hz);
     attachment::publish_backing_scale(&att, 1);
     info!(

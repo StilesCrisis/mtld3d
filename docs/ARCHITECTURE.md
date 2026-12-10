@@ -180,6 +180,14 @@ reads it at run time, so the d3d9 side is one build for both:
 - `key_down`, optional, answers the keyboard for the Ctrl+Shift+P frame dump
   (below), once a `Present`. Without it every key reads as up and the chord
   never fires.
+- `frame_shown`, optional, hears each frame the present clock paced: the
+  tick its `Present` returned on, the time it was asked to be shown at, and
+  when the display showed it (0 for a frame dropped), from the show thread
+  or a presented handler, for the host's own frame-timing graph.
+- `display_rate`, optional, names the rate of the display a window is on and
+  whether it varies its refresh, read at attach; the present clock thins its
+  ticks to it and paces its frames to its refreshes. Without it the display
+  runs at the first mode's rate, fixed.
 
 Beside the table, the library exports:
 
