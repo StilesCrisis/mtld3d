@@ -15,12 +15,13 @@
 //! last instruction.
 
 use std::{
+    io,
     path::PathBuf,
     sync::{Arc, Mutex, MutexGuard, PoisonError},
 };
 
 use mtld3d_shared::{
-    mtl::{PresentDebugFlags, PresentUpscale},
+    mtl::PresentDebugFlags,
     mtl_handle::{MTLCommandQueueKind, MetalHandle},
     record_handle::DeviceRecordHandle,
 };
@@ -48,8 +49,6 @@ pub struct DeviceRecord {
     present: PresentState,
     presented: Presented,
     upscale: UpscaleCache,
-    /// `present.upscale`: which enlargement the presents take.
-    present_upscale: PresentUpscale,
     pending: PendingCmdBufs,
     /// The chunks inline indices and oversized inline vertices ride to the GPU.
     ///
@@ -66,8 +65,6 @@ pub struct DeviceRecord {
     /// other fields are: a texture does not depend on the queue, and a
     /// command buffer that names one holds a retain of its own.
     shared_textures: SharedTextures,
-    /// What the display did with the device's clocked frames, for a host to take.
-    host_shown: mtld3d_shared::host_shown::ShownQueue,
 }
 
 impl Drop for DeviceRecord {
@@ -82,25 +79,29 @@ impl Drop for DeviceRecord {
 
 impl DeviceRecord {
     /// Build the record for a queue whose retain it takes over.
+    ///
+    /// # Errors
+    ///
+    /// The error the presentation state answered ([`PresentState::new`]).
+    /// The record takes the queue's retain only when it is built, so the
+    /// caller still owns it on an error.
     pub fn new(
         queue: MetalHandle<MTLCommandQueueKind>,
         gate: Option<PathBuf>,
         present_debug: PresentDebugFlags,
-        present_upscale: PresentUpscale,
-    ) -> Arc<Self> {
-        Arc::new(Self {
+    ) -> io::Result<Arc<Self>> {
+        let present = PresentState::new(gate, present_debug)?;
+        Ok(Arc::new(Self {
             queue,
-            present: PresentState::new(gate, present_debug),
+            present,
             presented: Presented::new(),
             upscale: UpscaleCache::new(),
-            present_upscale,
             pending: PendingCmdBufs::new(),
             upload_ring: Mutex::new(UploadRing::default()),
             depth_planes: Mutex::new(PlanePool::default()),
             gpu_time: GpuTime::new(),
             shared_textures: SharedTextures::new(),
-            host_shown: mtld3d_shared::host_shown::ShownQueue::default(),
-        })
+        }))
     }
 
     /// The device's command queue. Every submit, readback and present uses it.
@@ -116,11 +117,6 @@ impl DeviceRecord {
     /// The device's presented-cadence probe.
     pub const fn presented(&self) -> &Presented {
         &self.presented
-    }
-
-    /// How the device's presents enlarge a smaller back buffer (`present.upscale`).
-    pub const fn present_upscale(&self) -> PresentUpscale {
-        self.present_upscale
     }
 
     /// The device's `MetalFX` scalers and scratch targets.
@@ -141,11 +137,6 @@ impl DeviceRecord {
     /// The storage the device's `OpenSharedTexture` calls filed for its encoder.
     pub const fn shared_textures(&self) -> &SharedTextures {
         &self.shared_textures
-    }
-
-    /// What the display did with the device's clocked frames, until a host takes it.
-    pub const fn host_shown(&self) -> &mtld3d_shared::host_shown::ShownQueue {
-        &self.host_shown
     }
 
     /// The device's upload ring, for the length of one submission.

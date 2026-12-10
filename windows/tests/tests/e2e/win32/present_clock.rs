@@ -1,231 +1,151 @@
-//! `present.clock`: a fullscreen device's `Present` keeps its mode's refresh rate, not the panel's.
+//! Presents released on `present.clock`.
 //!
-//! Each test takes a device fullscreen at a refresh rate no Mac panel runs
-//! at, presents until its clock has settled, and times the `Present` calls
-//! that follow, or reads the clock's raster and present statistics. They
-//! keep the clock's ticks whether or not the window is shown, since the API
-//! thread keeps the clock, so the hidden window the suite uses measures the
-//! same pace a shown one would.
+//! A shown window whose device presents at `ONE` under `present.clock=50`
+//! has each present released on the presenter's 50 Hz clock, so `Present`
+//! returns 20 ms apart whatever the display's rate; at `TWO` the clock runs
+//! at half the rate, 40 ms apart. `IMMEDIATE` is not clocked. The workload
+//! runs in a child with a private log and reads back the clock line the
+//! attachment logged for each window and the drawables the show thread
+//! acquired for it. A window that acquires no drawable (a locked screen, or
+//! a display that shows no window) is timed all the same, with a note: its
+//! frames are held to their ticks unshown.
 
 use std::time::{Duration, Instant};
 
-use mtld3d_tests::{Factory, Harness, HarnessConfig, os::performance_frequency};
+use mtld3d_tests::{
+    Harness, HarnessConfig,
+    os::{HarnessWin32, set_window_pos},
+};
 use mtld3d_types::{
-    D3D_OK, D3DCLEAR_TARGET, D3DFMT_X8R8G8B8, D3DPRESENT_INTERVAL_ONE, D3DPRESENT_PARAMETERS,
-    D3DSWAPEFFECT_DISCARD,
+    D3D_OK, D3DPRESENT_INTERVAL_IMMEDIATE, D3DPRESENT_INTERVAL_ONE, D3DPRESENT_INTERVAL_TWO,
 };
 
-/// Presents before the timed ones: the clock's first presents fill its queue and return at once.
-const WARM_UP_PRESENTS: usize = 10;
+use crate::{
+    device::{DRAWABLE_LOG_FILTER, logged_lines, run_in_private_log_child, running_as},
+    win32::device::per_process_window_origin,
+};
 
-/// How far the median interval may stray from the clock's period, as a fraction of it.
-///
-/// Wide, so a loaded runner's late wake-ups do not fail it, and still far
-/// narrower than the gap between the clock's rate and any panel's.
-const MEDIAN_TOLERANCE: f64 = 0.15;
+/// The name the workload child runs under.
+const CHILD_NAME: &str = "present-clock.exe";
 
-/// The least the mean interval may be, as a fraction of the clock's period.
-///
-/// A late `Present` takes a later tick, so a slow runner only lengthens the
-/// mean; one shorter than this means `Present` returned faster than the clock.
-const MEAN_FLOOR: f64 = 0.95;
+/// The configuration entry every window of the workload runs under.
+const CLOCK_ENTRY: &str = "present.clock=50";
 
-/// A device created under `config_entries` and taken fullscreen at `refresh_hz`.
-fn fullscreen_at(config_entries: &'static str, refresh_hz: u32) -> Harness {
-    fullscreen_from(Factory::Plain, config_entries, refresh_hz)
+/// Presents before the timed ones, so the window is on screen and its clock has started.
+const WARMUP: u32 = 15;
+
+/// Timed presents per clocked window.
+const PRESENTS: u32 = 100;
+
+/// Presents of the `IMMEDIATE` window, which only has to show it is not clocked.
+const IMMEDIATE_PRESENTS: u32 = 30;
+
+/// A shown window under a 50 Hz clock presents 20 ms apart at `ONE`, 40 ms at `TWO`.
+#[test]
+fn a_present_clock_paces_one_and_two_and_leaves_immediate_alone() {
+    if running_as(CHILD_NAME) {
+        workload();
+        return;
+    }
+    // The child's shown windows take the activation, and a fullscreen device
+    // that loses it puts the registry mode back, so the mode is held while
+    // the child runs.
+    let mode = Harness::factory_only();
+    mode.hold_display_mode();
+    run_in_private_log_child(CHILD_NAME, DRAWABLE_LOG_FILTER);
 }
 
-/// A device from `factory` created under `config_entries` and taken fullscreen at `refresh_hz`.
-fn fullscreen_from(factory: Factory, config_entries: &'static str, refresh_hz: u32) -> Harness {
+fn workload() {
+    assert_clock_pace(D3DPRESENT_INTERVAL_ONE, 50, Duration::from_millis(20));
+    assert_clock_pace(D3DPRESENT_INTERVAL_TWO, 25, Duration::from_millis(40));
+    let h = shown_window(D3DPRESENT_INTERVAL_IMMEDIATE);
+    for _ in 0..IMMEDIATE_PRESENTS {
+        present(&h);
+    }
+    assert_eq!(
+        clock_lines(h.hwnd()),
+        Vec::<String>::new(),
+        "an IMMEDIATE window is not clocked"
+    );
+}
+
+/// A device on a shown, topmost window placed for this process, at `interval` under the clock.
+fn shown_window(interval: u32) -> Harness {
     let h = Harness::create(&HarnessConfig {
-        factory,
-        config_entries,
+        visible: true,
+        presentation_interval: interval,
+        config_entries: CLOCK_ENTRY,
         ..HarnessConfig::default()
     });
-    let mut pp = D3DPRESENT_PARAMETERS {
-        back_buffer_width: 640,
-        back_buffer_height: 480,
-        back_buffer_format: D3DFMT_X8R8G8B8,
-        back_buffer_count: 1,
-        multi_sample_type: 0,
-        multi_sample_quality: 0,
-        swap_effect: D3DSWAPEFFECT_DISCARD,
-        device_window: h.hwnd(),
-        windowed: 0,
-        enable_auto_depth_stencil: 0,
-        auto_depth_stencil_format: 0,
-        flags: 0,
-        full_screen_refresh_rate_in_hz: refresh_hz,
-        presentation_interval: D3DPRESENT_INTERVAL_ONE,
-    };
-    assert_eq!(
-        h.reset_params(&mut pp),
-        D3D_OK,
-        "fullscreen Reset at {refresh_hz} Hz"
-    );
+    let (x, y) = per_process_window_origin();
+    set_window_pos(h.hwnd(), x, y, 640, 480);
+    h.make_topmost();
     h
 }
 
-/// The intervals between `frames` presents that follow the warm-up.
-fn present_intervals(h: &Harness, frames: usize) -> Vec<Duration> {
-    let present = |i: usize| {
-        let color = if i.is_multiple_of(2) {
-            0xff20_2030
-        } else {
-            0xff30_2020
-        };
-        assert_eq!(h.clear(D3DCLEAR_TARGET, color, 1.0, 0), D3D_OK, "Clear {i}");
-        assert_eq!(h.present(), D3D_OK, "Present {i}");
-        Instant::now()
-    };
-    for i in 0..WARM_UP_PRESENTS {
-        present(i);
+fn present(h: &Harness) {
+    assert!(h.pump(), "the window's thread got no WM_QUIT");
+    assert_eq!(h.clear_target(0xFF20_4060), D3D_OK);
+    assert_eq!(h.present(), D3D_OK);
+}
+
+/// The clock lines the attachment logged for `hwnd`.
+fn clock_lines(hwnd: usize) -> Vec<String> {
+    logged_lines(&format!("window {hwnd:#x} clocked at"))
+}
+
+/// Time a window's presents at `interval` against `period`.
+///
+/// The clock line has to name `rate_hz`, the mean has to be within 5 % of
+/// `period` and the median within 10 %. A frame the show thread cannot show
+/// is held to its tick all the same, so the pace holds without a drawable;
+/// a window that acquired none (a locked screen, or a display that shows no
+/// window) gets a note that its frames were not shown.
+fn assert_clock_pace(interval: u32, rate_hz: u32, period: Duration) {
+    let h = shown_window(interval);
+    for _ in 0..WARMUP {
+        present(&h);
     }
-    let times: Vec<Instant> = (0..=frames)
-        .map(|i| present(WARM_UP_PRESENTS + i))
+    let mut last = Instant::now();
+    let mut intervals: Vec<Duration> = (0..PRESENTS)
+        .map(|_| {
+            present(&h);
+            let now = Instant::now();
+            let interval = now - last;
+            last = now;
+            interval
+        })
         .collect();
-    times.windows(2).map(|pair| pair[1] - pair[0]).collect()
-}
-
-/// Assert that `intervals` keep a clock of `period`, naming `what` on failure.
-fn assert_paced_at(intervals: &[Duration], period: Duration, what: &str) {
-    let mut sorted = intervals.to_vec();
-    sorted.sort_unstable();
-    let median = sorted[sorted.len() / 2];
-    let mean = intervals.iter().sum::<Duration>() / u32::try_from(intervals.len()).unwrap();
-    let off = (median.as_secs_f64() - period.as_secs_f64()).abs() / period.as_secs_f64();
-    assert!(
-        off <= MEDIAN_TOLERANCE,
-        "{what}: median Present interval {median:?} is more than {}% off the clock's {period:?} \
-         (mean {mean:?})",
-        MEDIAN_TOLERANCE * 100.0
-    );
-    assert!(
-        mean.as_secs_f64() >= period.as_secs_f64() * MEAN_FLOOR,
-        "{what}: mean Present interval {mean:?} is shorter than the clock's {period:?} allows \
-         (median {median:?})"
-    );
-}
-
-/// Under `game`, a 50 Hz mode's `Present` returns every 20 ms, whatever the panel's rate.
-#[test]
-fn a_fullscreen_mode_paces_present_at_its_own_refresh_rate() {
-    let h = fullscreen_at("present.clock=game", 50);
-    let intervals = present_intervals(&h, 60);
-    assert_paced_at(
-        &intervals,
-        Duration::from_millis(20),
-        "present.clock=game at 50 Hz",
-    );
-}
-
-/// A rate given as a ratio paces at that rate, whatever the mode asked for.
-#[test]
-fn a_rational_clock_rate_overrides_the_mode() {
-    let h = fullscreen_at("present.clock=100000/1001", 50);
-    let intervals = present_intervals(&h, 100);
-    assert_paced_at(
-        &intervals,
-        Duration::from_micros(10_010),
-        "present.clock=100000/1001 over a 50 Hz mode",
-    );
-}
-
-/// The raster runs through the clock's period: a vertical blank, then the mode's visible lines.
-///
-/// Polled until both are seen, so a loaded runner only takes longer.
-#[test]
-fn the_raster_follows_the_clock() {
-    let h = fullscreen_at("present.clock=game", 50);
-    assert_eq!(h.present(), D3D_OK, "Present");
-    let mut blank_seen = false;
-    let mut deepest = None;
-    let until = Instant::now() + Duration::from_secs(5);
-    while !(blank_seen && deepest >= Some(240)) {
-        assert!(
-            Instant::now() < until,
-            "five seconds of polling saw a blank: {blank_seen}, lines down to {deepest:?}"
+    let hwnd = h.hwnd();
+    let drawables = logged_lines(&format!("drawable acquired on window {hwnd:#x} for")).len();
+    if drawables == 0 {
+        eprintln!(
+            "{rate_hz} Hz: the shown window acquired no drawable (a locked screen, or a display \
+             that shows no window); its frames were held to their ticks unshown"
         );
-        let (hr, in_vblank, scan_line) = h.raster_status();
-        assert_eq!(hr, D3D_OK, "GetRasterStatus");
-        if in_vblank == 0 {
-            assert!(
-                scan_line < 480,
-                "scan line {scan_line} past a 480-line mode"
-            );
-            deepest = deepest.max(Some(scan_line));
-        } else {
-            assert_eq!(scan_line, 0, "a vertical blank's scan line");
-            blank_seen = true;
-        }
     }
-}
-
-/// `WaitForVBlank` waits for the clock's ticks: ten of them take at least ten periods.
-///
-/// A wait cannot end before its tick, however loaded the runner; where in
-/// the blank it ends is the clock's own tests' to check.
-#[test]
-fn wait_for_vblank_returns_on_the_clocks_ticks() {
-    let h = fullscreen_from(Factory::Extended, "present.clock=game", 50);
-    assert_eq!(h.present(), D3D_OK, "Present");
-    assert_eq!(h.wait_for_vblank(0), D3D_OK, "WaitForVBlank");
-    let begun = Instant::now();
-    for _ in 0..10 {
-        assert_eq!(h.wait_for_vblank(0), D3D_OK, "WaitForVBlank");
-    }
-    let waited = begun.elapsed();
+    let clocked = clock_lines(hwnd);
     assert!(
-        waited >= Duration::from_millis(190),
-        "ten vertical blanks of a 50 Hz clock took {waited:?}"
+        clocked
+            .iter()
+            .any(|line| line.contains(&format!("clocked at {rate_hz} Hz"))),
+        "no clock line at {rate_hz} Hz for window {hwnd:#x}: {clocked:?}"
     );
-}
-
-/// The present statistics count the clock's ticks and the presents shown on them.
-#[test]
-fn present_stats_count_the_clocks_ticks() {
-    let h = fullscreen_from(Factory::Extended, "present.clock=game", 50);
-    present_intervals(&h, 20);
-    let chain = h.implicit_swapchain();
-    let (hr, presents) = chain.last_present_count();
-    assert_eq!(hr, D3D_OK, "GetLastPresentCount");
-    let warm_up = u32::try_from(WARM_UP_PRESENTS).expect("small");
-    assert_eq!(presents, warm_up + 21, "every Present counted");
-    let (hr, first) = chain.present_stats();
-    assert_eq!(hr, D3D_OK, "GetPresentStats");
-    assert!(
-        first.present_count <= presents && first.present_count + 3 >= presents,
-        "the last present shown, {}, is within the queue of the last, {presents}",
-        first.present_count
+    let mean = intervals.iter().sum::<Duration>() / PRESENTS;
+    intervals.sort_unstable();
+    let median = intervals[intervals.len() / 2];
+    let report = format!(
+        "{rate_hz} Hz: presents {mean:?} apart (median {median:?}, p10 {:?}, p90 {:?}) against \
+         {period:?}; {drawables} drawables acquired",
+        intervals[intervals.len() / 10],
+        intervals[intervals.len() * 9 / 10],
     );
     assert!(
-        first.present_refresh_count <= first.sync_refresh_count,
-        "shown on refresh {} after the last, {}",
-        first.present_refresh_count,
-        first.sync_refresh_count
+        mean >= period.mul_f64(0.95) && mean <= period.mul_f64(1.05),
+        "{report}: the mean is off"
     );
-    std::thread::sleep(Duration::from_secs(1));
-    let (hr, second) = chain.present_stats();
-    assert_eq!(hr, D3D_OK, "GetPresentStats");
-    assert_eq!(
-        second.present_count, presents,
-        "every present shown once the clock caught up"
-    );
-    // A loaded runner can only sleep longer, which counts more.
-    let refreshes = second.sync_refresh_count - first.sync_refresh_count;
     assert!(
-        refreshes >= 49,
-        "a second of a 50 Hz clock counted {refreshes} refreshes"
-    );
-    let qpc = |time: [u32; 2]| u64::from(time[0]) | (u64::from(time[1]) << 32);
-    let counts = qpc(second.sync_qpc_time) - qpc(first.sync_qpc_time);
-    let expected = performance_frequency() * u64::from(refreshes) / 50;
-    // The tick's counter reading is taken against the counter's reading now,
-    // so a thread preempted between the two clocks' reads shifts it; 2% of a
-    // second is 20 ms of that.
-    let off = counts.abs_diff(expected);
-    assert!(
-        off * 50 <= expected,
-        "the refreshes' times are {counts} counts apart, {expected} for {refreshes} 20 ms periods"
+        median >= period.mul_f64(0.9) && median <= period.mul_f64(1.1),
+        "{report}: the median is off"
     );
 }

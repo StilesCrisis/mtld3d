@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex};
 
 use log::{debug, info};
 use mtld3d_shared::{
-    MetalHandle,
+    MetalHandle, micro_hertz,
     mtl::{ClientSurfaceRequest, ColorSpacePolicy},
     mtl_handle::{CAMetalLayerKind, MTLDeviceKind, NSViewKind},
     render_size::{ScreenSizes, scaled_down_to_panel},
@@ -19,8 +19,8 @@ use super::{
     bounded_cast,
     layer::{
         DisplayCaps, LayerAttachRequest, PresentPacing, ScreenPixels, apply_shared_settings,
-        backing_pixels, min_present_duration, mode_rate_left_to_the_panel, natural_drawable_size,
-        pack_pacing, unpack_pacing,
+        backing_pixels, micro_hz, min_present_duration, mode_rate_left_to_the_panel,
+        natural_drawable_size, pack_pacing, unpack_pacing,
     },
 };
 use crate::{LOG_TARGET, metal::handle::IntoRetained};
@@ -289,16 +289,20 @@ fn finish_attach(
         },
     );
     att.set_min_present_duration(min_present_duration);
+    att.set_display_rate(micro_hz(hint.display_hz));
+    att.set_clock_rate(request.clock_micro_hz);
     warn_unpaced_mode_rate(hint.panel_max_hz, &request.pacing);
     att.set_refresh_period(refresh_period(hint.panel_max_hz));
-    att.set_refresh_adaptive(hint.adaptive);
     // One line per attach: the pace a present into this window is held to,
     // by the display when the window is shown and by the presenter when not.
     info!(
         target: LOG_TARGET,
-        "present: minimum present duration {min_present_duration:.5}s (panel {:.0} Hz)",
+        "present: minimum present duration {min_present_duration:.5}s (panel {:.0} Hz, display \
+         at {:.5} Hz)",
         hint.panel_max_hz,
+        hint.display_hz,
     );
+    log_present_clock(&att);
     // Occlusion tracking, so presents skip the `nextDrawable` timeout while
     // the window is fully covered or minimised, and the host's view watch.
     install_window_tracking(&att);
@@ -520,6 +524,13 @@ fn install_occlusion_observer_once() {
     });
 }
 
+/// The present-throttle duration to apply when the panel under the window changed.
+///
+/// `Some(seconds)` when what [`min_present_duration`] derives differs from
+/// the duration the present site is using, `None` while the two agree, which
+/// is every poll of a session that stays on one display. The comparison is
+/// bit-exact because both sides come out of the same derivation, so equal
+/// inputs give an identical pattern and only a real change moves it.
 /// Seconds between two refreshes of a panel topping out at `panel_max_hz`, `0.0` when unknown.
 ///
 /// A `ProMotion` panel varies its rate below that ceiling, so this is the
@@ -532,13 +543,6 @@ fn refresh_period(panel_max_hz: f64) -> f64 {
     }
 }
 
-/// The present-throttle duration to apply when the panel under the window changed.
-///
-/// `Some(seconds)` when what [`min_present_duration`] derives differs from
-/// the duration the present site is using, `None` while the two agree, which
-/// is every poll of a session that stays on one display. The comparison is
-/// bit-exact because both sides come out of the same derivation, so equal
-/// inputs give an identical pattern and only a real change moves it.
 fn min_present_duration_change(
     applied_seconds: f64,
     panel_max_hz: f64,
@@ -569,6 +573,20 @@ fn warn_unpaced_mode_rate(panel_max_hz: f64, pacing: &PresentPacing) {
          which is not a whole multiple of it, so presents follow the display's rate; set the \
          display to a whole multiple of {mode_hz} Hz to get the requested rate",
     );
+}
+
+/// Log the window's present clock at attach, or that it has none.
+fn log_present_clock(att: &Attachment) {
+    let hwnd = att.hwnd();
+    match att.present_clock() {
+        Some(clock) => info!(
+            target: LOG_TARGET,
+            "present: window {hwnd:#x} clocked at {} Hz (display at {} Hz)",
+            micro_hertz::hz(clock.rate_micro_hz),
+            micro_hertz::hz(clock.display_micro_hz),
+        ),
+        None => debug!(target: LOG_TARGET, "present: window {hwnd:#x} not clocked"),
+    }
 }
 
 /// Round and clamp the layer's `contentsScale` into the range the PE side takes.
@@ -614,12 +632,22 @@ fn screen_max_hz(screen: &objc2_app_kit::NSScreen) -> f64 {
     f64::from(as_u32)
 }
 
-/// Whether a screen can refresh slower than its ceiling, as a `ProMotion` panel can.
+/// A screen's precise refresh rate in Hz, from its current `CGDisplayMode`.
 ///
-/// Its longest refresh interval is then longer than its shortest; a panel of
-/// one rate reports the two the same.
-fn screen_adaptive(screen: &objc2_app_kit::NSScreen) -> bool {
-    screen.maximumRefreshInterval() > screen.minimumRefreshInterval() * 1.01
+/// `maximumFramesPerSecond` rounds a 59.94 Hz timing to a whole number. Read
+/// at every call, so a mode change is seen; `maximumFramesPerSecond` stands
+/// in where the mode gives 0.
+fn screen_refresh_hz(screen: &objc2_app_kit::NSScreen) -> f64 {
+    use objc2_core_graphics::{CGDisplayCopyDisplayMode, CGDisplayMode};
+
+    let precise = screen_display_id(screen)
+        .and_then(|display| CGDisplayCopyDisplayMode(display))
+        .map_or(0.0, |mode| CGDisplayMode::refresh_rate(Some(&mode)));
+    if precise.is_finite() && precise > 0.0 {
+        precise
+    } else {
+        screen_max_hz(screen)
+    }
 }
 
 /// Which of the two `CAMetalLayer` configurations a display asks for.
@@ -714,8 +742,11 @@ struct DisplayHint {
     /// virtualised display). Drives the present-throttle duration computed
     /// at attach.
     panel_max_hz: f64,
-    /// The panel can refresh slower than its ceiling ([`screen_adaptive`]).
-    adaptive: bool,
+    /// The screen's precise refresh rate ([`screen_refresh_hz`]), `0.0` = unknown.
+    ///
+    /// What a present clock's rate is compared with to drop the frames the
+    /// display has no refresh for.
+    display_hz: f64,
     /// The native pixel size of the screen's panel, `None` = unknown.
     panel: Option<(u32, u32)>,
     /// The screen's frame in points, `None` = unknown.
@@ -899,9 +930,14 @@ pub fn run_on_main_thread_async<F: FnOnce() + Send + 'static>(f: F) {
 /// the API thread waits on from inside `Present`, and winemac's main thread can
 /// be waiting on that API thread in turn ([`run_on_main_thread_async`]). The
 /// registry lock is released by the lookup before the hop is queued.
+///
+/// `clock_micro_hz` is the present clock's new rate, `0` for none. It is
+/// written here, on the encoder thread: the clock does not depend on the
+/// display, and the presenter reads it per present.
 pub fn set_display_sync_enabled(
     layer_handle: MetalHandle<CAMetalLayerKind>,
     pacing: &PresentPacing,
+    clock_micro_hz: u32,
 ) {
     let layer_addr =
         usize::try_from(layer_handle.raw()).expect("a 64-bit host addresses every layer pointer");
@@ -914,12 +950,19 @@ pub fn set_display_sync_enabled(
         return;
     };
     att.set_pacing_bits(pack_pacing(pacing));
+    att.set_clock_rate(clock_micro_hz);
     // The counterpart of the attach line, so a log says which present the
     // guest's pacing change reached the layer on. One line per Reset that
-    // changed the pacing, off the encoder thread, not per frame.
+    // changed the pacing, off the encoder thread, not per frame. A layer
+    // without a clock logs the line it always did.
+    let clock = if clock_micro_hz == 0 {
+        String::new()
+    } else {
+        format!(", clock {}", micro_hertz::hz(clock_micro_hz))
+    };
     info!(
         target: LOG_TARGET,
-        "present: layer {layer_addr:#x} re-paced (vsync {}, maxFps {}, modeHz {})",
+        "present: layer {layer_addr:#x} re-paced (vsync {}, maxFps {}, modeHz {}{clock})",
         if pacing.vsync_requested { "on" } else { "off" },
         pacing.max_fps,
         pacing.mode_hz,
@@ -999,7 +1042,7 @@ fn view_display_caps(view: *mut c_void, mtm: objc2::MainThreadMarker) -> Display
     // The panel ceiling drives the present-throttle duration computed at
     // attach; a display move re-derives it from the same helper.
     let panel_max_hz = screen.as_deref().map_or(0.0_f64, screen_max_hz);
-    let adaptive = screen.as_deref().is_some_and(screen_adaptive);
+    let display_hz = screen.as_deref().map_or(0.0_f64, screen_refresh_hz);
     let panel = screen
         .as_deref()
         .and_then(screen_display_id)
@@ -1022,7 +1065,7 @@ fn view_display_caps(view: *mut c_void, mtm: objc2::MainThreadMarker) -> Display
         screen_profile_name,
         colorspace_flags,
         panel_max_hz,
-        adaptive,
+        display_hz,
         panel,
         frame,
     }
@@ -1552,14 +1595,17 @@ fn follow_screen_layer_mode(
 /// guest's vsync request, the frame cap and the mode rate are not what moved,
 /// so they come from the pacing latched at attach and at every Reset.
 ///
+/// The display's precise rate, which a present clock drops frames against,
+/// is read again too, from the display's current mode.
+///
 /// A session that stays on one display derives the duration it already has,
 /// and nothing is stored or logged.
 fn follow_screen_present_throttle(att: &Arc<Attachment>, screen: &objc2_app_kit::NSScreen) {
     let pacing = unpack_pacing(att.pacing_bits());
     let panel_max_hz = screen_max_hz(screen);
+    att.set_display_rate(micro_hz(screen_refresh_hz(screen)));
     warn_unpaced_mode_rate(panel_max_hz, &pacing);
     att.set_refresh_period(refresh_period(panel_max_hz));
-    att.set_refresh_adaptive(screen_adaptive(screen));
     let applied = att.min_present_duration_sec();
     let Some(seconds) = min_present_duration_change(applied, panel_max_hz, &pacing) else {
         return;

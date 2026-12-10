@@ -1917,8 +1917,6 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
             u32::try_from(path.len()).expect("a gate path fits u32")
         }),
         present_debug,
-        present_upscale: cfg.present_upscale,
-        pad1: 0,
     };
     let status = unix_call(&mut cq_params);
     if status != 0 {
@@ -2298,7 +2296,7 @@ pub fn attach_metal_layer(
         backing_height: 0,
         screen_sizes_ptr: sinks.screen_sizes_ptr(),
         mode_hz: pacing.mode_hz,
-        pad0: 0,
+        clock_micro_hz: pacing.clock_micro_hz,
         present_stats_ptr: sinks.present_stats_ptr(),
     };
     if hwnd != 0 {
@@ -2343,6 +2341,7 @@ pub const fn attached_pacing(layer_params: &AttachMetalLayerParams) -> LayerPaci
         display_sync: layer_params.display_sync_enabled != 0,
         max_fps: layer_params.max_fps,
         mode_hz: layer_params.mode_hz,
+        clock_micro_hz: layer_params.clock_micro_hz,
     }
 }
 

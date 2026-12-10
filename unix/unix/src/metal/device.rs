@@ -5,7 +5,7 @@ use std::{
 
 use mtld3d_shared::{
     MetalHandle,
-    mtl::{DeviceCapsFlags, PresentDebugFlags, PresentUpscale},
+    mtl::{DeviceCapsFlags, PresentDebugFlags},
     mtl_handle::{MTLCommandQueueKind, MTLDeviceKind, MTLTextureKind, NSViewKind},
     record_handle::DeviceRecordHandle,
 };
@@ -168,7 +168,6 @@ pub struct DeviceCaps {
 pub fn create_command_queue(
     gate: Option<PathBuf>,
     present_debug: PresentDebugFlags,
-    present_upscale: PresentUpscale,
 ) -> Option<DeviceCaps> {
     let device = pinned_device()?;
     let queue = device.newCommandQueue()?;
@@ -180,7 +179,19 @@ pub fn create_command_queue(
     // address, which the record's `Drop` releases.
     let queue_handle =
         unsafe { MetalHandle::<MTLCommandQueueKind>::new(Retained::into_raw(queue) as u64) };
-    let record = DeviceRecord::new(queue_handle, gate, present_debug, present_upscale);
+    let record = match DeviceRecord::new(queue_handle, gate, present_debug) {
+        Ok(record) => record,
+        Err(error) => {
+            mtld3d_shared::log_once_warn!(
+                target: LOG_TARGET,
+                "device: the presenter cannot hold presents ({error}); the device is refused",
+            );
+            // SAFETY: the handle carries the retain taken above, which no
+            // record adopted, and nothing names it after this.
+            unsafe { queue_handle.release_retain() };
+            return None;
+        }
+    };
     if !super::presenter::spawn(&record) {
         return None;
     }

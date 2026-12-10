@@ -8,7 +8,6 @@ mod draw;
 mod encoder;
 mod encoder_service;
 mod handlers;
-mod host_clock;
 mod hud_state;
 mod log_file;
 mod mach;
@@ -107,7 +106,6 @@ const fn dispatch(code: Thunks) -> UnixCallFn {
         Thunks::PresentClientSurface => arp!(handlers::present_client_surface_handler),
         Thunks::OpenSharedTexture => arp!(handlers::open_shared_texture_handler),
         Thunks::CreateSharedTexture => arp!(handlers::create_shared_texture_handler),
-        Thunks::HostClock => arp!(handlers::host_clock_handler),
     }
 }
 
@@ -124,22 +122,4 @@ const fn build_dispatch_table() -> [UnixCallFn; Thunks::COUNT] {
         i += 1;
     }
     table
-}
-
-/// Move up to `out.len()` of a device's records of its clocked frames into `out`.
-///
-/// What the display did with each, oldest first; the number moved. `0` for
-/// the null handle, a device whose creation failed or one destroyed. Only the
-/// host-table build records (`d3d9metal_take_presented`).
-///
-/// # Safety
-///
-/// `handle` is null or a device's live record handle, as
-/// `DeviceRecord::borrow` requires.
-pub unsafe fn take_host_shown(
-    handle: mtld3d_shared::record_handle::DeviceRecordHandle,
-    out: &mut [mtld3d_shared::host_shown::Shown],
-) -> usize {
-    // SAFETY: the caller's contract is `borrow`'s.
-    unsafe { metal::DeviceRecord::borrow(handle) }.map_or(0, |record| record.host_shown().take(out))
 }

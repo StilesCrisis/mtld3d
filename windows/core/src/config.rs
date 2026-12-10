@@ -9,16 +9,29 @@
 use log::info;
 use mtld3d_shared::{
     log_once_warn,
-    mtl::{ColorSpacePolicy, PresentUpscale, SoftwareCursorPolicy},
+    micro_hertz::{self, MICRO_HZ_PER_HZ},
+    mtl::{ColorSpacePolicy, SoftwareCursorPolicy},
 };
 
-use crate::{app_profile::AppProfile, present_clock::PresentClockSetting};
+use crate::app_profile::AppProfile;
 
 /// Byte cap of the `PageBox` recycle pool when `memory.pageboxPoolCapMB` is not set.
 ///
 /// The pool is constructed before any configuration is resolved and sized
 /// from this, so the number lives here and nowhere else.
 pub const DEFAULT_PAGEBOX_POOL_CAP_BYTES: u64 = 128 * 1024 * 1024;
+
+/// Decimal places `present.clock` keeps: the rate is stored in micro-hertz.
+const CLOCK_PLACES: u32 = 6;
+
+/// The lowest non-zero `present.clock`, 1 Hz.
+///
+/// A clock below one frame a second is a typo rather than a frame rate, and
+/// the frame-latency wait scales its timeout with the clock's period.
+const CLOCK_MIN_MICRO_HZ: u32 = MICRO_HZ_PER_HZ;
+
+/// The highest `present.clock`, 1000 Hz, which keeps the micro-hertz value inside a `u32`.
+const CLOCK_MAX_MICRO_HZ: u32 = 1000 * MICRO_HZ_PER_HZ;
 
 /// Resolved runtime configuration.
 ///
@@ -254,6 +267,16 @@ pub struct Mtld3dConfig {
     /// otherwise-unthrottled free-run. `0` = uncapped. Default: `0`.
     /// File key: `present.maxFps`.
     pub present_max_fps: u32,
+    /// The rate presents are released at in micro-hertz, `0` = no clock.
+    ///
+    /// For games that count presents to time themselves. A swap chain at
+    /// `DEFAULT` or `ONE` presents once per tick, one at `TWO` to `FOUR` once
+    /// per second to fourth tick, also on a display that runs the rate itself;
+    /// `IMMEDIATE` is not clocked. Under a clock, `present.maxFps` and a
+    /// fullscreen mode's rate pace only `IMMEDIATE`. The file takes `0` or a
+    /// rate from 1 to 1000 Hz, decimals allowed up to six places (`59.94` is
+    /// `59_940_000`). Default: `0`. File key: `present.clock`.
+    pub present_clock_micro_hz: u32,
     /// Frames the GPU may fall behind `Present`, overriding the game's own request.
     ///
     /// `0` is `auto`: an extended device enforces what its
@@ -263,33 +286,12 @@ pub struct Mtld3dConfig {
     /// whose frame times vary. Default: `auto`. File key:
     /// `present.maxFrameLatency`.
     pub present_max_frame_latency: u32,
-    /// How present enlarges a back buffer smaller than the drawable.
-    ///
-    /// [`PresentUpscale::MetalFx`] (the default) runs `MetalFX`'s spatial
-    /// scaler; [`PresentUpscale::Sharp`] samples each texel as a block of the
-    /// whole part of the ratio and blends only its edges. File key:
-    /// `present.upscale` (`metalfx` or `sharp`).
-    pub present_upscale: PresentUpscale,
-    /// What paces a fullscreen device's `Present`: the display, or a clock at the mode's rate.
-    ///
-    /// `display` returns from `Present` at the panel's refresh, whatever
-    /// refresh rate the game's mode asked for. `game` returns at the game's
-    /// `FullScreen_RefreshRateInHz` (`0` read as 60) and shows each frame at
-    /// the time its tick names, so a game that times itself by its presents
-    /// runs at its own speed on any panel. A rate in hertz, decimal or a
-    /// ratio of integers (`59.94`, `60000/1001`), paces at that rate
-    /// whatever the mode. A frame is shown 6.25 ms after its tick, its
-    /// headroom. Only a fullscreen device whose
-    /// interval waits for vertical blanks is paced by a clock. Default: `display`. File key:
-    /// `present.clock`.
-    pub present_clock: PresentClockSetting,
     /// Render resolution as a percentage of the reported back buffer, `MetalFX`-upscaled.
     ///
     /// `100` (the default) renders at the size the game sees, which is an
     /// exact identity: every derived rect is unscaled and present stays a 1:1
     /// copy. Below 100 the scene rasterizes on a smaller grid and `MetalFX`
-    /// upscales it on present (the sharp pass under `present.upscale =
-    /// sharp`), trading pixels for frame rate. Stored as a
+    /// upscales it on present, trading pixels for frame rate. Stored as a
     /// percentage rather than a float so the arithmetic is integer-only and
     /// the struct keeps its `Eq`; the file key is written as a float. File
     /// key: `render.scale` (e.g. `0.75`), accepted range `(0, 1.0]`.
@@ -423,9 +425,8 @@ impl Default for Mtld3dConfig {
             },
             pagebox_pool_cap_bytes: DEFAULT_PAGEBOX_POOL_CAP_BYTES,
             present_max_fps: 0,
+            present_clock_micro_hz: 0,
             present_max_frame_latency: 0,
-            present_upscale: PresentUpscale::MetalFx,
-            present_clock: PresentClockSetting::Display,
             render_scale_percent: 100,
             render_lod_bias: true,
             render_panel_fit: true,
@@ -601,18 +602,20 @@ pub fn log_options(cfg: &Mtld3dConfig) {
     );
     info!(
         target: crate::LOG_TARGET,
+        "config: present.clock = {}",
+        micro_hertz::hz(cfg.present_clock_micro_hz)
+    );
+    if cfg.present_clock_micro_hz != 0 && cfg.present_max_fps != 0 {
+        log_once_warn!(
+            target: crate::LOG_TARGET,
+            "config: present.clock is set, so present.maxFps = {} caps IMMEDIATE presents only",
+            cfg.present_max_fps
+        );
+    }
+    info!(
+        target: crate::LOG_TARGET,
         "config: present.maxFrameLatency = {}",
         frame_latency_label(cfg.present_max_frame_latency)
-    );
-    info!(
-        target: crate::LOG_TARGET,
-        "config: present.upscale = {}",
-        present_upscale_label(cfg.present_upscale)
-    );
-    info!(
-        target: crate::LOG_TARGET,
-        "config: present.clock = {}",
-        cfg.present_clock.label()
     );
     info!(
         target: crate::LOG_TARGET,
@@ -657,13 +660,6 @@ fn cursor_scale_label(s: CursorScale) -> String {
     match s {
         CursorScale::Auto => "auto".to_owned(),
         CursorScale::Fixed(n) => n.to_string(),
-    }
-}
-
-const fn present_upscale_label(u: PresentUpscale) -> &'static str {
-    match u {
-        PresentUpscale::MetalFx => "metalfx",
-        PresentUpscale::Sharp => "sharp",
     }
 }
 
@@ -712,11 +708,10 @@ fn apply(cfg: &mut Mtld3dConfig, source: &str, key: &str, value: &str) {
             assign_cap_mb(source, key, value, &mut cfg.pagebox_pool_cap_bytes);
         }
         "present.maxFps" => assign_max_fps(source, value, &mut cfg.present_max_fps),
+        "present.clock" => assign_clock(source, value, &mut cfg.present_clock_micro_hz),
         "present.maxFrameLatency" => {
             assign_frame_latency(source, value, &mut cfg.present_max_frame_latency);
         }
-        "present.upscale" => assign_present_upscale(source, value, &mut cfg.present_upscale),
-        "present.clock" => assign_present_clock(source, value, &mut cfg.present_clock),
         "render.scale" => assign_render_scale(source, value, &mut cfg.render_scale_percent),
         "render.lodBias" => assign_bool(source, key, value, &mut cfg.render_lod_bias),
         "render.panelFit" => assign_bool(source, key, value, &mut cfg.render_panel_fit),
@@ -743,18 +738,6 @@ fn assign_cursor_scale(source: &str, value: &str, slot: &mut CursorScale) {
             target: crate::LOG_TARGET,
             "{source}: 'cursor.scale = {value}' is not 'auto' or a positive integer → kept {kept}",
             kept = cursor_scale_label(*slot)
-        ),
-    }
-}
-
-fn assign_present_upscale(source: &str, value: &str, slot: &mut PresentUpscale) {
-    match value.to_ascii_lowercase().as_str() {
-        "metalfx" => *slot = PresentUpscale::MetalFx,
-        "sharp" => *slot = PresentUpscale::Sharp,
-        other => log_once_warn!(
-            target: crate::LOG_TARGET,
-            "{source}: 'present.upscale = {other}' is not metalfx or sharp → kept {kept}",
-            kept = present_upscale_label(*slot)
         ),
     }
 }
@@ -844,6 +827,26 @@ fn assign_max_fps(source: &str, value: &str, slot: &mut u32) {
     }
 }
 
+fn assign_clock(source: &str, value: &str, slot: &mut u32) {
+    // `0` means no clock; any other value is a rate in Hz, written as a
+    // decimal and stored in micro-hertz.
+    let micro_hz = parse_decimal(value, CLOCK_PLACES).filter(|&micro_hz| {
+        micro_hz == 0 || (CLOCK_MIN_MICRO_HZ..=CLOCK_MAX_MICRO_HZ).contains(&micro_hz)
+    });
+    if let Some(micro_hz) = micro_hz {
+        *slot = micro_hz;
+    } else {
+        log_once_warn!(
+            target: crate::LOG_TARGET,
+            "{source}: 'present.clock = {value}' is not 0 or a rate from {min} to {max} Hz → \
+             kept {kept}",
+            min = micro_hertz::hz(CLOCK_MIN_MICRO_HZ),
+            max = micro_hertz::hz(CLOCK_MAX_MICRO_HZ),
+            kept = micro_hertz::hz(*slot)
+        );
+    }
+}
+
 fn assign_frame_latency(source: &str, value: &str, slot: &mut u32) {
     // `auto` (stored as 0) follows the game; a number replaces it.
     if value.eq_ignore_ascii_case("auto") {
@@ -859,20 +862,6 @@ fn assign_frame_latency(source: &str, value: &str, slot: &mut u32) {
             max = crate::extended::MAX_FRAME_LATENCY,
             kept = frame_latency_label(*slot)
         ),
-    }
-}
-
-fn assign_present_clock(source: &str, value: &str, slot: &mut PresentClockSetting) {
-    if let Some(setting) = PresentClockSetting::parse(value) {
-        *slot = setting;
-    } else {
-        log_once_warn!(
-            target: crate::LOG_TARGET,
-            "{source}: 'present.clock = {value}' is not 'display', or 'game' or a rate from 1 \
-             to 1000 Hz (decimal or n/d) with an optional ', <headroom>ms' above zero and below \
-             one period → kept {kept}",
-            kept = slot.label()
-        );
     }
 }
 
@@ -895,7 +884,7 @@ fn assign_render_scale(source: &str, value: &str, slot: &mut u32) {
     // Written as a decimal (`0.75`) because that is how a resolution scale
     // reads, stored as a percentage because everything downstream is integer
     // arithmetic.
-    let percent = parse_hundredths(value)
+    let percent = parse_decimal(value, 2)
         .filter(|p| (RENDER_SCALE_MIN_PERCENT..=RENDER_SCALE_MAX_PERCENT).contains(p));
     if let Some(p) = percent {
         *slot = p;
@@ -910,34 +899,38 @@ fn assign_render_scale(source: &str, value: &str, slot: &mut u32) {
     }
 }
 
-/// Parse a non-negative decimal such as `0.75` into hundredths (`75`).
+/// Parse a non-negative decimal into units of `10^-places`: `59.94` at six places is `59_940_000`.
 ///
-/// Deliberately integer-only. Going through `f32` would need a float-to-int
-/// cast that no bound check can make total, and it would put the exactness of
-/// a user-visible setting at the mercy of binary rounding. Digits past the
-/// hundredths place are truncated; anything that is not a plain decimal
-/// (`-1`, `1e20`, `inf`, `NaN`, `half`) fails the digit parse and returns
-/// `None`.
-fn parse_hundredths(value: &str) -> Option<u32> {
+/// Deliberately integer-only. Going through a float would need a
+/// float-to-int cast that no bound check can make total, and it would put the
+/// exactness of a user-visible setting at the mercy of binary rounding.
+/// Digits past `places` are truncated, and fewer are padded (`0.5` at two
+/// places is `50`, `60.` is `60` whole units). Anything that is not a plain
+/// decimal (`-1`, `1e20`, `inf`, `NaN`, `half`, an empty string) fails the
+/// digit parse and returns `None`, as does a value past `u32::MAX` units.
+fn parse_decimal(value: &str, places: u32) -> Option<u32> {
     let trimmed = value.trim();
     let (int_part, frac_part) = trimmed.split_once('.').unwrap_or((trimmed, ""));
+    if int_part.is_empty() && frac_part.is_empty() {
+        return None;
+    }
     let units: u32 = if int_part.is_empty() {
         0
     } else {
         int_part.parse().ok()?
     };
-    let mut hundredths = 0;
-    for (i, ch) in frac_part.chars().enumerate() {
+    let mut fraction: u32 = 0;
+    let mut taken = 0;
+    for ch in frac_part.chars() {
         let digit = ch.to_digit(10)?;
-        if i < 2 {
-            hundredths = hundredths * 10 + digit;
+        if taken < places {
+            fraction = fraction * 10 + digit;
+            taken += 1;
         }
     }
-    // Pad a single fractional digit out to hundredths (`0.5` → 50).
-    if frac_part.len() == 1 {
-        hundredths *= 10;
-    }
-    units.checked_mul(100)?.checked_add(hundredths)
+    let scale = 10_u32.checked_pow(places)?;
+    let fraction = fraction.checked_mul(10_u32.checked_pow(places - taken)?)?;
+    units.checked_mul(scale)?.checked_add(fraction)
 }
 
 fn assign_bool(source: &str, key: &str, value: &str, slot: &mut bool) {

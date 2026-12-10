@@ -553,24 +553,6 @@ record. A knob, where one makes sense, is named with its default.
   dropdown of 32 buttons, and Wine's emulated list of forty-odd sizes made
   opening Video Options fail with a Lua error. The `wow` profile sets 32. No
   site observes it.
-- **A fullscreen `Present` returns at the panel's refresh, not the mode's.**
-  On Windows a fullscreen mode sets the display's refresh rate, and `Present`
-  with a vsync interval returns once per refresh of it. A Mac panel keeps its
-  own rate, so by default `Present` returns at that rate: a 60 Hz mode on a
-  120 Hz ProMotion panel returns twice as often, and a 59.94 Hz mode on a
-  60 Hz panel 0.1% faster. A game that counts presents to keep time runs fast
-  by that much. `present.clock = game` closes it: `Present` returns on a
-  clock at the mode's rate kept on the host clock with a rational period, so
-  it never drifts, and each frame is shown at its tick's time, which a panel
-  of any rate approximates by showing every frame or skipping the surplus.
-  It is off by default because a game that keeps time by its own clock
-  gains nothing from it, and on a panel slower than the mode it shows
-  frames unevenly where `display` slows the game down instead. A windowed device shares the desktop's refresh on
-  Windows too, so the clock applies to fullscreen devices only. Under the
-  clock its ticks are the vertical blanks `GetRasterStatus`,
-  `WaitForVBlank` and the present statistics report; a device the display
-  paces reports none, since the panel's refreshes are not the mode's. No
-  site observes it.
 - **A windowed device's `SetGammaRamp` changes nothing on screen**, and only
   the implicit swap chain carries a ramp at all. The ramp is stored and
   `GetGammaRamp` reports it back either way, and it starts applying as soon as
@@ -1028,6 +1010,28 @@ fixed_function_bumpmap_test now runs its displacement half, the eight
 assertions at visual.c:10355 to :10369. Its luminance half still skips at
 visual.c:10384, because it needs an L6V5U5 texture. The twelve BUMPENVMAP
 rows of test_texture_blending run as well.
+
+## Fixed-function MULTIPLYADD and LERP
+
+`D3DTOP_MULTIPLYADD` and `D3DTOP_LERP` are advertised, on D3D9 and through
+the shared caps on D3D8. Their third argument is `D3DTSS_COLORARG0` or
+`D3DTSS_ALPHAARG0`, resolved with the same sources and modifiers as ARG1 and
+ARG2:
+
+- MULTIPLYADD emits `saturate(arg1 * arg2 + arg0)`.
+- LERP emits `arg0 * arg1 + (1 - arg0) * arg2` per channel, unclamped, as
+  wined3d's `mix(arg2, arg1, arg0)` and DXVK's do.
+- An unbound stage whose ARG0 names `D3DTA_TEXTURE` takes the existing
+  unbound-texture rule, `SELECTARG1(CURRENT)`, as wined3d's `is_invalid_op`
+  and DXVK's unbound check both include ARG0 for these two operations.
+- `FfStage` packs ARG0 into bits no other field uses (the upper six bits of
+  its flags byte and the top two bits of each ARG2) and only for these two
+  operations, so every other stage setup keeps its key bytes and its MSL.
+
+texop_test's MULTIPLYADD and LERP rows (0x00ff3300 and 0x00003333) no
+longer skip at visual.c:12818 on the d3d9 legs or at d3d8/visual.c:3311 in
+the `d3d8-visual` subtest of the i686-arm64 leg. A failing row shows as a
+new site at visual.c:12835 or d3d8/visual.c:3328.
 
 ## What the baseline records — and where classes live
 

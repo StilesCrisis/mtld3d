@@ -61,14 +61,12 @@ use crate::{
 
 /// MSL source for the present-pass library.
 ///
-/// One library, one shared vertex stage and nineteen fragment entry points:
+/// One library, one shared vertex stage and thirteen fragment entry points:
 /// the **three frame stages** below, their three cursor twins
 /// (`mtld3d_cursor_ps_*`: the same colour transform, then straight alpha
 /// premultiplied for the overlay window's compositor), a gamma twin of each
 /// of those six (`*_gamma`: the D3D9 gamma ramp looked up before the
-/// transform), a sharp twin of each frame stage and its gamma twin
-/// (`*_sharp`: the sample taken through sharp bilinear, for
-/// `present.upscale = sharp`), and the nearest-texel readback copy
+/// transform), and the nearest-texel readback copy
 /// (`mtld3d_readback_ps_copy_nearest`). The frame stages:
 ///
 /// - `mtld3d_present_ps_copy`: sample the source backbuffer and return it
@@ -276,77 +274,10 @@ pub fn ensure_gamma_pipeline(
     device: &ProtocolObject<dyn MTLDevice>,
     stage: GammaStage,
 ) -> Option<u64> {
-    let (ps_name, color_format) = stage.function();
-    ensure_on_demand(device, &GAMMA_PIPELINES, stage, ps_name, color_format)
-}
-
-/// A frame stage taken through sharp bilinear, for `present.upscale = sharp`.
-///
-/// Built one at a time on the first enlarging present that needs it, like
-/// the gamma twins, so a session presenting through `MetalFX` compiles none.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub struct SharpStage {
-    /// The frame stage: `Copy`, `Passthrough` or `Bt2446`.
-    pub stage: GammaStage,
-    /// Its gamma twin.
-    pub gamma: bool,
-}
-
-impl SharpStage {
-    /// The MSL entry point and the colour format its pipeline writes.
-    const fn function(self) -> (&'static str, MTLPixelFormat) {
-        let name = match (self.stage, self.gamma) {
-            (GammaStage::Passthrough, false) => "mtld3d_present_ps_hdr_passthrough_sharp",
-            (GammaStage::Passthrough, true) => "mtld3d_present_ps_hdr_passthrough_gamma_sharp",
-            (GammaStage::Bt2446, false) => "mtld3d_present_ps_hdr_bt2446_sharp",
-            (GammaStage::Bt2446, true) => "mtld3d_present_ps_hdr_bt2446_gamma_sharp",
-            (_, false) => "mtld3d_present_ps_copy_sharp",
-            (_, true) => "mtld3d_present_ps_copy_gamma_sharp",
-        };
-        let format = match self.stage {
-            GammaStage::Passthrough | GammaStage::Bt2446 => MTLPixelFormat::RGBA16Float,
-            _ => MTLPixelFormat::BGRA8Unorm,
-        };
-        (name, format)
-    }
-}
-
-/// Sharp pipelines, built on the first present of their stage that needs one.
-///
-/// Keyed by stage; the values are retained `MTLRenderPipelineState` handles
-/// that live for the process, like the ordinary present pipelines and, for
-/// the same reason, a process-wide cache: every device shares one `MTLDevice`.
-static SHARP_PIPELINES: LazyLock<
-    Mutex<FxHashMap<SharpStage, MetalHandle<MTLRenderPipelineStateKind>>>,
-> = LazyLock::new(|| Mutex::new(FxHashMap::default()));
-
-/// The sharp-bilinear pipeline for `stage`, compiled on first use.
-///
-/// `None` when the library, the function or the pipeline state could not be
-/// created, logged at the point of failure; the caller then presents through
-/// the bilinear stage rather than dropping the frame.
-pub fn ensure_sharp_pipeline(
-    device: &ProtocolObject<dyn MTLDevice>,
-    stage: SharpStage,
-) -> Option<u64> {
-    let (ps_name, color_format) = stage.function();
-    ensure_on_demand(device, &SHARP_PIPELINES, stage, ps_name, color_format)
-}
-
-/// One pipeline of an on-demand cache: the present vertex stage and `ps_name`.
-///
-/// The pipeline writes `color_format`; built once per key and kept for the process.
-fn ensure_on_demand<K: Copy + Eq + core::hash::Hash>(
-    device: &ProtocolObject<dyn MTLDevice>,
-    cache: &Mutex<FxHashMap<K, MetalHandle<MTLRenderPipelineStateKind>>>,
-    key: K,
-    ps_name: &str,
-    color_format: MTLPixelFormat,
-) -> Option<u64> {
-    if let Some(&handle) = cache
+    if let Some(&handle) = GAMMA_PIPELINES
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&key)
+        .get(&stage)
     {
         return Some(handle.raw());
     }
@@ -354,14 +285,15 @@ fn ensure_on_demand<K: Copy + Eq + core::hash::Hash>(
     // milliseconds, and two threads building the same key both succeed, one
     // copy is kept and the other's retain released.
     let library = ensure_library(device)?;
+    let (ps_name, color_format) = stage.function();
     let (Some(vs), Some(ps)) = (
         library.newFunctionWithName(&NSString::from_str("mtld3d_present_vs")),
         library.newFunctionWithName(&NSString::from_str(ps_name)),
     ) else {
         mtld3d_shared::log_once_warn!(
             target: LOG_TARGET,
-            "present: the pipeline's functions (mtld3d_present_vs, {ps_name}) are not in \
-             the present library; the frame is presented without it"
+            "present: the gamma pipeline's functions (mtld3d_present_vs, {ps_name}) are not in \
+             the present library; the frame is presented without the ramp"
         );
         return None;
     };
@@ -371,9 +303,11 @@ fn ensure_on_demand<K: Copy + Eq + core::hash::Hash>(
     let handle = unsafe {
         MetalHandle::<MTLRenderPipelineStateKind>::new(Retained::into_raw(pipeline) as u64)
     };
-    let mut pipelines = cache.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut pipelines = GAMMA_PIPELINES
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
     // SAFETY: `handle` holds the only retain on its pipeline.
-    Some(unsafe { keep_first(&mut pipelines, key, handle) }.raw())
+    Some(unsafe { keep_first(&mut pipelines, stage, handle) }.raw())
 }
 
 /// The compiled present library, retained for the process.

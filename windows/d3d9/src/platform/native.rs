@@ -17,12 +17,13 @@ use std::{path::Path, sync::Once};
 use mtld3d_core::{
     address_space::FreeSpace,
     capture_chord,
+    frame_pacing::{self, HostTable},
     native_host::{self, InstallError, NativeHost},
     page_box::PageSource,
     shared_texture::{RECORD_LEN, RecordReadError, ShareCreateError},
 };
 use mtld3d_lock_memory::{LockHeap, Reserve};
-use mtld3d_shared::{Thunks, identity};
+use mtld3d_shared::{Thunks, ValueIn, identity};
 use mtld3d_types::{D3D_OK, D3DERR_INVALIDCALL, STATUS_NOT_SUPPORTED};
 
 use crate::{LOG_TARGET, create9, create9_ex, surface::SurfaceDcSource};
@@ -151,93 +152,6 @@ pub unsafe extern "C" fn d3d9metal_init(host: *const NativeHost) -> i32 {
     D3D9METAL_OK
 }
 
-/// `d3d9metal_set_present_clock`: the rate a game-fullscreen device's present clock runs at.
-///
-/// `num / den` nanoseconds a tick; `0, 0` for none. A device created or reset
-/// after it takes it ([`mtld3d_core::native_host::set_host_clock`]).
-#[unsafe(export_name = "d3d9metal_set_present_clock")]
-pub extern "C" fn d3d9metal_set_present_clock(num: u64, den: u64) {
-    mtld3d_core::native_host::set_host_clock(num, den);
-}
-
-/// Run `f` on the device `device` names, under its API lock, when it is one of this library's.
-///
-/// `None` for a null `device` and for an object whose vtable is not this
-/// library's device's: a host's exports take a device it got from the game.
-///
-/// # Safety
-///
-/// `device` is null or a live COM object.
-unsafe fn with_own_device<R>(
-    device: *mut c_void,
-    f: impl FnOnce(&mut crate::device::DeviceInner) -> R,
-) -> Option<R> {
-    if device.is_null() {
-        return None;
-    }
-    // SAFETY: a COM object's first field is its vtable pointer; the caller
-    // passes a live object.
-    let vtbl = unsafe { device.cast::<*const c_void>().read() };
-    if !core::ptr::eq(
-        vtbl,
-        (&raw const crate::device::DIRECT3D_DEVICE9_VTBL).cast(),
-    ) {
-        return None;
-    }
-    let _api = crate::device::device_api_lock(device);
-    // SAFETY: the vtable makes `device` a live `Direct3DDevice9`.
-    let obj = unsafe { mtld3d_shared::InPtrMut::<crate::device::Direct3DDevice9>::opt(device) }?;
-    Some(f(obj.inner()))
-}
-
-/// `d3d9metal_present_tick`: the tick `device`'s last `Present` returned on under the host's clock.
-///
-/// Host-clock nanoseconds (`mach_absolute_time`'s base); 0 when that
-/// `Present` had none, and for a `device` that is null or no device of this
-/// library.
-///
-/// # Safety
-///
-/// `device` is null or a live COM object.
-#[must_use]
-#[unsafe(export_name = "d3d9metal_present_tick")]
-pub unsafe extern "C" fn d3d9metal_present_tick(device: *mut c_void) -> u64 {
-    // SAFETY: the caller's contract is `with_own_device`'s.
-    unsafe { with_own_device(device, |dev| dev.host_present_tick_mut().get()) }.unwrap_or(0)
-}
-
-/// `d3d9metal_take_presented`: what the display did with the frames `device`'s present clock paced.
-///
-/// Moves up to `cap` records, oldest first, into `out` and returns how many:
-/// each frame's tick, when it was to be shown, and its `presentedTime`, 0
-/// when it was not shown (`mtld3d_shared::host_shown`). 0 for a `device`
-/// that is null or no device of this library.
-///
-/// # Safety
-///
-/// `device` is null or a live COM object; `out` is null or valid for `cap`
-/// writes of `D3D9MetalShown`.
-#[unsafe(export_name = "d3d9metal_take_presented")]
-pub unsafe extern "C" fn d3d9metal_take_presented(
-    device: *mut c_void,
-    out: *mut mtld3d_shared::host_shown::Shown,
-    cap: u32,
-) -> u32 {
-    if out.is_null() || cap == 0 {
-        return 0;
-    }
-    let cap = usize::try_from(cap).expect("a u32 fits a 64-bit usize");
-    // SAFETY: the caller guarantees `out` holds `cap` records.
-    let out = unsafe { core::slice::from_raw_parts_mut(out, cap) };
-    let take = |dev: &mut crate::device::DeviceInner| {
-        // SAFETY: a live device's own record handle, as `take_host_shown` requires.
-        unsafe { mtld3d_unix::take_host_shown(dev.record_handle(), out) }
-    };
-    // SAFETY: the caller's contract is `with_own_device`'s.
-    let taken = unsafe { with_own_device(device, take) };
-    u32::try_from(taken.unwrap_or(0)).expect("at most cap records")
-}
-
 /// `d3d9metal_set_overlay`: the host draws over each presented frame at the drawable's resolution.
 ///
 /// `draw(user, command_buffer, texture)` runs on the presenter thread for every
@@ -303,6 +217,41 @@ pub unsafe extern "C" fn d3d9metal_set_present_params_hook(
 ) {
     // SAFETY: the caller's contract is the setter's.
     unsafe { mtld3d_core::native_host::set_present_params_hook(hook, user) };
+}
+
+/// `mtld3d_set_frame_pacer`: time the present clock's frames by the host's pacer.
+///
+/// `table` is a [`HostTable`] the host made with `mtld3d-frame-pacer`'s
+/// `HostTable::new`. `D3D_OK` once. `D3DERR_INVALIDCALL`, leaving the pacer
+/// where it was, for a null `table`, one of another layout version, and a
+/// second call. A device's show thread makes its pacer when it starts, so a
+/// device that already shows clocked frames keeps mtld3d's own pacer.
+///
+/// # Safety
+///
+/// `table` is null or the pointer `HostTable::new` returned in this
+/// process, which lives for the rest of it.
+#[unsafe(export_name = "mtld3d_set_frame_pacer")]
+pub unsafe extern "system" fn set_frame_pacer(table: *const HostTable) -> i32 {
+    // SAFETY: the caller's contract: null or a live `HostTable`.
+    let Some(table) = (unsafe { ValueIn::<HostTable>::read_opt(table.cast()) }) else {
+        return D3DERR_INVALIDCALL;
+    };
+    if frame_pacing::install(table) {
+        D3D_OK
+    } else {
+        D3DERR_INVALIDCALL
+    }
+}
+
+/// `d3d9metal_set_present_clock`: the present clock's period, `num / den` ns, over `present.clock`.
+///
+/// `0, 0` turns the clock off. A device created or reset after it takes it,
+/// for every vsync interval `present.clock` clocks
+/// ([`mtld3d_core::native_host::set_host_clock`]).
+#[unsafe(export_name = "d3d9metal_set_present_clock")]
+pub extern "C" fn d3d9metal_set_present_clock(num: u64, den: u64) {
+    mtld3d_core::native_host::set_host_clock(num, den);
 }
 
 /// Where Lock memory comes from: the host's source once named, else the global allocator.
@@ -411,11 +360,6 @@ pub const fn apply_device_control_word(_behavior_flags: u32) {}
 /// Exclusive fullscreen is not offered: `CreateDevice` and `Reset` refuse `Windowed = FALSE`.
 pub const fn exclusive_fullscreen() -> bool {
     false
-}
-
-/// No Windows performance counter: a native host has no `QueryPerformanceCounter` to share.
-pub const fn performance_counter() -> Option<(u64, u64)> {
-    None
 }
 
 /// No log thread starts: the unix side's logger writes every line itself.

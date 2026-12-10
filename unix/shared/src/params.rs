@@ -2,9 +2,9 @@ use super::{
     Thunk, Thunks,
     mtl::{
         BufferKind, ClientSurfaceRequest, ColorSpacePolicy, CursorOverlayFlags, DestroyKind,
-        DeviceCapsFlags, LoadAction, PixelFormat, PresentDebugFlags, PresentUpscale,
-        PresentWaitPolicy, SoftwareCursorPolicy, StorageMode, StoreAction, Swizzle, TextureUsage,
-        VertexFormat, VertexStepFunction,
+        DeviceCapsFlags, LoadAction, PixelFormat, PresentDebugFlags, PresentWaitPolicy,
+        SoftwareCursorPolicy, StorageMode, StoreAction, Swizzle, TextureUsage, VertexFormat,
+        VertexStepFunction,
     },
     mtl_handle::{
         CAMetalLayerKind, MTLBufferKind, MTLDeviceKind, MTLTextureKind, MetalHandle, NSViewKind,
@@ -44,12 +44,12 @@ const _: () = {
     // Device create / render / destroy structs: align must be 8 and size
     // identical on all targets.
     assert!(core::mem::align_of::<CreateCommandQueueParams>() == 8);
-    assert!(core::mem::size_of::<CreateCommandQueueParams>() == 48);
+    assert!(core::mem::size_of::<CreateCommandQueueParams>() == 40);
     assert!(core::mem::offset_of!(CreateCommandQueueParams, present_debug) == 36);
-    assert!(core::mem::offset_of!(CreateCommandQueueParams, present_upscale) == 40);
     assert!(core::mem::size_of::<AttachMetalLayerParams>() == 136);
     assert!(core::mem::offset_of!(AttachMetalLayerParams, screen_sizes_ptr) == 112);
     assert!(core::mem::offset_of!(AttachMetalLayerParams, mode_hz) == 120);
+    assert!(core::mem::offset_of!(AttachMetalLayerParams, clock_micro_hz) == 124);
     assert!(core::mem::offset_of!(AttachMetalLayerParams, present_stats_ptr) == 128);
     assert!(core::mem::offset_of!(AttachMetalLayerParams, client_surface_request_ptr) == 88);
     assert!(core::mem::offset_of!(AttachMetalLayerParams, panel_width) == 96);
@@ -85,10 +85,6 @@ const _: () = {
     assert!(core::mem::size_of::<CreateBackbufferParams>() == 64);
     assert!(core::mem::size_of::<DestroyCommandQueueParams>() == 40);
     assert!(core::mem::size_of::<SetCursorOverlayParams>() == 56);
-    assert!(core::mem::align_of::<HostClockParams>() == 8);
-    assert!(core::mem::size_of::<HostClockParams>() == 16);
-    assert!(core::mem::offset_of!(HostClockParams, wait_until_ns) == 0);
-    assert!(core::mem::offset_of!(HostClockParams, now_ns) == 8);
     assert!(core::mem::size_of::<PassDescriptor>() == 208);
 };
 
@@ -245,9 +241,6 @@ pub struct CreateCommandQueueParams {
     pub gate_file_len: u32, // in: byte count
     /// The queue's presenter switches, `debug.presentOccluded` among them.
     pub present_debug: PresentDebugFlags, // in
-    /// `present.upscale`: how the queue's presents enlarge a smaller back buffer.
-    pub present_upscale: PresentUpscale, // in
-    pub pad1: u32,
 }
 
 impl Thunk for CreateCommandQueueParams {
@@ -385,7 +378,12 @@ pub struct AttachMetalLayerParams {
     /// (`min_present_duration`) and ignores it everywhere else, where a cap
     /// would always hold.
     pub mode_hz: u32, // in
-    pub pad0: u32,
+    /// The present clock's rate in micro-hertz, `0` = no clock.
+    ///
+    /// `present.clock` resolved against the interval on the PE side
+    /// (`mtld3d_core::present::clock_rate_for`). A clocked layer carries no
+    /// `max_fps` and no `mode_hz`: the clock alone paces it.
+    pub clock_micro_hz: u32, // in
     /// Address of the device's `mtld3d_core::present_stats::PresentStatsSink`.
     ///
     /// The unix side publishes into it from the presented handler of every
@@ -494,24 +492,6 @@ pub struct SetPresentWaitPolicyParams {
 
 impl Thunk for SetPresentWaitPolicyParams {
     const CODE: u32 = Thunks::SetPresentWaitPolicy as u32;
-}
-
-/// Read the host clock, after sleeping until it reads `wait_until_ns`.
-///
-/// The host clock is `CLOCK_UPTIME_RAW` in nanoseconds, the time base of
-/// `CACurrentMediaTime` and so of a frame's presentation time; Wine's clocks
-/// on the PE side count from other bases. A `wait_until_ns` of `0`, or one
-/// already past, returns at once. The sleep uses a kernel timer without
-/// coalescing, which wakes within tens of microseconds where a Win32 `Sleep`
-/// may be a millisecond late.
-#[repr(C, align(8))]
-pub struct HostClockParams {
-    pub wait_until_ns: u64, // in
-    pub now_ns: u64,        // out
-}
-
-impl Thunk for HostClockParams {
-    const CODE: u32 = Thunks::HostClock as u32;
 }
 
 #[repr(C, align(8))]

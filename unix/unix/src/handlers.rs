@@ -6,9 +6,9 @@ use mtld3d_shared::{
     AttachMetalLayerParams, BlitTextureToBufferParams, CreateBackbufferParams,
     CreateColorTargetParams, CreateCommandQueueParams, CreateDepthTextureParams,
     CreateSharedTextureParams, DestroyCommandQueueParams, DestroyResourcesBulkParams,
-    DetachMetalLayerParams, GetDeviceInfoParams, HostClockParams, InPtr, InPtrMut, LogLineKind,
-    MetalHandle, OpenLogParams, OpenSharedTextureParams, PresentClientSurfaceParams,
-    SetCursorOverlayParams, SetPresentWaitPolicyParams, WriteLogParams, identity,
+    DetachMetalLayerParams, GetDeviceInfoParams, InPtr, InPtrMut, LogLineKind, MetalHandle,
+    OpenLogParams, OpenSharedTextureParams, PresentClientSurfaceParams, SetCursorOverlayParams,
+    SetPresentWaitPolicyParams, WriteLogParams, identity,
     mtl::{CursorOverlayFlags, DestroyKind},
     mtl_handle::MTLTextureKind,
     record_handle::DeviceRecordHandle,
@@ -285,9 +285,7 @@ pub extern "C" fn create_command_queue_handler(args: *mut c_void) -> i32 {
             |path| Some(std::path::PathBuf::from(path)),
         )
     };
-    if let Some(caps) =
-        metal::create_command_queue(gate, params.present_debug, params.present_upscale)
-    {
+    if let Some(caps) = metal::create_command_queue(gate, params.present_debug) {
         params.device_handle = caps.device_handle;
         params.record_handle = caps.record_handle;
         params.min_linear_texture_align = caps.min_linear_texture_align;
@@ -319,6 +317,7 @@ pub extern "C" fn attach_metal_layer_handler(args: *mut c_void) -> i32 {
             max_fps: params.max_fps,
             mode_hz: params.mode_hz,
         },
+        clock_micro_hz: params.clock_micro_hz,
         hdr_enable: params.hdr_enable != 0,
         color_space: params.color_space,
         backing_scale_sink_ptr: params.backing_scale_ptr,
@@ -465,22 +464,6 @@ pub extern "C" fn set_present_wait_policy_handler(args: *mut c_void) -> i32 {
         return STATUS_SUCCESS;
     };
     metal::set_wait_policy(record.present(), params.policy);
-    STATUS_SUCCESS
-}
-
-/// `HostClock`: sleep until the host clock reads `wait_until_ns`, then read it.
-///
-/// Runs on the API thread of a device paced by a present clock, which waits
-/// here for the tick its `Present` returns on.
-pub extern "C" fn host_clock_handler(args: *mut c_void) -> i32 {
-    // SAFETY: unix-call handler params; PE side passes *mut HostClockParams.
-    let Some(mut params) = (unsafe { InPtrMut::<HostClockParams>::opt(args) }) else {
-        return -1;
-    };
-    if params.wait_until_ns != 0 {
-        crate::host_clock::sleep_until(params.wait_until_ns);
-    }
-    params.now_ns = crate::host_clock::now_ns();
     STATUS_SUCCESS
 }
 

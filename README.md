@@ -49,13 +49,10 @@ and no game breaks, speed wins. Those trades are listed in
   every Nth refresh when the display's rate is a whole multiple of it; the
   frame cap is off by default. The native host build (`native/`) turns
   display sync on for a vsync'd present instead, so each frame goes out on a
-  refresh, which a game that times itself by its presents needs.
-  A present clock, also off by default,
-  keeps a fullscreen game at the refresh rate of the mode it set rather than
-  the panel's: a 60 Hz game on a 144 Hz panel, or a 59.94 Hz one on a 60 Hz
-  panel, returns from `Present` at its own rate, and each frame is shown at
-  the time it would have been, plus a fixed headroom of 6.25 ms for its GPU
-  work.
+  refresh, which a game that times itself by its presents needs. For a game that counts presents as its clock,
+  `present.clock` releases each present on a clock at the rate the game
+  expects, such as 59.94 Hz, whatever the display runs; it is off by
+  default.
 - **Upscaling.** Off by default. The game can render below the presented size
   and have MetalFX's spatial scaler upscale the result. A mip LOD bias, on by
   default, keeps texture detail at the presented size; turned off, textures

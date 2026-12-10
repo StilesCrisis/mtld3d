@@ -28,7 +28,7 @@ fn attach_metal_layer_layout() {
     // 2*u64 + 2*u32 + 2*u64 + 2*u32 + 1*u32 + 1*ColorSpacePolicy
     // + 2*u32 + 1*u64 + 1*SoftwareCursorPolicy + 1*u32 + 2*u64 + 4*u32 + 1*u64 + 2*u32 + 1*u64
     // = 16 + 8 + 16 + 8 + 4 + 4 + 8 + 8 + 4 + 4 + 16 + 16 + 8 + 8 + 8 = 136 (the 4-byte
-    // fields pair up on both sides of each u64, and `pad0` pairs `mode_hz`).
+    // fields pair up on both sides of each u64, and `clock_micro_hz` pairs `mode_hz`).
     assert_eq!(core::mem::align_of::<AttachMetalLayerParams>(), 8);
     assert_eq!(core::mem::size_of::<AttachMetalLayerParams>(), 136);
     assert_eq!(
@@ -56,7 +56,10 @@ fn attach_metal_layer_layout() {
         112
     );
     assert_eq!(core::mem::offset_of!(AttachMetalLayerParams, mode_hz), 120);
-    assert_eq!(core::mem::offset_of!(AttachMetalLayerParams, pad0), 124);
+    assert_eq!(
+        core::mem::offset_of!(AttachMetalLayerParams, clock_micro_hz),
+        124
+    );
     assert_eq!(
         core::mem::offset_of!(AttachMetalLayerParams, present_stats_ptr),
         128
@@ -176,22 +179,12 @@ fn present_sync_param_layouts_match_wow64() {
 }
 
 #[test]
-fn host_clock_layout_matches_wow64() {
-    use super::HostClockParams;
-    // 8 wait_until_ns + 8 now_ns = 16
-    assert_eq!(core::mem::align_of::<HostClockParams>(), 8);
-    assert_eq!(core::mem::size_of::<HostClockParams>(), 16);
-    assert_eq!(core::mem::offset_of!(HostClockParams, now_ns), 8);
-}
-
-#[test]
 fn create_command_queue_layout_matches_wow64() {
     use super::CreateCommandQueueParams;
     // 8 device_handle + 8 record_handle + 4 min_linear_texture_align
-    // + 4 pad0 + 8 gate_file_ptr + 4 gate_file_len + 4 present_debug
-    // + 4 present_upscale + 4 pad1 = 48
+    // + 4 pad0 + 8 gate_file_ptr + 4 gate_file_len + 4 present_debug = 40
     assert_eq!(core::mem::align_of::<CreateCommandQueueParams>(), 8);
-    assert_eq!(core::mem::size_of::<CreateCommandQueueParams>(), 48);
+    assert_eq!(core::mem::size_of::<CreateCommandQueueParams>(), 40);
     assert_eq!(
         core::mem::offset_of!(CreateCommandQueueParams, gate_file_ptr),
         24
@@ -199,10 +192,6 @@ fn create_command_queue_layout_matches_wow64() {
     assert_eq!(
         core::mem::offset_of!(CreateCommandQueueParams, present_debug),
         36
-    );
-    assert_eq!(
-        core::mem::offset_of!(CreateCommandQueueParams, present_upscale),
-        40
     );
 }
 

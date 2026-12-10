@@ -4,7 +4,7 @@
 //! pipeline states, textures and buffers built on one `MTLDevice`, and Metal
 //! rejects an encode that mixes objects of two.
 
-use mtld3d_shared::mtl::{PresentDebugFlags, PresentUpscale};
+use mtld3d_shared::mtl::PresentDebugFlags;
 use objc2_metal::MTLDevice;
 
 use super::{DeviceCaps, create_command_queue, default_device_info, is_paravirtual_name};
@@ -36,13 +36,11 @@ fn release(caps: &DeviceCaps) {
 /// live after both handed-out retains are dropped.
 #[test]
 fn create_command_queue_hands_out_the_pinned_device() {
-    let Some(first) =
-        create_command_queue(None, PresentDebugFlags::empty(), PresentUpscale::MetalFx)
-    else {
+    let Some(first) = create_command_queue(None, PresentDebugFlags::empty()) else {
         eprintln!("MTLCreateSystemDefaultDevice returned nil, skipping");
         return;
     };
-    let second = create_command_queue(None, PresentDebugFlags::empty(), PresentUpscale::MetalFx)
+    let second = create_command_queue(None, PresentDebugFlags::empty())
         .expect("a second queue on the pinned device");
     assert_eq!(
         first.device_handle.raw(),
@@ -70,7 +68,7 @@ fn create_command_queue_hands_out_the_pinned_device() {
     release(&first);
     release(&second);
 
-    let third = create_command_queue(None, PresentDebugFlags::empty(), PresentUpscale::MetalFx)
+    let third = create_command_queue(None, PresentDebugFlags::empty())
         .expect("a queue after both devices were destroyed");
     let device = third
         .device_handle

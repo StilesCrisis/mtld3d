@@ -733,7 +733,7 @@ TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 	clean-isolated clean-isolated-orphans \
 	configure-test-prefix configure-test-prefix-locked configure-test-prefix-session \
 	configure-test-prefix-boot \
-	hybrid-winebuild-check test test-unit test-long test-e2e-i686 test-e2e-arm64x test-e2e-arm64 \
+	hybrid-winebuild-check test test-unit test-e2e-i686 test-e2e-arm64x test-e2e-arm64 \
 	test-e2e-native-d3d \
 	bench bench-ab bench-compare bench-shape clean-bench-ab bench-host bench-host-build \
 	conformance conformance-i686 conformance-arm64x \
@@ -1690,13 +1690,6 @@ test-unit:
 	cd windows && cargo +$(RUST_STABLE) nextest run -p mtld3d-core -p mtld3d-types --features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET)
 	cd unix && cargo +$(RUST_STABLE) nextest run
 
-# The pacer's long torture set, in release: 10 000 simulated scenarios of
-# 6000 frames each (TORTURE_SEEDS and TORTURE_FRAMES change that). It fails if
-# more scenarios break an invariant than the suite's budget allows, naming
-# each by seed.
-test-long:
-	cd windows && cargo +$(RUST_STABLE) test --release -p mtld3d-core --features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET) --lib present_pacing::tests::torture_long -- --ignored --nocapture
-
 # The e2e suite, one leg per build a game loads from WINE_SDK: the i686
 # binaries against the i686 build (`test-e2e-i686`), and the x86_64 binaries
 # against the ARM64X build (`test-e2e-arm64x`), whose ARM64EC half their x64
@@ -2605,7 +2598,7 @@ NATIVE_D3D_DYLIB_REL = windows/target/native/$(UNIX_NATIVE_TARGET)/$(PROFILE)/li
 NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
 # The symbols `libd3d9.dylib` exports, and the only ones it may: the link
 # exports these and NATIVE_EXPORT_GATE fails a dylib that exports another.
-NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source
+NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source _mtld3d_set_frame_pacer
 # Writes the `.dSYM` of a staged or bundled dylib; a variable so the
 # Makefile's own tests can stage a file that is no Mach-O image.
 DSYMUTIL := dsymutil
@@ -2639,7 +2632,7 @@ endef
 # which presents into the layers the host's table answers
 # (`unix/unix/src/metal/host_layer.rs`), into its own target dir, linked as
 # `libd3d9metal.dylib` with the host table's exports beside the native ones.
-NATIVE_HOST_EXPORTS := $(NATIVE_D3D_EXPORTS) _d3d9metal_init _d3d9metal_d3d8_device9 _d3d9metal_set_present_params_hook _d3d9metal_set_present_clock _d3d9metal_present_tick _d3d9metal_take_presented _d3d9metal_set_overlay
+NATIVE_HOST_EXPORTS := $(NATIVE_D3D_EXPORTS) _d3d9metal_init _d3d9metal_d3d8_device9 _d3d9metal_set_present_params_hook _d3d9metal_set_present_clock _d3d9metal_set_overlay
 NATIVE_HOST_OUT = $(CURDIR)/windows/target/native-host/$(UNIX_NATIVE_TARGET)/$(PROFILE)
 NATIVE_HOST_DYLIB = $(NATIVE_HOST_OUT)/libd3d9metal.dylib
 

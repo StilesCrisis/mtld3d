@@ -1,557 +1,801 @@
-//! Presentation of frames a present clock paces (`present.clock`).
+//! The present clock's frame ring and show thread.
 //!
-//! `Present` returns on a clock of its own at the rate of the device's
-//! display mode, whatever the panel runs at, so nothing here paces the game:
-//! each frame names the time it is shown ([`ClockSchedule`]), the display
-//! shows what it has a refresh for, and the game's rendering never waits for
-//! the display. Every choice of which frame is shown, when, and which are
-//! dropped is the pacer's ([`PresentPacer`]); this module does what it
-//! decides with Metal and Core Animation. Three things differ from the
-//! module's default arrangement.
+//! A window under a present clock (`present.clock`) has each frame's present
+//! pass written into a texture of its ring rather than into a drawable, so
+//! the presenter never waits in `nextDrawable` for a clocked frame: it hands
+//! the frame to the show thread and holds it to its tick, where its `Present`
+//! returns. The show thread acquires a drawable on the frame's own layer,
+//! copies the ring texture onto it and presents it at the tick plus a
+//! headroom, on the queue the pass was committed on, so the queue orders the
+//! copy after the pass.
 //!
-//! * Presents commit to a queue of their own. A present waiting for its
-//!   drawable then holds nothing on the render queue, where Metal would
-//!   otherwise run the next frame's buffers only after it.
-//! * Every present reads a copy. The render queue no longer orders a present's
-//!   read of the back buffer before the next frame's writes, so each
-//!   present-bearing frame's own command buffer ends with a copy of its back
-//!   buffer into a slot of a ring, and the present reads the slot. Two events
-//!   order the queues on the GPU: the copy signals `copied` with the frame's
-//!   sequence and the present waits for it; the present signals `shown` with
-//!   its sequence, and the next copy into the same slot waits for that.
-//! * The presenter takes a drawable first (`nextDrawable` blocks until one is
-//!   free), then asks the pacer what to do ([`PresentPacer::next`]): present
-//!   a frame at its time (`presentDrawable atTime:`), or wait, holding the
-//!   drawable, for a time or a newer frame. The drawable's presented handler
-//!   reports when the display showed the frame, with when the present's
-//!   completed handler saw its GPU work end.
+//! The ring is this device's on the window, kept on its attachment record
+//! ([`crate::metal::macdrv::attachment::clock_ring`]), so every pass into it
+//! and every copy out of it is committed on this device's queue. A slot is
+//! queued from the presenter's claim until the show thread takes the frame,
+//! and showing until the copy out of it is committed. The presenter never
+//! waits for a slot: when none is free, the window's oldest frame not yet
+//! taken gives way. That is the one place a frame is dropped for being
+//! behind; the show thread shows every frame it takes, however late.
 //!
-//! Ring size: [`CLOCK_SLOTS`]. A copy takes, of the slots no waiting frame
-//! reads, the one presented longest ago ([`free_slot`]), since its copy waits
-//! for that present. A copy that finds every slot read by a frame still
-//! waiting takes the oldest waiting frame's slot: that frame would have given
-//! way to a newer one anyway.
+//! The device's frame pacer ([`mtld3d_core::frame_pacing`]) makes the show
+//! thread's choices: for the oldest frame it says when to show it, to drop
+//! it, or to ask again later, and it is told when the display showed each
+//! frame it timed. mtld3d's own shows each frame at its tick plus the
+//! headroom, in order; a native host may name another.
+//!
+//! Lock order: this state's `inner`, then its `pacer`, then a window's
+//! rings; the presenter's `inner` is above all three. This device's ring changes only under this
+//! state's `inner`, so a wait on its condition variable sees every change.
+//! None is held across `nextDrawable`, a texture's creation or a GPU wait.
 
+use core::sync::atomic::{AtomicBool, Ordering};
 use std::{
-    sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
-    },
-    time::Duration,
+    collections::VecDeque,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
 };
 
 use block2::RcBlock;
-use mtld3d_core::present_pacing::{
-    ClockSchedule, Dropped, Next, PresentPacer, WaitingFrames, Watch,
+use mtld3d_core::frame_pacing::{self, DefaultPacer, FramePacer, Pacing};
+use mtld3d_shared::{
+    mtl_handle::{CAMetalLayerKind, MTLCommandQueueKind, MetalHandle},
+    perf::NanosSetTimer,
 };
-use mtld3d_shared::perf::{CommandBufferRole, NanosSetTimer};
 use objc2::{rc::Retained, runtime::ProtocolObject};
 use objc2_metal::{
-    MTLBlitCommandEncoder, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder,
-    MTLCommandQueue, MTLDevice, MTLEvent, MTLOrigin, MTLSize, MTLTexture,
+    MTLCommandBuffer, MTLCommandQueue, MTLDevice, MTLDrawable, MTLPixelFormat, MTLTexture,
 };
-use objc2_quartz_core::CAMetalLayer;
+use objc2_quartz_core::{CAMetalDrawable, CAMetalLayer};
 
-use super::{
-    Inner, PresentPacket, PresentState, PresenterFlags, command, diagnostics, drop_packet,
-    ensure_slot, pop_and_drop,
-};
 use crate::{
-    LOG_TARGET, host_clock,
+    LOG_TARGET,
     metal::{
-        handle::{IntoRetained, IntoRetainedLayer},
-        layer::ScreenPixels,
-        macdrv::attachment,
+        command::{self, diagnostics},
+        handle::{IntoRetained, IntoRetainedLayer, ReleaseRetain},
+        layer::{PresentClock, host_clock_now, host_seconds_at, host_seconds_to_ns},
+        letterbox::PresentTarget,
+        macdrv::attachment::{
+            Attachment,
+            clock_ring::{ClockRing, SlotTexture, SlotUse},
+        },
         record::DeviceRecord,
     },
+    scheduling::ThreadClass,
 };
 
-/// Slots a present-bearing frame copies into under a present clock.
-pub const CLOCK_SLOTS: usize = 4;
-const _: () = assert!(
-    CLOCK_SLOTS <= super::SNAPSHOT_SLOTS,
-    "the slots are the snapshot ring's"
-);
+/// A claimed ring slot and its texture, retained for the pass that writes it.
+pub type ClaimedSlot = (usize, Retained<ProtocolObject<dyn MTLTexture>>);
 
-/// The slot a copy takes: of those no waiting frame reads, the one presented longest ago.
-///
-/// A copy into a slot waits on the GPU for the slot's last present, so the
-/// slot whose present is oldest is the one likeliest not to hold the frame
-/// back. The first free slot would, with at most one frame waiting, be the
-/// slot of the frame two before, and every frame would wait for a present
-/// only two frames old: on a display slower than the clock, presents commit
-/// at the display's rate, and the game, held to that rate, never gets ahead
-/// far enough for an older frame to give way again. A slot never presented
-/// counts as the oldest; of equals, the lowest index. `None` when a waiting
-/// frame reads every slot.
-pub(super) fn free_slot(inner: &Inner) -> Option<usize> {
-    (0..CLOCK_SLOTS)
-        .filter(|&i| !inner.pending.iter().any(|p| p.slot == Some(i)))
-        .min_by_key(|&i| inner.slots[i].as_ref().map_or(0, |slot| slot.shown))
-}
+/// Rings taken off their windows, each with its window, to be dropped with no lock held.
+type TakenRings = Vec<(Arc<Attachment>, Option<ClockRing>)>;
 
-/// What a device presents clocked frames with.
-///
-/// The queue of its presents, the two events that order them against the
-/// render queue, and the pacer that picks the frames the display shows.
-pub struct ClockPresent {
-    queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    /// Signaled by a frame's copy into its slot, with the frame's sequence.
-    copied: Retained<ProtocolObject<dyn MTLEvent>>,
-    /// Signaled by a present once it has read its slot, with its sequence.
-    shown: Retained<ProtocolObject<dyn MTLEvent>>,
-    /// The pacer; the presenter decides under its lock, and the handlers report under it.
-    pacer: Arc<Mutex<PresentPacer>>,
-}
-
-// SAFETY: Apple documents command queues as thread-safe (any thread creates
-// command buffers on one) and events as objects command buffers on any queue
-// encode waits and signals for. `commandBuffer` on the queue and encoding the
-// events into a buffer are the only uses, from the submit and presenter
-// threads; nothing here touches another surface of either.
-unsafe impl Send for ClockPresent {}
-// SAFETY: as above.
-unsafe impl Sync for ClockPresent {}
-
-impl ClockPresent {
-    /// The present queue and events of a device on `device`.
+/// The show thread's state, one per presenter.
+pub struct ClockState {
+    inner: Mutex<ClockInner>,
+    /// Woken when a frame is queued, a slot frees, a copy completes, or the state stops.
+    changed: Condvar,
+    /// The show thread, started with the first clocked frame.
+    thread: Mutex<Option<JoinHandle<()>>>,
+    /// Whether the show thread's last drawable acquisition failed, for the stall dump.
     ///
-    /// `None` when Metal gives none of them (logged once); the device's
-    /// clocked frames then present as unclocked ones do.
-    pub fn new(device: &ProtocolObject<dyn MTLDevice>) -> Option<Self> {
-        let (Some(queue), Some(copied), Some(shown)) = (
-            device.newCommandQueue(),
-            device.newEvent(),
-            device.newEvent(),
-        ) else {
-            mtld3d_shared::log_once_warn!(
-                target: LOG_TARGET,
-                "presenter: a present clock needs a queue and two events Metal did not give; \
-                 this device presents its frames as soon as they are finished",
-            );
-            return None;
-        };
-        queue.setLabel(Some(&objc2_foundation::NSString::from_str(
-            "mtld3d-present-queue",
-        )));
-        copied.setLabel(Some(&objc2_foundation::NSString::from_str(
-            "mtld3d-present-copied",
-        )));
-        shown.setLabel(Some(&objc2_foundation::NSString::from_str(
-            "mtld3d-present-shown",
-        )));
-        log::info!(
-            target: LOG_TARGET,
-            "presenter: frames on a present clock present on their own queue, each reading a \
-             copy of its frame at the time the clock names",
-        );
-        Some(Self {
-            queue,
-            copied,
-            shown,
-            pacer: Arc::new(Mutex::new(PresentPacer::new())),
+    /// The show thread's own edge, apart from the presenter's, so a device
+    /// with a clocked and a direct window does not clear the edge the other
+    /// thread set and swallow its dump.
+    stalled: AtomicBool,
+    /// Whether this device may have a ring on a window, so a present off the clock skips the lock.
+    ///
+    /// Set by a claim, cleared when a leave takes the device's last ring.
+    /// Both run on the presenter thread, which alone reads it ([`settle`]).
+    has_rings: AtomicBool,
+    /// The pacer of this device's frames: mtld3d's own, or the host's once the show thread starts.
+    ///
+    /// Its own lock is the one [`FramePacer`] promises around each call: the
+    /// show thread schedules under it, with `inner` held, and the presented
+    /// handlers report under it alone.
+    pacer: Mutex<Box<dyn FramePacer>>,
+}
+
+/// A frame released on the clock, from the presenter's claim to the show thread's copy.
+///
+/// Carries its own attachment and a retain on its own layer, so the copy
+/// lands in the drawable of the window the frame was rendered for.
+pub struct ClockFrame {
+    seq: u64,
+    att: Arc<Attachment>,
+    layer: MetalHandle<CAMetalLayerKind>,
+    slot: usize,
+    tick: Instant,
+    /// `tick` on the host clock, read once so the pacer's calls name the frame alike.
+    tick_ns: u64,
+    clock: PresentClock,
+    /// The width and height of the frame's source, for the drawable's log line.
+    source: (usize, usize),
+}
+
+struct ClockInner {
+    /// Frames for the show thread, oldest first.
+    queue: VecDeque<ClockFrame>,
+    /// Slots of every ring that are showing.
+    showing: usize,
+    /// Copies committed whose command buffer has not completed, for the idle wait.
+    copies: usize,
+    /// The windows this device has a ring on, so a stop takes the rings away.
+    windows: Vec<Weak<Attachment>>,
+    stop: bool,
+}
+
+impl ClockState {
+    pub fn new() -> Self {
+        Self {
+            inner: Mutex::new(ClockInner {
+                queue: VecDeque::new(),
+                showing: 0,
+                copies: 0,
+                windows: Vec::new(),
+                stop: false,
+            }),
+            changed: Condvar::new(),
+            thread: Mutex::new(None),
+            stalled: AtomicBool::new(false),
+            has_rings: AtomicBool::new(false),
+            pacer: Mutex::new(Box::new(DefaultPacer)),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, ClockInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The device's pacer, locked for one call.
+    fn pacer(&self) -> MutexGuard<'_, Box<dyn FramePacer>> {
+        self.pacer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Report the frame for `tick_ns` shown at `shown_ns` (0: never) to the device's pacer.
+    fn report(&self, tick_ns: u64, shown_ns: u64) {
+        self.pacer().report(tick_ns, shown_ns);
+    }
+
+    /// Count a copy's command buffer completed and wake the idle wait.
+    fn copy_completed(&self) {
+        let mut inner = self.lock();
+        inner.copies = inner.copies.saturating_sub(1);
+        drop(inner);
+        self.changed.notify_all();
+    }
+}
+
+impl Default for ClockState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ClockFrame {
+    /// Take ownership of one retain on `layer` for the frame's lifetime.
+    pub fn new(
+        seq: u64,
+        att: Arc<Attachment>,
+        layer: Retained<CAMetalLayer>,
+        slot: usize,
+        tick: Instant,
+        clock: PresentClock,
+        source: (usize, usize),
+    ) -> Self {
+        // SAFETY: `Retained::into_raw` transfers the retain into the raw
+        // address; the handle carries it until `Drop` releases it.
+        let layer =
+            unsafe { MetalHandle::<CAMetalLayerKind>::new(Retained::into_raw(layer) as u64) };
+        let (now, host_now) = host_clock_now();
+        Self {
+            seq,
+            att,
+            layer,
+            slot,
+            tick,
+            tick_ns: host_seconds_to_ns(host_seconds_at(tick, now, host_now)),
+            clock,
+            source,
+        }
+    }
+}
+
+impl Drop for ClockFrame {
+    fn drop(&mut self) {
+        // SAFETY: the handle holds the retain `new` took and no copy of it
+        // outlives the frame; a command buffer that presented into the layer
+        // holds its own.
+        unsafe { self.layer.release_retain() };
+    }
+}
+
+impl ClockInner {
+    /// The key of this device's rings on its windows: this state's address.
+    ///
+    /// Fixed while the device lives: the state lives in its device record,
+    /// and the rings go when the presenter stops ([`stop_and_join`]).
+    fn key(&self) -> usize {
+        core::ptr::from_ref(self).addr()
+    }
+
+    /// Mark `att`'s slot `slot` free, and count a showing slot out.
+    fn free(&mut self, att: &Attachment, slot: usize) {
+        let key = self.key();
+        if att.clock_rings().ring(key).set_use(slot, SlotUse::Free) == SlotUse::Showing {
+            self.showing = self.showing.saturating_sub(1);
+        }
+    }
+
+    /// Take the frames of `att`, or of every window for `None`, out of the queue; free their slots.
+    fn drop_queued(&mut self, att: Option<&Arc<Attachment>>) -> Vec<ClockFrame> {
+        let (dropped, kept): (Vec<ClockFrame>, Vec<ClockFrame>) = self
+            .queue
+            .drain(..)
+            .partition(|frame| att.is_none_or(|att| Arc::ptr_eq(&frame.att, att)));
+        self.queue = kept.into();
+        for frame in &dropped {
+            self.free(&frame.att, frame.slot);
+        }
+        dropped
+    }
+
+    /// Whether a slot of this device's ring on `att`, or of any ring for `None`, is showing.
+    fn showing(&self, att: Option<&Arc<Attachment>>) -> bool {
+        att.map_or(self.showing > 0, |att| {
+            att.clock_rings()
+                .get(self.key())
+                .is_some_and(ClockRing::any_showing)
         })
     }
 
-    /// The pacer, locked.
-    fn pacer(&self) -> MutexGuard<'_, PresentPacer> {
-        lock_pacer(&self.pacer)
+    /// Mark a slot of this device's ring on `att` queued: a free one, else the oldest frame's.
+    ///
+    /// The window's oldest frame the show thread has not taken gives way and
+    /// is returned, to be traced as overtaken. `drop-full` when every slot is
+    /// showing. See [`claim`].
+    fn claim_slot(
+        &mut self,
+        att: &Arc<Attachment>,
+    ) -> Result<(usize, Option<ClockFrame>), &'static str> {
+        let key = self.key();
+        let mut rings = att.clock_rings();
+        let ring = rings.ring(key);
+        let (index, overtaken) = if let Some(index) = ring.free_slot() {
+            (index, None)
+        } else {
+            let oldest = self
+                .queue
+                .iter()
+                .position(|frame| Arc::ptr_eq(&frame.att, att));
+            let overtaken = oldest
+                .and_then(|position| self.queue.remove(position))
+                .ok_or("drop-full")?;
+            (overtaken.slot, Some(overtaken))
+        };
+        ring.set_use(index, SlotUse::Queued);
+        drop(rings);
+        self.note_window(att);
+        Ok((index, overtaken))
     }
 
-    /// Have `cmd_buf` wait until the last present that read `slot` has read it.
-    pub(super) fn encode_wait_for_slot(
-        &self,
-        cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
-        slot: &super::Slot,
-    ) {
-        if slot.shown > 0 {
-            cmd_buf.encodeWaitForEvent_value(&self.shown, slot.shown);
+    /// Note that this device has a ring on `att`, for [`Self::take_rings`].
+    fn note_window(&mut self, att: &Arc<Attachment>) {
+        if !self
+            .windows
+            .iter()
+            .any(|window| window.as_ptr() == Arc::as_ptr(att))
+        {
+            self.windows.retain(|window| window.strong_count() > 0);
+            self.windows.push(Arc::downgrade(att));
+        }
+    }
+
+    /// The oldest queued frame, its slot marked showing.
+    fn take_front(&mut self) -> Option<ClockFrame> {
+        let frame = self.queue.pop_front()?;
+        let key = self.key();
+        frame
+            .att
+            .clock_rings()
+            .ring(key)
+            .set_use(frame.slot, SlotUse::Showing);
+        self.showing += 1;
+        Some(frame)
+    }
+
+    /// Take this device's ring off `att`, or off every window for `None`, for the caller to drop.
+    ///
+    /// Each ring comes with its window, which the caller drops after this
+    /// lock: the window may be the last hold on its record, whose drop frees
+    /// other devices' rings too. Answers whether the device has a ring left.
+    fn take_rings(&mut self, att: Option<&Arc<Attachment>>) -> (TakenRings, bool) {
+        let key = self.key();
+        let (taken, mut kept): (Vec<_>, Vec<_>) = self
+            .windows
+            .drain(..)
+            .partition(|window| att.is_none_or(|att| window.as_ptr() == Arc::as_ptr(att)));
+        kept.retain(|window| window.strong_count() > 0);
+        self.windows = kept;
+        let rings = taken
+            .iter()
+            .filter_map(Weak::upgrade)
+            .map(|window| {
+                let ring = window.clock_rings().take(key);
+                (window, ring)
+            })
+            .collect();
+        (rings, !self.windows.is_empty())
+    }
+}
+
+/// Commit the copy out of `frame`'s slot with `commit`, then free the slot.
+///
+/// The copy is counted first, for the idle wait, so its completion never
+/// comes before its count. The slot is freed after the commit, so the next
+/// pass into it, committed on the same queue as every pass and copy of the
+/// ring, runs after the copy has read the slot: the slot texture is tracked
+/// (made by `newTextureWithDescriptor:`, not on a heap), so Metal orders the
+/// write after the read. A texture a resize replaces stays retained by the
+/// copy's command buffer, which retains its references.
+fn commit_copy(clock: &ClockState, frame: &ClockFrame, commit: impl FnOnce()) {
+    clock.lock().copies += 1;
+    commit();
+    free_slot(clock, &frame.att, frame.slot);
+}
+
+/// Claim a slot of `att`'s ring for a frame of `size` and `format`, with its texture.
+///
+/// A free slot first, else the slot of the window's oldest frame the show
+/// thread has not taken, which gives way: it leaves the queue and is traced
+/// as overtaken. Its `Present` returned at its tick already. This is the one
+/// place a frame is dropped for being behind: a frame the show thread took
+/// is shown however late, so a backlog costs a refresh of latency per frame
+/// in it and the ring bounds it. `Err` names why no slot could be had: every
+/// slot is showing (`drop-full`), or no texture of that size and format
+/// could be made (`drop-texture`). A slot whose texture is of another size
+/// or format gets a new one, made with no lock held: the claimed slot is the
+/// presenter's until it queues the frame, and only the presenter thread
+/// gives a ring textures or takes them away. The old one stays alive in the
+/// command buffers that encoded it.
+pub fn claim(
+    clock: &ClockState,
+    att: &Arc<Attachment>,
+    size: (u32, u32),
+    format: MTLPixelFormat,
+    device: &ProtocolObject<dyn MTLDevice>,
+) -> Result<ClaimedSlot, &'static str> {
+    let mut inner = clock.lock();
+    clock.has_rings.store(true, Ordering::Relaxed);
+    let (index, overtaken) = inner.claim_slot(att).inspect_err(|_| {
+        mtld3d_shared::log_once_warn!(
+            target: LOG_TARGET,
+            "presenter: every clock slot of window {:#x} is being shown; the frame is dropped",
+            att.hwnd(),
+        );
+    })?;
+    let key = inner.key();
+    let fitting = att
+        .clock_rings()
+        .ring(key)
+        .fitting_texture(index, size, format);
+    drop(inner);
+    if let Some(overtaken) = overtaken {
+        log_drop(&overtaken, "drop-overtaken");
+    }
+    if let Some(texture) = fitting {
+        return Ok((index, texture));
+    }
+    let created = SlotTexture::create(device, size, format);
+    let Some(texture) = created.as_ref().and_then(SlotTexture::retained) else {
+        free_slot(clock, att, index);
+        return Err("drop-texture");
+    };
+    let replaced = created.and_then(|created| {
+        let _inner = clock.lock();
+        att.clock_rings().ring(key).install(index, created)
+    });
+    drop(replaced);
+    Ok((index, texture))
+}
+
+/// Free `att`'s slot `slot` and wake the waiters on the state.
+pub fn free_slot(clock: &ClockState, att: &Attachment, slot: usize) {
+    clock.lock().free(att, slot);
+    clock.changed.notify_all();
+}
+
+/// Hand `frame` to the show thread, which `record`'s first clocked frame starts.
+///
+/// A frame the thread cannot take, because it cannot start or the state
+/// stopped, is dropped and its slot freed.
+pub fn queue_frame(record: &Arc<DeviceRecord>, frame: ClockFrame) {
+    let clock = &record.present().clock;
+    if !ensure_thread(record) {
+        finish(clock, frame, "drop-nothread");
+        return;
+    }
+    let mut inner = clock.lock();
+    if inner.stop {
+        drop(inner);
+        finish(clock, frame, "drop-stopped");
+        return;
+    }
+    inner.queue.push_back(frame);
+    drop(inner);
+    clock.changed.notify_all();
+}
+
+/// Drop the frames the show thread has not taken, and wait until it shows none.
+///
+/// For `None`, an idle wait, every window's: nothing of a drained backlog is
+/// shown, as nothing of the presenter's is, the frame being shown ends
+/// within the layer's drawable timeout, and the wait lasts until every copy
+/// committed has completed, as a present's retirement does for an
+/// unclocked frame. For `Some(att)`, a window leaving the clock (a `Reset`
+/// to `IMMEDIATE` or the key turned off), only that window's; the wait then
+/// lasts until the time the last frame presented from its ring asked to be
+/// shown at has passed, so no direct present into the window is shown
+/// before it, and this device's ring on it is freed. That wait needs no copy
+/// to complete: a direct present is committed after it on the same queue,
+/// and its command buffer keeps the textures alive. A device with no ring on
+/// any window costs a load; one with a ring elsewhere, two locks. A stop
+/// ends the wait.
+pub fn settle(clock: &ClockState, att: Option<&Arc<Attachment>>) {
+    if att.is_some() && !clock.has_rings.load(Ordering::Relaxed) {
+        return;
+    }
+    let mut inner = clock.lock();
+    if let Some(att) = att {
+        let key = inner.key();
+        if att.clock_rings().get(key).is_none_or(ClockRing::is_idle) {
+            return;
+        }
+    }
+    let dropped = inner.drop_queued(att);
+    inner = clock
+        .changed
+        .wait_while(inner, |inner| {
+            let copying = att.is_none() && inner.copies > 0;
+            !inner.stop && (inner.showing(att) || copying)
+        })
+        .unwrap_or_else(PoisonError::into_inner);
+    let mut rings = att.map_or_else(Vec::new, |att| {
+        let (rings, left) = inner.take_rings(Some(att));
+        clock.has_rings.store(left, Ordering::Relaxed);
+        rings
+    });
+    drop(inner);
+    let shown_until = rings
+        .iter_mut()
+        .find_map(|(_, ring)| ring.as_mut()?.take_shown_until());
+    drop(rings);
+    let outcome = if att.is_some() {
+        "drop-unclocked"
+    } else {
+        "drop-idle"
+    };
+    for frame in &dropped {
+        trace(frame.seq, frame.tick, outcome);
+    }
+    if let Some(shown_until) = shown_until {
+        thread::sleep(shown_until.saturating_duration_since(Instant::now()));
+    }
+    if let Some(att) = att {
+        log::debug!(
+            target: LOG_TARGET,
+            "presenter: window {:#x} left the present clock",
+            att.hwnd(),
+        );
+    }
+}
+
+/// Stop the show thread and join it; the frames it has not taken are dropped.
+///
+/// Runs once the presenter thread is joined, so nothing queues a frame
+/// meanwhile. A thread inside `nextDrawable` is joined once that call
+/// returns, within the layer's timeout. Once it is joined, this device's
+/// rings are taken off its windows and their textures freed; a copy still
+/// running keeps its own retain on the texture it reads.
+pub fn stop_and_join(clock: &ClockState) {
+    let dropped = {
+        let mut inner = clock.lock();
+        inner.stop = true;
+        inner.drop_queued(None)
+    };
+    clock.changed.notify_all();
+    drop(dropped);
+    let handle = clock
+        .thread
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take();
+    if let Some(handle) = handle
+        && handle.join().is_err()
+    {
+        log::error!(target: LOG_TARGET, "presenter: the show thread panicked");
+    }
+    let (rings, _) = clock.lock().take_rings(None);
+    clock.has_rings.store(false, Ordering::Relaxed);
+    drop(rings);
+}
+
+/// The trace line of a clocked frame: its tick, how late now is, and its outcome.
+///
+/// `tick_us` is host time on the base of the `presented:` line's `t_us`,
+/// which says when the display showed the same `seq`. A shown frame's
+/// outcome adds its `nextDrawable` wait (`wait_us`) and its commit lead
+/// (`lead_us`), the time from the commit to the show time it asked for.
+pub fn trace(seq: u64, tick: Instant, outcome: &str) {
+    if !log::log_enabled!(target: command::PRESENT_LOG_TARGET, log::Level::Trace) {
+        return;
+    }
+    let (now, host_now) = host_clock_now();
+    log::trace!(
+        target: command::PRESENT_LOG_TARGET,
+        "clock: seq={seq} tick_us={} late_us={} {outcome}",
+        host_seconds_to_ns(host_seconds_at(tick, now, host_now)) / 1000,
+        now.saturating_duration_since(tick).as_micros(),
+    );
+}
+
+/// `drop-rate` when `clock` outruns the display and no refresh is free for `att`'s frame at `tick`.
+///
+/// Decided on the presenter, from the tick times alone, before the frame
+/// claims a slot: a frame the display has no refresh for costs no pass and
+/// no slot, so every frame of the clock reaches the rule and the frames it
+/// lets through are a refresh apart; on the show thread it would see only
+/// the frames a full ring left and pair adjacent ticks. A frame that passes
+/// books its refresh
+/// ([`Attachment::take_refresh`]), which stays booked if the frame is
+/// dropped later.
+pub fn rate_rule(att: &Attachment, clock: PresentClock, tick: Instant) -> Result<(), &'static str> {
+    match clock.outrun_refresh() {
+        Some(refresh) if !att.take_refresh(tick, refresh) => Err("drop-rate"),
+        _ => Ok(()),
+    }
+}
+
+/// Start `record`'s show thread unless it runs; `false` when it cannot start, logged once.
+///
+/// A frame thread: every clocked frame's show time depends on it.
+fn ensure_thread(record: &Arc<DeviceRecord>) -> bool {
+    let mut thread = record
+        .present()
+        .clock
+        .thread
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if thread.is_some() {
+        return true;
+    }
+    let worker = Arc::clone(record);
+    let queue = record.queue();
+    let spawned = crate::scheduling::spawn("mtld3d-show", ThreadClass::Frame, move || {
+        show_main(&worker, queue);
+    });
+    let started = spawned.map(|handle| *thread = Some(handle));
+    drop(thread);
+    match started {
+        Ok(()) => true,
+        Err(error) => {
+            mtld3d_shared::log_once_warn!(
+                target: LOG_TARGET,
+                "presenter: cannot start the show thread for queue {:#x} ({error}); clocked \
+                 frames are not shown",
+                queue.raw(),
+            );
+            false
         }
     }
 }
 
-/// End a present-bearing frame with the copy its present reads.
-///
-/// Encodes into `cmd_buf`, the frame's own command buffer, after its work:
-/// a wait for the slot's last present to have read it, the copy of the
-/// packet's back buffer into the slot, and the signal its present waits for.
-/// The packet reads the slot from then on. `false` when no copy could be
-/// encoded (logged once); the presenter then drops the frame, since nothing
-/// orders its read of the back buffer against the next frame.
-pub fn copy_for_present(
-    state: &PresentState,
-    clock: &ClockPresent,
-    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
-    packet: &mut PresentPacket,
-) -> bool {
-    let Some(source) = packet.source.into_retained() else {
+/// The show thread's body.
+fn show_main(record: &Arc<DeviceRecord>, queue: MetalHandle<MTLCommandQueueKind>) {
+    let Some(queue) = queue.into_retained() else {
+        log::error!(target: LOG_TARGET, "presenter: show thread queue retain failed ({queue:#x})");
+        return;
+    };
+    let clock = &record.present().clock;
+    *clock.pacer() = frame_pacing::create();
+    while objc2::rc::autoreleasepool(|_| show_frame(record, &queue)) {}
+    let pacer = core::mem::replace(&mut *clock.pacer(), Box::new(DefaultPacer));
+    drop(pacer);
+}
+
+/// Take the next frame and show it, or drop it by the rules; `false` once the state stopped.
+fn show_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLCommandQueue>) -> bool {
+    let clock = &record.present().clock;
+    let Some((frame, at)) = take(clock) else {
         return false;
     };
-    let mut inner = state.lock();
-    let index = loop {
-        if let Some(free) = free_slot(&inner) {
-            break free;
-        }
-        // Every slot is read by a frame still waiting: the oldest gives way.
-        let Some(oldest) = inner.pending.pop_front() else {
-            return false;
-        };
-        mtld3d_shared::crumb!("clock:giveway", oldest.seq);
-        drop_packet(&mut inner, oldest);
-    };
-    let device = cmd_buf.device();
-    let Some(slot_texture) = ensure_slot(&mut inner, index, &source, &device) else {
-        return false;
-    };
-    if let Some(slot) = inner.slots[index].as_ref() {
-        clock.encode_wait_for_slot(cmd_buf, slot);
+    if let Err(outcome) = show(record, queue, &frame, at) {
+        clock.report(frame.tick_ns, 0);
+        finish(clock, frame, outcome);
     }
-    let Some(blit) = cmd_buf.blitCommandEncoder() else {
-        mtld3d_shared::log_once_warn!(
-            target: LOG_TARGET,
-            "presenter: blitCommandEncoder() returned nil for a frame's copy; the frame is not \
-             presented",
-        );
-        return false;
-    };
-    blit.setLabel(Some(&objc2_foundation::NSString::from_str(
-        "mtld3d-present-copy",
-    )));
-    let origin = MTLOrigin { x: 0, y: 0, z: 0 };
-    let size = MTLSize {
-        width: source.width(),
-        height: source.height(),
-        depth: 1,
-    };
-    // SAFETY: objc2 typed binding; both textures are live, same format and
-    // extent (`ensure_slot`), and the region is their whole level 0.
-    unsafe {
-        blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
-            &source, 0, 0, origin, size, &slot_texture, 0, 0, origin,
-        );
-    }
-    blit.endEncoding();
-    cmd_buf.encodeSignalEvent_value(&clock.copied, packet.seq);
-    if let Some(slot) = inner.slots[index].as_mut() {
-        slot.reader = packet.seq;
-    }
-    drop(inner);
-    packet.slot = Some(index);
-    mtld3d_shared::crumb!("clock:copy", packet.seq, index as u64);
     true
 }
 
-/// One presenter iteration for clocked frames.
+/// Wait for a frame to show and take it, with the time the pacer gave it; `None` once stopped.
 ///
-/// A drawable, then the frame the pacer picks for it ([`PresentPacer::next`]),
-/// presented at the time it names. `false` once the state is stopped.
-pub fn present_frame(record: &Arc<DeviceRecord>, clock: &ClockPresent) -> bool {
-    let state = record.present();
-    let (layer, view, source_size) = {
-        let inner = state.lock();
-        let mut inner = state
-            .presenter_cv
-            .wait_while(inner, |inner| {
-                inner.pending.is_empty() && !inner.flags.contains(PresenterFlags::STOP)
-            })
+/// The pacer is asked about the oldest frame: a frame it drops is freed
+/// here and the next asked about, and a later time waits until then or
+/// until the queue changes, a newer frame queued or the oldest given way.
+fn take(clock: &ClockState) -> Option<(ClockFrame, Instant)> {
+    let mut inner = clock.lock();
+    loop {
+        inner = clock
+            .changed
+            .wait_while(inner, |inner| inner.queue.is_empty() && !inner.stop)
             .unwrap_or_else(PoisonError::into_inner);
-        if inner.flags.contains(PresenterFlags::STOP) {
-            while let Some(packet) = inner.pending.pop_front() {
-                drop_packet(&mut inner, packet);
-            }
-            state.submit_cv.notify_all();
-            return false;
+        if inner.stop {
+            return None;
         }
-        let newest = inner.pending.back().expect("the wait ended on a packet");
-        let picked = (newest.layer, newest.view, newest.source_size);
-        drop(inner);
-        picked
-    };
-    let attachment = attachment::find(view);
-    // An occluded window shows nothing, and its compositor recycles no
-    // drawables: every frame waiting is dropped, as `nextDrawable` would only
-    // run out its timeout. The clock, not the display, paces the game, so
-    // nothing has to be held to a duration here.
-    if attachment.as_ref().is_some_and(|att| att.window_occluded()) && !state.present_occluded {
-        drop_all(state);
-        return true;
+        let (front, back) = match (inner.queue.front(), inner.queue.back()) {
+            (Some(front), Some(back)) => (
+                (front.seq, front.tick_ns, front.clock.period_ns()),
+                back.seq,
+            ),
+            _ => continue,
+        };
+        let newer = inner.queue.len() > 1;
+        let (now, host_now) = host_clock_now();
+        let now_ns = host_seconds_to_ns(host_now);
+        let schedule = clock.pacer().schedule(front.1, front.2, newer, now_ns);
+        match schedule {
+            Pacing::Show(at_ns) => {
+                let at = instant_at(at_ns, now, now_ns);
+                return inner.take_front().map(|frame| (frame, at));
+            }
+            Pacing::Discard => {
+                let Some(frame) = inner.queue.pop_front() else {
+                    continue;
+                };
+                inner.free(&frame.att, frame.slot);
+                drop(inner);
+                clock.changed.notify_all();
+                log_drop(&frame, "drop-paced");
+                drop(frame);
+                inner = clock.lock();
+            }
+            Pacing::Defer(until_ns) => {
+                let wait = Duration::from_nanos(until_ns.saturating_sub(now_ns));
+                inner = clock
+                    .changed
+                    .wait_timeout_while(inner, wait, |inner| {
+                        !inner.stop
+                            && inner.queue.front().map(|frame| frame.seq) == Some(front.0)
+                            && inner.queue.back().map(|frame| frame.seq) == Some(back)
+                    })
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .0;
+            }
+        }
     }
-    let Some(layer): Option<Retained<CAMetalLayer>> = IntoRetainedLayer::into_retained(layer)
-    else {
-        drop_all(state);
-        return true;
-    };
-    let refresh = attachment.as_deref().map_or(0, refresh_ns);
-    let adaptive = attachment
-        .as_deref()
-        .is_some_and(attachment::Attachment::refresh_adaptive);
-    let screen = attachment
-        .as_deref()
-        .map_or(ScreenPixels::UNKNOWN, attachment::Attachment::screen_pixels);
-    let _ = super::super::layer::sync_drawable_size(&layer, &screen, Some(source_size));
+}
+
+/// The moment of host time `at_ns`, through one moment `now` read as `now_ns`.
+fn instant_at(at_ns: u64, now: Instant, now_ns: u64) -> Instant {
+    if at_ns >= now_ns {
+        now.checked_add(Duration::from_nanos(at_ns - now_ns))
+            .unwrap_or(now)
+    } else {
+        now.checked_sub(Duration::from_nanos(now_ns - at_ns))
+            .unwrap_or(now)
+    }
+}
+
+/// Copy `frame`'s slot onto a drawable of its layer and present it at the frame's time.
+///
+/// `Err` names why the frame is dropped instead. An occluded window gets no
+/// drawable, as an unclocked present into it does not: `nextDrawable` would
+/// wait out its timeout for every frame and hold up every other window's. A
+/// frame is shown however late it is taken or gets its drawable: only the
+/// presenter's claim drops a frame for being behind ([`claim`]).
+/// The drawable is framebuffer-only, so the copy is a render pass
+/// ([`command::encode_exact_copy`]); a drawable of another size or format
+/// than the slot, after a resize or a display change, drops the frame and the
+/// next one is written at the new size. The rate rule ([`rate_rule`]) ran
+/// on the presenter before the frame got here. The buffer commits at once,
+/// mostly a period or more before the frame's time; a commit near the tick
+/// makes the display's intervals uneven. The commit frees the slot
+/// ([`commit_copy`]). The buffer is not registered for the retirement
+/// waits: an idle wait counts the copies in flight instead ([`settle`]).
+fn show(
+    record: &Arc<DeviceRecord>,
+    queue: &ProtocolObject<dyn MTLCommandQueue>,
+    frame: &ClockFrame,
+    at: Instant,
+) -> Result<(), &'static str> {
+    let state = record.present();
+    if frame.att.window_occluded() && !state.present_occluded {
+        return Err("drop-occluded");
+    }
+    let layer = IntoRetainedLayer::into_retained(frame.layer).ok_or("drop-layer")?;
     let mut drawable_wait_ns: u64 = 0;
     let drawable = {
         let _wait = NanosSetTimer::start(&raw mut drawable_wait_ns);
         layer.nextDrawable()
     };
-    state.note_stall(drawable.is_none());
-    let Some(drawable) = drawable else {
-        drop_all(state);
-        return true;
-    };
-
-    let mut inner = state.lock();
-    let present = loop {
-        let now_ns = host_clock::now_ns();
-        let next = clock.pacer().next(
-            &mut Waiting {
-                inner: &mut inner,
-                record,
-            },
-            now_ns,
-            refresh,
-            adaptive,
-        );
-        match next {
-            Next::Present(present) => break present,
-            Next::Idle => return true,
-            Next::Wait { until_ns } => {
-                // Until the time, a newer frame, or a stop: the drawable is
-                // kept, so the frame the wait ends on commits at once.
-                let newest = inner.pending.back().map(|packet| packet.seq);
-                let timeout = Duration::from_nanos(until_ns.saturating_sub(now_ns));
-                inner = state
-                    .presenter_cv
-                    .wait_timeout_while(inner, timeout, |inner| {
-                        inner.pending.back().map(|packet| packet.seq) == newest
-                            && !inner.flags.contains(PresenterFlags::STOP)
-                    })
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .0;
-                if inner.flags.contains(PresenterFlags::STOP) {
-                    return true;
-                }
-            }
-        }
-    };
-    let seq = present.seq;
-    let schedule = present.schedule;
-    let Some((index, source)) =
-        inner
-            .pending
-            .front()
-            .and_then(|front| front.slot)
-            .and_then(|index| {
-                inner.slots[index]
-                    .as_ref()
-                    .and_then(|slot| slot.texture.into_retained())
-                    .map(|texture| (index, texture))
-            })
-    else {
-        // No copy was made: nothing orders a read of the back buffer.
-        pop_and_drop(&mut inner, state);
-        return true;
-    };
-    let Some(cb) = diagnostics::command_buffer(&clock.queue) else {
-        mtld3d_shared::log_once_warn!(
-            target: LOG_TARGET,
-            "presenter: commandBuffer() returned nil on the present queue; the frame is not \
-             presented",
-        );
-        pop_and_drop(&mut inner, state);
-        return true;
-    };
-    cb.setLabel(Some(&objc2_foundation::NSString::from_str(&format!(
-        "mtld3d-present-{seq:#x}"
-    ))));
-    cb.encodeWaitForEvent_value(&clock.copied, seq);
-    command::encode_present(
-        &cb,
+    super::note_stall_edge(&state.clock.stalled, drawable.is_none());
+    let drawable = drawable.ok_or("drop-nodrawable")?;
+    let key = state.clock.lock().key();
+    let slot_texture = frame
+        .att
+        .clock_rings()
+        .ring(key)
+        .texture(frame.slot)
+        .ok_or("drop-slot")?;
+    let target = drawable.texture();
+    let fits = slot_texture.width() == target.width()
+        && slot_texture.height() == target.height()
+        && slot_texture.pixelFormat() == target.pixelFormat();
+    if !fits {
+        return Err("drop-size");
+    }
+    let cb = diagnostics::command_buffer(queue).ok_or("drop-buffer")?;
+    let label = objc2_foundation::NSString::from_str(&format!("mtld3d-show-{:#x}", frame.seq));
+    cb.setLabel(Some(&label));
+    if !command::encode_exact_copy(&cb, &slot_texture, &PresentTarget::whole(&target)) {
+        return Err("drop-copy");
+    }
+    let (now, host_now) = host_clock_now();
+    let show_target = at.max(now);
+    let show_at = host_seconds_at(show_target, now, host_now);
+    report_when_shown(&drawable, record, frame.tick_ns);
+    cb.presentDrawable_atTime(ProtocolObject::from_ref(&*drawable), show_at);
+    frame
+        .att
+        .clock_rings()
+        .ring(key)
+        .set_shown_until(show_target);
+    command::note_drawable(
         &drawable,
-        &command::PresentEncode {
-            record,
-            attachment: attachment.as_ref(),
-            source: &source,
-            seq,
-            drawable_wait_ns,
-            present_at_ns: schedule.at_ns,
-        },
+        record,
+        frame.att.hwnd(),
+        frame.seq,
+        frame.source,
+        drawable_wait_ns,
     );
-    cb.encodeSignalEvent_value(&clock.shown, seq);
-    let ready = Arc::new(AtomicU64::new(0));
-    let watch = clock.pacer().committed(&present, host_clock::now_ns());
-    if let Some(watch) = watch {
-        watch_shown(clock, &drawable, watch, Arc::clone(&ready));
-    }
-    #[cfg(native_host)]
-    note_for_host_when_shown(record, &drawable, schedule);
-    if let Some(slot) = inner.slots[index].as_mut() {
-        slot.shown = seq;
-    }
-    super::super::upscale::retire_evicted(&cb, record.upscale());
-    let present_ptr = state.present_retired_ptr();
     let owner = Arc::clone(record);
     let handler = RcBlock::new(
-        move |cb_ptr: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
-            // SAFETY: Metal invokes the block with the buffer it ended; the
-            // pointer is valid for the handler's duration.
-            let cb = unsafe { cb_ptr.as_ref() };
-            // A buffer released uncommitted runs its handlers too, and never
-            // ran: nothing to record or publish.
-            if !command::ended(cb) {
-                return;
-            }
-            ready.store(
-                super::super::layer::host_seconds_to_ns(cb.GPUEndTime()),
-                Ordering::Release,
-            );
-            owner.gpu_time().record(CommandBufferRole::Present, cb);
-            if cb.status() == MTLCommandBufferStatus::Error {
-                let (code, desc) = command::command_buffer_error(cb.error().as_deref());
-                mtld3d_shared::log_once_warn_by!(
-                    target: LOG_TARGET,
-                    key: code,
-                    "presenter: present buffer for frame seq={seq} failed on the GPU (code \
-                     {code}: {desc}); the drawable showed undefined memory",
-                );
-            }
-            command::retire_finished(owner.pending(), present_ptr, 0, "present-retire");
+        move |_cb: core::ptr::NonNull<ProtocolObject<dyn MTLCommandBuffer>>| {
+            owner.present().clock.copy_completed();
         },
     );
     // SAFETY: objc2 typed binding; Metal retains the block on registration,
     // so the local `handler` may drop when this returns.
     unsafe { cb.addCompletedHandler(RcBlock::as_ptr(&handler)) };
-    mtld3d_shared::crumb!("present:commit", seq);
-    command::commit_registered(record.pending(), &cb, present_ptr, seq);
-    let packet = inner.pending.pop_front();
-    inner.committed_present_seq = inner.committed_present_seq.max(seq);
-    inner.presented_seq = seq;
-    inner.note_drawable_wait(drawable_wait_ns);
-    drop(inner);
-    state.submit_cv.notify_all();
-    drop(packet);
-    true
-}
-
-/// The presenter's waiting packets, as the pacer reads, retimes and drops them.
-struct Waiting<'a, 'g> {
-    inner: &'a mut MutexGuard<'g, Inner>,
-    record: &'a DeviceRecord,
-}
-
-impl WaitingFrames for Waiting<'_, '_> {
-    fn count(&self) -> usize {
-        self.inner.pending.len()
-    }
-
-    fn frame(&self, index: usize) -> (u64, ClockSchedule) {
-        let packet = &self.inner.pending[index];
-        (packet.seq, packet.schedule)
-    }
-
-    fn retime(&mut self, index: usize, schedule: ClockSchedule) {
-        self.inner.pending[index].schedule = schedule;
-    }
-
-    /// Drop the packet unpresented; one the presenter would have shown next wakes a waiting submit.
-    fn drop_frame(&mut self, index: usize, why: Dropped) {
-        let packet = self
-            .inner
-            .pending
-            .remove(index)
-            .expect("the pacer drops a frame that is waiting");
-        if matches!(why, Dropped::Superseded) {
-            mtld3d_shared::crumb!("clock:superseded", packet.seq);
-        }
-        #[cfg(native_host)]
-        note_for_host(self.record, packet.schedule, 0.0);
-        drop_packet(self.inner, packet);
-        if matches!(why, Dropped::Superseded) {
-            self.record.present().submit_cv.notify_all();
-        }
-    }
-}
-
-/// Lock `pacer`, through a poisoning: its state is plain numbers, valid after any panic.
-fn lock_pacer(pacer: &Mutex<PresentPacer>) -> MutexGuard<'_, PresentPacer> {
-    pacer.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// Record on `record`, for a host, what the display did with a clocked frame.
-///
-/// The records are `mtld3d_shared::host_shown`'s. `presented_s` is its
-/// `presentedTime`, 0 when it was not shown. Only the host-table build
-/// records: no other build has a host to take the records.
-#[cfg(native_host)]
-fn note_for_host(record: &DeviceRecord, schedule: ClockSchedule, presented_s: f64) {
-    if schedule.clocked() {
-        record.host_shown().note(mtld3d_shared::host_shown::Shown {
-            tick_ns: schedule.tick,
-            present_at_ns: schedule.at_ns,
-            presented_s,
-        });
-    }
-}
-
-/// Record, for a host, when the display shows `drawable`'s clocked frame, or that it did not.
-#[cfg(native_host)]
-fn note_for_host_when_shown(
-    record: &Arc<DeviceRecord>,
-    drawable: &ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
-    schedule: ClockSchedule,
-) {
-    use objc2_metal::MTLDrawable as _;
-    if schedule.clocked() {
-        let record = Arc::clone(record);
-        let handler = RcBlock::new(
-            move |drawable: core::ptr::NonNull<ProtocolObject<dyn objc2_metal::MTLDrawable>>| {
-                // SAFETY: Metal invokes the block with the presented drawable;
-                // the pointer is valid for the handler's duration.
-                note_for_host(
-                    &record,
-                    schedule,
-                    unsafe { drawable.as_ref() }.presentedTime(),
-                );
-            },
+    if log::log_enabled!(target: command::PRESENT_LOG_TARGET, log::Level::Trace) {
+        let lead_us = show_target.saturating_duration_since(now).as_micros();
+        let outcome = format!(
+            "shown wait_us={} lead_us={lead_us}",
+            drawable_wait_ns / 1000
         );
-        // SAFETY: objc2 typed binding; Metal copies (retains) the block on
-        // registration, so the local `handler` may drop when this returns.
-        unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
+        trace(frame.seq, frame.tick, &outcome);
     }
+    commit_copy(&state.clock, frame, || cb.commit());
+    Ok(())
 }
 
-/// The display's refresh period under the window, in nanoseconds (0: unknown).
-fn refresh_ns(attachment: &attachment::Attachment) -> u64 {
-    Duration::try_from_secs_f64(attachment.refresh_period_sec())
-        .ok()
-        .and_then(|period| u64::try_from(period.as_nanos()).ok())
-        .unwrap_or(0)
-}
-
-/// Report to the pacer when the display showed `drawable` ([`PresentPacer::shown`]).
+/// Report when the display showed `drawable` to the device's pacer, as the frame for `tick_ns`.
 ///
-/// With when its present's GPU work ended, which the present's completed
-/// handler stores in `ready` (0 until it has: its GPU work is not done).
-fn watch_shown(
-    clock: &ClockPresent,
-    drawable: &ProtocolObject<dyn objc2_quartz_core::CAMetalDrawable>,
-    watch: Watch,
-    ready: Arc<AtomicU64>,
+/// The presented handler runs on a Metal thread once the drawable is shown
+/// or dropped (`presentedTime` 0). Registered before the drawable is
+/// presented, as Metal requires.
+fn report_when_shown(
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    record: &Arc<DeviceRecord>,
+    tick_ns: u64,
 ) {
-    use objc2_metal::MTLDrawable as _;
-    let pacer = Arc::clone(&clock.pacer);
+    let owner = Arc::clone(record);
     let handler = RcBlock::new(
-        move |drawable: core::ptr::NonNull<ProtocolObject<dyn objc2_metal::MTLDrawable>>| {
+        move |shown: core::ptr::NonNull<ProtocolObject<dyn MTLDrawable>>| {
             // SAFETY: Metal invokes the block with the presented drawable;
             // the pointer is valid for the handler's duration.
-            let presented_s = unsafe { drawable.as_ref() }.presentedTime();
-            // A drawable never shown reports 0, which the pacer reads as such.
-            let shown_ns = if presented_s > 0.0 {
-                super::super::layer::host_seconds_to_ns(presented_s)
-            } else {
-                0
-            };
-            lock_pacer(&pacer).shown(&watch, shown_ns, ready.load(Ordering::Acquire));
+            let shown_ns = host_seconds_to_ns(unsafe { shown.as_ref() }.presentedTime());
+            owner.present().clock.report(tick_ns, shown_ns);
         },
     );
     // SAFETY: objc2 typed binding; Metal copies (retains) the block on
@@ -559,13 +803,24 @@ fn watch_shown(
     unsafe { drawable.addPresentedHandler(RcBlock::as_ptr(&handler)) };
 }
 
-/// Drop every frame waiting: its window shows nothing, or no drawable came.
-fn drop_all(state: &PresentState) {
-    {
-        let mut inner = state.lock();
-        while let Some(packet) = inner.pending.pop_front() {
-            drop_packet(&mut inner, packet);
-        }
-    }
-    state.submit_cv.notify_all();
+/// Drop `frame` unshown: trace it, log the window's first drop, free its slot.
+fn finish(clock: &ClockState, frame: ClockFrame, outcome: &str) {
+    log_drop(&frame, outcome);
+    free_slot(clock, &frame.att, frame.slot);
+    drop(frame);
 }
+
+/// Trace a dropped frame, and log the first drop of its window.
+fn log_drop(frame: &ClockFrame, outcome: &str) {
+    trace(frame.seq, frame.tick, outcome);
+    mtld3d_shared::log_once_info_by!(
+        target: LOG_TARGET,
+        key: frame.att.hwnd(),
+        "presenter: window {:#x} dropped a clocked frame ({outcome}); later drops are traced \
+         only",
+        frame.att.hwnd(),
+    );
+}
+
+#[cfg(test)]
+mod tests;

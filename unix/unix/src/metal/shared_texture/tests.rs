@@ -18,7 +18,7 @@ use std::{
 use mtld3d_core::format::map_d3d_format;
 use mtld3d_shared::{
     DeviceRecordHandle, SHARED_TEXTURE_NAME_LEN,
-    mtl::{PixelFormat, PresentDebugFlags, PresentUpscale, Swizzle},
+    mtl::{PixelFormat, PresentDebugFlags, Swizzle},
 };
 use mtld3d_types::{D3DFMT_A8B8G8R8, D3DFMT_A8R8G8B8, D3DFMT_R8G8B8, D3DFMT_X8R8G8B8};
 use objc2::{
@@ -77,12 +77,7 @@ fn test_record() -> (Retained<ProtocolObject<dyn MTLDevice>>, Arc<DeviceRecord>)
     let handle = unsafe { MetalHandle::new(Retained::into_raw(queue) as u64) };
     (
         device,
-        DeviceRecord::new(
-            handle,
-            None,
-            PresentDebugFlags::empty(),
-            PresentUpscale::MetalFx,
-        ),
+        DeviceRecord::new(handle, None, PresentDebugFlags::empty()).expect("a presenter kqueue"),
     )
 }
 

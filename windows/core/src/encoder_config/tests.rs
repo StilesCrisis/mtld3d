@@ -2,7 +2,7 @@ use mtld3d_shared::encoder_wire::{FrameSlab, WireError, WireReader};
 
 use super::{
     AdapterSpoof, ColorSpacePolicy, CursorScale, DeviceCapsFlags, GpuCaps, Mtld3dConfig,
-    PresentClockSetting, PresentUpscale, SoftwareCursorPolicy, WireValue,
+    SoftwareCursorPolicy, WireValue,
 };
 
 fn round_trip<T: WireValue>(value: &T) -> T {
@@ -42,9 +42,8 @@ fn resolved_configuration_preserves_nondefaults() {
     value.vram_budget_cap_bytes = u64::MAX - 123;
     value.pagebox_pool_cap_bytes = u64::MAX - 123;
     value.present_max_fps = 123;
+    value.present_clock_micro_hz = 59_940_000;
     value.present_max_frame_latency = 17;
-    value.present_upscale = PresentUpscale::Sharp;
-    value.present_clock = PresentClockSetting::parse("60000/1001").unwrap();
     value.render_scale_percent = 123;
     value.render_lod_bias = !value.render_lod_bias;
     value.render_panel_fit = !value.render_panel_fit;
@@ -87,20 +86,4 @@ fn invalid_enum_tags_are_rejected() {
         CursorScale::read_wire(&mut WireReader::new(&bytes)),
         Err(WireError::InvalidValue)
     );
-    assert_eq!(
-        PresentClockSetting::read_wire(&mut WireReader::new(&bytes)),
-        Err(WireError::InvalidValue)
-    );
-}
-
-#[test]
-fn every_present_clock_setting_round_trips() {
-    for value in [
-        PresentClockSetting::Display,
-        PresentClockSetting::parse("game").unwrap(),
-        PresentClockSetting::parse("60000/1001").unwrap(),
-        PresentClockSetting::parse("59.94").unwrap(),
-    ] {
-        assert_eq!(round_trip(&value), value);
-    }
 }

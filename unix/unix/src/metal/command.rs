@@ -13,8 +13,8 @@ use mtld3d_shared::{
     BlitCommand, BlitCommandType, Command, CommandType, ExtraColorDesc, MetalHandle,
     NullTextureKind, PassDescriptor,
     mtl::{
-        BlockLayout, CullMode, IndexType, LoadAction, PixelFormat, PresentUpscale, PrimitiveType,
-        SET_BYTES_MAX, StoreAction, TriangleFillMode, VisibilityResultMode,
+        BlockLayout, CullMode, IndexType, LoadAction, PixelFormat, PrimitiveType, SET_BYTES_MAX,
+        StoreAction, TriangleFillMode, VisibilityResultMode,
     },
     mtl_handle::{
         MTLBufferKind, MTLDepthStencilStateKind, MTLDeviceKind, MTLRenderPipelineStateKind,
@@ -144,8 +144,6 @@ pub const PRESENT_LOG_TARGET: &str = "mtld3d::unix::present";
 
 /// A presented interval above this is a pause, not a hitch; it reseeds.
 const PRESENTED_MAX_INTERVAL_NS: u64 = 500_000_000;
-/// Nanoseconds in a second, for a host-clock time in `CACurrentMediaTime`'s seconds.
-const NS_PER_SEC: u32 = 1_000_000_000;
 /// Minimum excess over the typical presented interval for a hitch, ns.
 ///
 /// Applied on top of the 1.5x ratio, so jitter on a fast panel stays quiet
@@ -743,41 +741,7 @@ fn encode_frame(
     };
     // Everything is encoded and nothing has committed: settle what the
     // pending present reads before this frame's render work can overwrite it.
-    // A frame a present clock paces ends with a copy its own present reads
-    // instead, so only a present queued before it can still read the back
-    // buffer, and that one is copied rather than waited for: the clock, not
-    // the display, paces this frame.
-    let clock = packet
-        .as_ref()
-        .filter(|_| params.present_schedule.clocked())
-        .and_then(|_| record.present().clock_on(&cmd_buf.device()));
-    super::presenter::resolve_present_conflict(
-        record.present(),
-        &queue,
-        outcome,
-        packet.is_some() && clock.is_none(),
-    );
-    if let (Some(packet), Some(clock)) = (packet.as_mut(), clock) {
-        if super::presenter::copy_for_present(record.present(), clock, &cmd_buf, packet) {
-            packet.set_schedule(super::presenter::ClockSchedule::for_frame(
-                &params.present_schedule,
-            ));
-        } else {
-            mtld3d_shared::log_once_warn!(
-                target: LOG_TARGET,
-                "submit_frame: no copy for a clocked frame's present; the frame is not \
-                 presented",
-            );
-            // Still the clock's route, which drops a frame with no copy:
-            // nothing orders a read of its back buffer.
-            packet.set_schedule(super::presenter::ClockSchedule {
-                at_ns: params.present_schedule.tick_ns,
-                tick: params.present_schedule.tick_ns,
-                period_ns: params.present_schedule.period_ns,
-                headroom_ns: 0,
-            });
-        }
-    }
+    super::presenter::resolve_present_conflict(record.present(), &queue, outcome, packet.is_some());
 
     super::upscale::retire_evicted(&cmd_buf, record.upscale());
 
@@ -785,7 +749,7 @@ fn encode_frame(
     // buffer commits, so a draw counter that reaches this sequence finds it
     // noted; a present that will wait for the display carries the mark that
     // holds the frame unfinished until it is shown.
-    let pacing = packet.as_ref().filter(|_| clock.is_none()).and_then(|_| {
+    let pacing = packet.as_ref().and_then(|_| {
         super::presenter::pacing(
             attachment::find(
                 usize::try_from(params.present_view.raw())
@@ -854,22 +818,15 @@ pub struct PresentEncode<'a> {
     pub seq: u64,
     /// The `nextDrawable` wait of this present, for the cadence probe.
     pub drawable_wait_ns: u64,
-    /// When a present clock shows the frame, host-clock nanoseconds; 0 for a frame none paces.
-    ///
-    /// Presented at that time with no minimum duration: the clock, not the
-    /// display, paces the game.
-    pub present_at_ns: u64,
 }
 
 /// Encode the present of `args.source` into `drawable` and queue its presentation.
 ///
-/// One of two routes (`present_route`) with their fallbacks, then the
-/// throttled `presentDrawable`. Every route writes the framebuffer-only
-/// drawable through a render pass, and a frame no pass could encode
-/// presents a cleared drawable. Runs on the presenter thread under its
-/// state's lock; reads the attachment record's atomics and touches no
-/// `AppKit` object. Returns whether the present waits for the display, i.e.
-/// carries a minimum duration (vsync, a divided interval or the frame cap).
+/// The present pass ([`encode_present_into`]), then the throttled
+/// `presentDrawable`. Runs on the presenter thread under its state's lock;
+/// reads the attachment record's atomics and touches no `AppKit` object.
+/// Returns whether the present waits for the display, i.e. carries a minimum
+/// duration (vsync, a divided interval or the frame cap).
 pub fn encode_present(
     cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
     drawable: &ProtocolObject<dyn CAMetalDrawable>,
@@ -877,6 +834,80 @@ pub fn encode_present(
 ) -> bool {
     let attachment = args.attachment;
     let drawable_texture = drawable.texture();
+    encode_present_into(cmd_buf, &drawable_texture, args);
+    mtld3d_shared::crumb!("submit:present", args.drawable_wait_ns);
+    // Throttle presents to `1/panel_max_hz` when the guest asked
+    // for vsync (PE-side `D3DPRESENT_INTERVAL_*` mapping), or to the
+    // longer period of a frame-rate ceiling (a divided interval,
+    // `present.maxFps`) or of a fullscreen mode's rate the panel is a
+    // whole multiple of. On a ProMotion panel the system adapts the
+    // panel rate to whatever sub-max cadence we sustain under the cap,
+    // so fractional production rates display at their actual rate.
+    // `0.0` means free-run (D3DPRESENT_INTERVAL_IMMEDIATE): drop the
+    // throttle.
+    let drawable_obj = ProtocolObject::from_ref(drawable);
+    // A display-synced layer with no frame cap is paced by the
+    // display alone: the present still waits for it (it is paced),
+    // but carries no minimum duration to slip a refresh by.
+    let min_duration = attachment.map_or(0.0, |att| att.min_present_duration_sec());
+    let display_paced = attachment.is_some_and(|att| att.display_paces_presents());
+    if min_duration > 0.0 && !display_paced {
+        cmd_buf.presentDrawable_afterMinimumDuration(drawable_obj, min_duration);
+    } else {
+        cmd_buf.presentDrawable(drawable_obj);
+    }
+    note_drawable(
+        drawable,
+        args.record,
+        attachment.map_or(0, |att| att.hwnd()),
+        args.seq,
+        (args.source.width(), args.source.height()),
+        args.drawable_wait_ns,
+    );
+    min_duration > 0.0
+}
+
+/// Log a drawable about to be presented and register the cadence probe on it, at debug only.
+///
+/// One line per drawable presented for `seq` into window `hwnd`, showing a
+/// `source` frame of that width and height after a `nextDrawable` wait of
+/// `drawable_wait_ns`: what a test counts to know its presents reached
+/// `nextDrawable` rather than being skipped. The per-frame block allocation
+/// and handler registration are skipped when the target is off.
+pub fn note_drawable(
+    drawable: &ProtocolObject<dyn CAMetalDrawable>,
+    record: &Arc<DeviceRecord>,
+    hwnd: u64,
+    seq: u64,
+    source: (usize, usize),
+    drawable_wait_ns: u64,
+) {
+    if !log::log_enabled!(target: PRESENT_LOG_TARGET, log::Level::Debug) {
+        return;
+    }
+    debug!(
+        target: PRESENT_LOG_TARGET,
+        "present: drawable acquired on window {hwnd:#x} for seq={seq} from {}x{}",
+        source.0,
+        source.1,
+    );
+    register_presented_probe(drawable, record, seq, drawable_wait_ns);
+}
+
+/// Encode the present pass of `args.source` onto `target`: scale, gamma, HDR and letterbox.
+///
+/// One of two routes (`present_route`) with their fallbacks. Every route
+/// writes the target through a render pass, so a framebuffer-only drawable
+/// takes it, and a frame no pass could encode leaves a cleared target. The
+/// target is the drawable, or for a window under a present clock a texture
+/// of the drawable's size and format that the show thread copies onto the
+/// drawable at the frame's time.
+pub fn encode_present_into(
+    cmd_buf: &ProtocolObject<dyn MTLCommandBuffer>,
+    drawable_texture: &ProtocolObject<dyn MTLTexture>,
+    args: &PresentEncode<'_>,
+) {
+    let attachment = args.attachment;
 
     // HDR present: when the layer is configured for EDR
     // (RGBA16Float + an extended-linear colorspace + wantsEDR),
@@ -909,8 +940,8 @@ pub fn encode_present(
     // A letterboxed fullscreen view covers the screen, bars and all, and
     // the frame fills the rect between the bars.
     let target = PresentTarget {
-        texture: &drawable_texture,
-        picture: attachment.and_then(|att| picture_in(att, &drawable_texture)),
+        texture: drawable_texture,
+        picture: attachment.and_then(|att| picture_in(att, drawable_texture)),
     };
     let geometry = PresentGeometry {
         src: (args.source.width(), args.source.height()),
@@ -925,7 +956,6 @@ pub fn encode_present(
         geometry.src,
         geometry.dst,
         super::upscale::is_available(&device),
-        args.record.present_upscale(),
     ) {
         PresentRoute::Upscale if !settled => PresentRoute::Shader,
         route => route,
@@ -969,14 +999,9 @@ pub fn encode_present(
             // The tone-map pass samples through `filter::linear`, so
             // one encode covers both an exact present and a
             // minification.
-            route => encode_hdr_present(
-                cmd_buf,
-                args.source,
-                &target,
-                current,
-                gamma_layer,
-                route == PresentRoute::Sharp,
-            ),
+            PresentRoute::Shader => {
+                encode_hdr_present(cmd_buf, args.source, &target, current, gamma_layer)
+            }
         }
     } else {
         match route {
@@ -997,17 +1022,10 @@ pub fn encode_present(
                     args.source,
                     &target,
                     gamma_layer,
-                ) || encode_present_copy(cmd_buf, args.source, &target, gamma_layer, false)
+                ) || encode_present_copy(cmd_buf, args.source, &target, gamma_layer)
             }
-            // Exact at matching extents, a filtered stretch otherwise; the
-            // sharp twin for an enlargement under `present.upscale = sharp`.
-            route => encode_present_copy(
-                cmd_buf,
-                args.source,
-                &target,
-                gamma_layer,
-                route == PresentRoute::Sharp,
-            ),
+            // Exact at matching extents, a filtered stretch otherwise.
+            PresentRoute::Shader => encode_present_copy(cmd_buf, args.source, &target, gamma_layer),
         }
     };
     if !presented {
@@ -1021,77 +1039,21 @@ pub fn encode_present(
             geometry.src.0, geometry.src.1, geometry.dst.0, geometry.dst.1,
             drawable_texture.pixelFormat(),
         );
-        clear_drawable(cmd_buf, &drawable_texture);
+        clear_drawable(cmd_buf, drawable_texture);
     }
     // The host's overlay, at the drawable's own resolution, over the frame
-    // as the screen shows it (`mtld3d_shared::host_overlay`).
+    // as the screen shows it (`mtld3d_shared::host_overlay`): on the
+    // drawable, or on the clock's texture the show thread copies onto it.
     if let Some((draw, user)) = mtld3d_shared::host_overlay::get() {
         let command_buffer = core::ptr::from_ref(cmd_buf).cast_mut().cast::<c_void>();
-        let texture = Retained::as_ptr(&drawable_texture)
+        let texture = core::ptr::from_ref(drawable_texture)
             .cast_mut()
             .cast::<c_void>();
         // SAFETY: `d3d9metal_set_overlay`'s contract: the callback stays
         // callable from the presenter thread while installed, and it gets
-        // the live command buffer and drawable texture of this present.
+        // the live command buffer and the texture this present is shown from.
         unsafe { draw(user, command_buffer, texture) };
     }
-
-    mtld3d_shared::crumb!("submit:present", args.drawable_wait_ns);
-    // Throttle presents to `1/panel_max_hz` when the guest asked
-    // for vsync (PE-side `D3DPRESENT_INTERVAL_*` mapping), or to the
-    // longer period of a frame-rate ceiling (a divided interval,
-    // `present.maxFps`) or of a fullscreen mode's rate the panel is a
-    // whole multiple of. On a ProMotion panel the system adapts the
-    // panel rate to whatever sub-max cadence we sustain under the cap,
-    // so fractional production rates display at their actual rate.
-    // `0.0` means free-run (D3DPRESENT_INTERVAL_IMMEDIATE): drop the
-    // throttle.
-    // A display-synced layer with no frame cap is paced by the
-    // display alone: the present still waits for it (it is paced),
-    // but carries no minimum duration to slip a refresh by.
-    let drawable_obj = ProtocolObject::from_ref(drawable);
-    let min_duration = if args.present_at_ns == 0 {
-        attachment.map_or(0.0, |att| att.min_present_duration_sec())
-    } else {
-        0.0
-    };
-    let display_paced = attachment.is_some_and(|att| att.display_paces_presents());
-    if args.present_at_ns != 0 {
-        // `CACurrentMediaTime` counts `mach_absolute_time` in seconds, the
-        // clock the frame's time counts in nanoseconds.
-        cmd_buf.presentDrawable_atTime(drawable_obj, host_seconds(args.present_at_ns));
-    } else if min_duration > 0.0 && !display_paced {
-        cmd_buf.presentDrawable_afterMinimumDuration(drawable_obj, min_duration);
-    } else {
-        cmd_buf.presentDrawable(drawable_obj);
-    }
-    // Debug and trace output only, so the per-frame block allocation
-    // and handler registration are skipped when the target is off.
-    if log::log_enabled!(target: PRESENT_LOG_TARGET, log::Level::Debug) {
-        // One line per drawable presented, which is what a test counts to
-        // know its presents reached `nextDrawable` rather than being skipped.
-        debug!(
-            target: PRESENT_LOG_TARGET,
-            "present: drawable acquired on window {:#x} for seq={} from {}x{}",
-            attachment.map_or(0, |att| att.hwnd()),
-            args.seq,
-            geometry.src.0,
-            geometry.src.1,
-        );
-        register_presented_probe(drawable, args.record, args.seq, args.drawable_wait_ns);
-    }
-    min_duration > 0.0
-}
-
-/// A host-clock time in nanoseconds as `CACurrentMediaTime`'s seconds.
-///
-/// Whole seconds and the nanoseconds past them, each exact in an `f64`; an
-/// uptime past `u32::MAX` seconds (136 years) saturates.
-fn host_seconds(ns: u64) -> f64 {
-    let per_sec = u64::from(NS_PER_SEC);
-    let whole = u32::try_from(ns / per_sec).unwrap_or(u32::MAX);
-    let part = u32::try_from(ns % per_sec).expect("a remainder below a second fits u32");
-    f64::from(whole) + f64::from(part) / f64::from(NS_PER_SEC)
 }
 
 /// The rect of `drawable` the frame fills between `att`'s letterbox bars, `None` for all of it.
@@ -1322,11 +1284,6 @@ enum PresentRoute {
     ///
     /// An edge-aware upscale, materially sharper than a bilinear magnify.
     Upscale,
-    /// The drawable is larger in both axes and `present.upscale = sharp`.
-    ///
-    /// The present shader's sharp twin: each texel blown up by the whole part
-    /// of the ratio, then bilinear.
-    Sharp,
     /// Any other geometry, matching extents included.
     ///
     /// The present shader: a bit-exact copy at matching extents and a
@@ -1422,22 +1379,18 @@ fn geometry_settled(seen: &mut Option<(PresentGeometry, u32)>, geometry: Present
 /// larger in one axis and smaller in the other is a stretch, not an upscale:
 /// the scaler rejects that pair.
 ///
-/// Under `present.upscale = sharp` an enlargement takes the sharp shader
-/// instead, on any GPU.
-///
 /// Whether an enlargement is *worth* a scaler is a separate question, and
 /// deliberately not asked here: see [`SETTLED_PRESENTS`].
 const fn present_route(
     src: (usize, usize),
     dst: (usize, usize),
     metalfx_available: bool,
-    upscale: PresentUpscale,
 ) -> PresentRoute {
     let enlarges = src.0 <= dst.0 && src.1 <= dst.1 && (src.0 < dst.0 || src.1 < dst.1);
-    match upscale {
-        PresentUpscale::Sharp if enlarges => PresentRoute::Sharp,
-        PresentUpscale::MetalFx if metalfx_available && enlarges => PresentRoute::Upscale,
-        _ => PresentRoute::Shader,
+    if metalfx_available && enlarges {
+        PresentRoute::Upscale
+    } else {
+        PresentRoute::Shader
     }
 }
 
@@ -1553,7 +1506,7 @@ fn encode_hdr_present_upscaled(
         peak,
         gamma_layer,
         |cmd_buf, enlarged, drawable| {
-            encode_hdr_present(cmd_buf, enlarged, drawable, peak, gamma_layer, false)
+            encode_hdr_present(cmd_buf, enlarged, drawable, peak, gamma_layer)
         },
     )
 }
@@ -1598,13 +1551,8 @@ fn encode_sdr_upscaled(
     else {
         return false;
     };
-    encode_present_copy(
-        cmd_buf,
-        src,
-        &PresentTarget::whole(&scratch),
-        gamma_layer,
-        false,
-    ) && scale(&scratch)
+    encode_present_copy(cmd_buf, src, &PresentTarget::whole(&scratch), gamma_layer)
+        && scale(&scratch)
 }
 
 /// [`encode_hdr_present_upscaled`] with `tone_map` as the pass from the scaler's output.
@@ -1642,7 +1590,7 @@ fn encode_hdr_present_upscaled_with(
          frame instead and it will look softer",
         src.width(), src.height(), drawable.extent().0, drawable.extent().1
     );
-    encode_hdr_present(cmd_buf, src, drawable, peak, gamma_layer, false)
+    encode_hdr_present(cmd_buf, src, drawable, peak, gamma_layer)
 }
 
 /// HDR present pass: the game's `BGRA8` backbuffer onto an `RGBA16Float` surface.
@@ -1664,7 +1612,6 @@ fn encode_hdr_present(
     dst: &PresentTarget<'_>,
     peak: f32,
     gamma_layer: usize,
-    sharp: bool,
 ) -> bool {
     let device = cmd_buf.device();
     let Some(resources) = super::present::ensure_resources(&device) else {
@@ -1686,6 +1633,11 @@ fn encode_hdr_present(
     } else {
         super::present::GammaStage::Bt2446
     };
+    let ramp = if gamma_layer == 0 {
+        None
+    } else {
+        super::present::ensure_gamma_pipeline(&device, stage)
+    };
     let (plain, uniforms) = if peak <= 1.0 {
         (resources.passthrough, None)
     } else {
@@ -1700,69 +1652,12 @@ fn encode_hdr_present(
         src,
         dst,
         &PresentStage {
-            plain: plain_or_sharp(&device, plain, stage, sharp),
-            ramp: ramp_pipeline(&device, stage, gamma_layer, sharp),
+            plain,
+            ramp,
             uniforms,
             gamma_layer,
-            sharp_block: sharp.then(|| sharp_block(src, dst)),
         },
     )
-}
-
-/// The sharp stages' texel block per axis: the whole part of the picture-to-source ratio, or 1.
-///
-/// Worked out here from the two sizes, exact for every whole ratio; the
-/// fragment's own derivatives carry enough float rounding at a whole ratio to
-/// floor some quads to the one below.
-fn sharp_block(src: &ProtocolObject<dyn MTLTexture>, dst: &PresentTarget<'_>) -> [f32; 2] {
-    let (width, height) = dst.extent();
-    let block = |to: usize, from: usize| {
-        let whole = to.checked_div(from).unwrap_or(1).max(1);
-        // A texture is at most 16384 wide, so the ratio fits a u16, whose f32 is exact.
-        f32::from(u16::try_from(whole).unwrap_or(u16::MAX))
-    };
-    [block(width, src.width()), block(height, src.height())]
-}
-
-/// The stage's pipeline, or its sharp twin when `sharp` and that one builds.
-fn plain_or_sharp(
-    device: &ProtocolObject<dyn MTLDevice>,
-    plain: u64,
-    stage: super::present::GammaStage,
-    sharp: bool,
-) -> u64 {
-    if !sharp {
-        return plain;
-    }
-    super::present::ensure_sharp_pipeline(
-        device,
-        super::present::SharpStage {
-            stage,
-            gamma: false,
-        },
-    )
-    .unwrap_or(plain)
-}
-
-/// The stage's gamma twin for a set ramp, sharp when `sharp` and that one builds.
-fn ramp_pipeline(
-    device: &ProtocolObject<dyn MTLDevice>,
-    stage: super::present::GammaStage,
-    gamma_layer: usize,
-    sharp: bool,
-) -> Option<u64> {
-    if gamma_layer == 0 {
-        return None;
-    }
-    let sharp_ramp = sharp
-        .then(|| {
-            super::present::ensure_sharp_pipeline(
-                device,
-                super::present::SharpStage { stage, gamma: true },
-            )
-        })
-        .flatten();
-    sharp_ramp.or_else(|| super::present::ensure_gamma_pipeline(device, stage))
 }
 
 /// SDR present pass: the game's back buffer onto a same-format drawable.
@@ -1780,23 +1675,25 @@ fn encode_present_copy(
     src: &ProtocolObject<dyn MTLTexture>,
     dst: &PresentTarget<'_>,
     gamma_layer: usize,
-    sharp: bool,
 ) -> bool {
     let device = cmd_buf.device();
     let Some(resources) = super::present::ensure_resources(&device) else {
         return false;
     };
-    let stage = super::present::GammaStage::Copy;
+    let ramp = if gamma_layer == 0 {
+        None
+    } else {
+        super::present::ensure_gamma_pipeline(&device, super::present::GammaStage::Copy)
+    };
     encode_present_pass(
         cmd_buf,
         src,
         dst,
         &PresentStage {
-            plain: plain_or_sharp(&device, resources.copy, stage, sharp),
-            ramp: ramp_pipeline(&device, stage, gamma_layer, sharp),
+            plain: resources.copy,
+            ramp,
             uniforms: None,
             gamma_layer,
-            sharp_block: sharp.then(|| sharp_block(src, dst)),
         },
     )
 }
@@ -1811,8 +1708,6 @@ struct PresentStage {
     uniforms: Option<[f32; 4]>,
     /// Layer whose gamma table `ramp` reads.
     gamma_layer: usize,
-    /// The sharp stages' texel block at fragment slot 2 ([`sharp_block`]); `None` for the others.
-    sharp_block: Option<[f32; 2]>,
 }
 
 /// Encode one present pass: a fullscreen triangle sampling `src` across `dst`'s picture.
@@ -1836,7 +1731,6 @@ fn encode_present_pass(
             &FullscreenPass {
                 pipeline_handle,
                 uniforms: stage.uniforms,
-                sharp_block: stage.sharp_block,
                 load_action: MTLLoadAction::DontCare,
                 label: "mtld3d-present-pass",
                 gamma_layer,
@@ -1884,7 +1778,6 @@ pub fn encode_exact_copy(
         &FullscreenPass {
             pipeline_handle: pipeline,
             uniforms: None,
-            sharp_block: None,
             load_action: MTLLoadAction::DontCare,
             label: "mtld3d-exact-copy",
             gamma_layer: 0,
@@ -1914,7 +1807,6 @@ pub fn encode_cursor_pass(
         &FullscreenPass {
             pipeline_handle,
             uniforms,
-            sharp_block: None,
             load_action: MTLLoadAction::Clear,
             label: "mtld3d-cursor-pass",
             gamma_layer,
@@ -1928,8 +1820,6 @@ struct FullscreenPass<'a> {
     pipeline_handle: u64,
     /// The `BT.2446` block at fragment slot 0; `None` for the stages with none.
     uniforms: Option<[f32; 4]>,
-    /// The sharp stages' texel block at fragment slot 2; `None` for the others.
-    sharp_block: Option<[f32; 2]>,
     load_action: MTLLoadAction,
     label: &'a str,
     /// Layer whose gamma table the fragment stage reads, `0` for none.
@@ -1960,7 +1850,6 @@ fn encode_fullscreen_pass(
     let FullscreenPass {
         pipeline_handle,
         uniforms,
-        sharp_block,
         load_action,
         label,
         gamma_layer,
@@ -2043,20 +1932,6 @@ fn encode_fullscreen_pass(
         // returning.
         unsafe {
             enc.setFragmentBytes_length_atIndex(uniforms_ptr, core::mem::size_of_val(&uniforms), 0);
-        }
-    }
-    if let Some(block) = sharp_block {
-        // SAFETY: `&block` is a fresh stack reference; the raw pointer is
-        // non-null by construction.
-        let block_ptr = unsafe {
-            core::ptr::NonNull::new_unchecked(
-                core::ptr::from_ref(&block).cast::<c_void>().cast_mut(),
-            )
-        };
-        // SAFETY: objc2 typed binding; `block_ptr` borrows the stack slot for
-        // the duration of this call, and the encoder copies before returning.
-        unsafe {
-            enc.setFragmentBytes_length_atIndex(block_ptr, core::mem::size_of_val(&block), 2);
         }
     }
     // A gamma pipeline indexes the layer's table unconditionally, so a table
@@ -4222,7 +4097,6 @@ fn encode_readback_resolve(
         &FullscreenPass {
             pipeline_handle: pipeline,
             uniforms: None,
-            sharp_block: None,
             load_action: MTLLoadAction::DontCare,
             label: "mtld3d-readback-resolve",
             // A readback reads the game's own pixels. The gamma ramp is the

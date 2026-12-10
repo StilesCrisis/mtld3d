@@ -6,6 +6,10 @@ unix/conformance/src/model.rs Subtest Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Deb
 unix/conformance/src/model.rs Variant Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
 unix/e2e/src/run.rs ExitKind Debug,Clone,Copy,PartialEq,Eq
 unix/e2e/src/run.rs Loader Debug,Clone,PartialEq,Eq
+unix/frame-pacer/src/lib.rs DefaultPacer Clone,Copy,Debug,Default
+unix/frame-pacer/src/lib.rs HostTable Clone,Copy
+unix/frame-pacer/src/lib.rs Pacers Clone,Copy
+unix/frame-pacer/src/lib.rs Pacing Clone,Copy,Debug,PartialEq,Eq
 unix/shared/src/commands.rs BlitCommand Clone,Copy
 unix/shared/src/commands.rs BlitCommandType Clone,Copy,Debug,PartialEq,Eq,FromRepr
 unix/shared/src/commands.rs Command Clone,Copy
@@ -15,8 +19,6 @@ unix/shared/src/commands.rs NullTextureKind Clone,Copy,Debug,PartialEq,Eq,FromRe
 unix/shared/src/encoder_protocol.rs EncoderSubmitMode Clone,Copy,PartialEq,Eq,FromRepr
 unix/shared/src/encoder_wire.rs WireError Clone,Copy,Debug,PartialEq,Eq
 unix/shared/src/ffi_boundary/tests.rs Point Copy,Clone,Debug,PartialEq,Eq
-unix/shared/src/frame_metadata.rs PresentSchedule Clone,Copy,Debug,Default,PartialEq,Eq
-unix/shared/src/host_shown.rs Shown Clone,Copy,Debug,Default,PartialEq
 unix/shared/src/lib.rs Thunks Clone,Copy,EnumCount,VariantArray
 unix/shared/src/mtl.rs AddressMode Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs BlendFactor Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
@@ -40,7 +42,6 @@ unix/shared/src/mtl.rs MinMagFilter Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs MipFilter Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs PixelFormat Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs PresentDebugFlags Clone,Copy,Debug,PartialEq,Eq
-unix/shared/src/mtl.rs PresentUpscale Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs PresentWaitPolicy Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs PrimitiveType Clone,Copy,Debug,PartialEq,Eq,Hash,FromRepr
 unix/shared/src/mtl.rs ReadbackPlanes Clone,Copy,Debug,PartialEq,Eq
@@ -71,11 +72,13 @@ unix/unix/src/metal/command.rs BlitSite Clone,Copy
 unix/unix/src/metal/command.rs CopyRejectReason Clone,Copy,PartialEq,Eq,Debug
 unix/unix/src/metal/command.rs PresentGeometry Clone,Copy,PartialEq,Eq
 unix/unix/src/metal/command.rs PresentRoute Clone,Copy,PartialEq,Eq,Debug
+unix/unix/src/metal/layer.rs PresentClock Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/metal/letterbox.rs PictureRect Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/metal/macdrv.rs ColorspaceFlags Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/metal/macdrv.rs LayerColorRefs Clone,Copy
 unix/unix/src/metal/macdrv.rs LayerMode Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/metal/macdrv/attachment.rs AttachFlags Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/macdrv/attachment/clock_ring.rs SlotUse Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/metal/macdrv/cursor_overlay.rs Content Clone,Debug,PartialEq
 unix/unix/src/metal/macdrv/cursor_overlay.rs SpriteGeometry Clone,Debug,Default,PartialEq
 unix/unix/src/metal/macdrv/cursor_overlay.rs VisibilityInputs Clone,Copy,Debug,Default,PartialEq,Eq
@@ -83,7 +86,6 @@ unix/unix/src/metal/macdrv/cursor_overlay.rs WatchInstalled Clone,Copy
 unix/unix/src/metal/null_texture.rs NullTextures Clone,Copy
 unix/unix/src/metal/present.rs GammaStage Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/present.rs PresentPipelines Clone,Copy
-unix/unix/src/metal/present.rs SharpStage Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/presenter.rs PresenterFlags Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/metal/submission.rs RetirementCounter Clone,Copy
 unix/unix/src/metal/upscale.rs ScalerKey Clone,Copy,PartialEq,Eq,Hash
@@ -169,7 +171,6 @@ windows/core/src/ids.rs ProgramId Clone,Copy,PartialEq,Eq,Hash,Debug
 windows/core/src/ids.rs TextureId Clone,Copy,PartialEq,Eq,Hash,Debug
 windows/core/src/level_authority.rs WritePlan Debug,Clone,Copy,PartialEq,Eq
 windows/core/src/multisample.rs MultiSampleReject Clone,Copy,Debug,PartialEq,Eq
-windows/core/src/native_host.rs CallHostClock Clone,Copy
 windows/core/src/page_box.rs PageSource Clone,Copy
 windows/core/src/page_box_pool.rs LaneKind Clone,Copy
 windows/core/src/passes.rs BackbufferContents Clone,Copy
@@ -206,15 +207,6 @@ windows/core/src/pipeline_state.rs PipelineSnapshot Clone
 windows/core/src/pipeline_state.rs StreamLayout Clone,Copy,Debug,PartialEq,Eq,Hash
 windows/core/src/present.rs DisplaySync Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/present.rs LayerPacing Clone,Copy,Debug,PartialEq,Eq
-windows/core/src/present_clock.rs ClockCounts Clone,Copy,Debug,Default,PartialEq,Eq
-windows/core/src/present_clock.rs ClockPeriod Clone,Copy,Debug,PartialEq,Eq
-windows/core/src/present_clock.rs PresentClockSetting Clone,Copy,Debug,PartialEq,Eq
-windows/core/src/present_clock.rs RasterStatus Clone,Copy,Debug,PartialEq,Eq
-windows/core/src/present_clock.rs ShownPresent Clone,Copy,Debug,Default,PartialEq,Eq
-windows/core/src/present_pacing.rs ClockSchedule Clone,Copy,Debug,Default,PartialEq,Eq
-windows/core/src/present_pacing/sim.rs Display Clone,Copy,Debug
-windows/core/src/present_pacing/sim.rs Disturbance Clone,Copy,Debug
-windows/core/src/present_pacing/sim.rs Kind Clone,Copy,Debug
 windows/core/src/readback.rs ReadbackReject Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/render_scale.rs RenderScale Debug,Clone,Copy,PartialEq,Eq
 windows/core/src/reset_summary.rs ResetDone Clone,Copy,PartialEq,Eq

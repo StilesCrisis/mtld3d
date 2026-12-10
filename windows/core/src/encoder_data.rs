@@ -6,7 +6,6 @@ use std::sync::Arc;
 
 use mtld3d_shared::{
     MetalHandle,
-    frame_metadata::PresentSchedule,
     mtl::{PixelFormat, Swizzle, TextureCreateFlags, TextureUsage},
     mtl_handle::{CAMetalLayerKind, MTLDeviceKind, MTLTextureKind, NSViewKind},
     record_handle::DeviceRecordHandle,
@@ -926,8 +925,6 @@ pub struct FrameData {
     ///
     /// An additional swap chain's `Present` names its own back buffer here.
     pub present_texture: MetalHandle<MTLTextureKind>,
-    /// When a frame `Present` returned on the present clock is shown, NONE otherwise.
-    pub present_schedule: PresentSchedule,
     pub layer_handle: MetalHandle<CAMetalLayerKind>,
     /// `NSView*` the layer was attached to.
     ///
@@ -1092,7 +1089,6 @@ impl FrameData {
             backbuffer_msaa_srgb_handle: init.backbuffer_msaa_srgb_handle,
             backbuffer_sample_count: init.backbuffer_sample_count,
             present_texture: MetalHandle::NULL,
-            present_schedule: PresentSchedule::NONE,
             layer_handle: init.layer_handle,
             view_handle: init.view_handle,
             backbuffer_width: init.backbuffer_width,
