@@ -2632,7 +2632,7 @@ endef
 # which presents into the layers the host's table answers
 # (`unix/unix/src/metal/host_layer.rs`), into its own target dir, linked as
 # `libd3d9metal.dylib` with the host table's exports beside the native ones.
-NATIVE_HOST_EXPORTS := $(NATIVE_D3D_EXPORTS) _d3d9metal_init _d3d9metal_d3d8_device9 _d3d9metal_set_present_params_hook _d3d9metal_set_present_clock _d3d9metal_set_overlay
+NATIVE_HOST_EXPORTS := $(NATIVE_D3D_EXPORTS) _d3d9metal_init _d3d9metal_d3d8_device9 _d3d9metal_set_present_params_hook _d3d9metal_set_overlay
 NATIVE_HOST_OUT = $(CURDIR)/windows/target/native-host/$(UNIX_NATIVE_TARGET)/$(PROFILE)
 NATIVE_HOST_DYLIB = $(NATIVE_HOST_OUT)/libd3d9metal.dylib
 
