@@ -449,16 +449,16 @@ fn a_clock_above_the_panel_rate_fills_every_refresh_at_a_steady_latency() {
     }
 }
 
-/// A clock that outruns the panel keeps the backlog a stall leaves: nothing drains it.
+/// A clock that outruns the panel drains the backlog a stall leaves.
 ///
 /// The rate rule lets one frame through per refresh and the show thread
-/// shows one per refresh, so a backlog stays until the ring overflows, and
-/// here the ring never fills. 240 on 120 runs a refresh behind the earliest
-/// refresh each tick allows from its start; after a 50 ms stall it runs a
-/// refresh behind again, two at one phase of the panel, to the end of the
-/// run, and no frame is dropped. Accepted until it is measured on the panel.
+/// shows one per refresh, so a backlog would stay for good: the show thread
+/// drops a frame a newer one has overtaken instead. 240 on 120 runs a
+/// refresh behind the earliest refresh each tick allows from its start;
+/// within 200 ms of a 50 ms stall it runs as it did before, at every phase
+/// of the panel, and no frame is dropped after that.
 #[test]
-fn after_a_stall_a_clock_above_the_panel_rate_keeps_a_refresh_of_backlog() {
+fn after_a_stall_a_clock_above_the_panel_rate_drains_its_backlog() {
     let clock = clock_at(240_000_000);
     for eighths in 0..8 {
         let start = Instant::now();
@@ -490,11 +490,7 @@ fn after_a_stall_a_clock_above_the_panel_rate_keeps_a_refresh_of_backlog() {
                 .all(|late| late.abs_diff(refresh * count) < Duration::from_micros(1))
         };
         assert!(refreshes(&before, 1), "panel phase {eighths}/8: {before:?}");
-        let after_stall = if eighths == 4 { 2 } else { 1 };
-        assert!(
-            refreshes(&behind, after_stall),
-            "panel phase {eighths}/8: {behind:?}"
-        );
+        assert!(refreshes(&behind, 1), "panel phase {eighths}/8: {behind:?}");
         let first_past = run
             .shown
             .iter()
