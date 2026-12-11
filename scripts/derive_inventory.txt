@@ -92,6 +92,8 @@ unix/unix/src/metal/presenter/clock/pacing/sim.rs Wire Clone,Copy,Debug
 unix/unix/src/metal/presenter/clock/pacing/sim/clock_model.rs ClockCounts Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/metal/presenter/clock/pacing/sim/clock_model.rs ClockPeriod Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/metal/presenter/clock/pacing/sim/clock_model.rs ShownPresent Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/pacing/thinned.rs Move Clone,Copy,Debug,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/pacing/thinned.rs Shown Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/metal/presenter/clock/pacing/ticks.rs RunFlags Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/metal/presenter/clock/pacing/window.rs Display Clone,Copy,Debug
 unix/unix/src/metal/presenter/clock/pacing/window.rs Waiting Clone,Copy

@@ -89,7 +89,7 @@ fn a_steady_clock_on_a_display_of_its_rate_shows_every_frame_at_one_latency() {
         let frame = waiting(k, &[tick], HZ60_NS);
         let at = ask(&mut pacer, &frame, HZ60_NS, tick).expect("a frame alone is shown");
         let shown = refresh_at(at, HZ60_NS, phase);
-        pacer.report(k, shown, 0);
+        let _ = pacer.report(k, shown, 0);
         latencies.push(shown - tick);
     }
     let settled = &latencies[60..];
@@ -116,7 +116,7 @@ fn a_fixed_display_whose_refreshes_move_is_followed_on_its_new_ticks() {
         let at = ask(&mut pacer, &waiting(k, &[tick], HZ60_NS), HZ60_NS, tick)
             .expect("a frame alone is shown");
         let shown = refresh_at(at, HZ60_NS, phase);
-        pacer.report(k, shown, 0);
+        let _ = pacer.report(k, shown, 0);
         latencies.push(shown - tick);
     }
     assert_eq!(
@@ -137,7 +137,7 @@ fn with_a_newer_frame_due_the_older_gives_way() {
     for k in 0..120 {
         let tick = START_NS + k * HZ60_NS;
         let at = ask(&mut pacer, &waiting(k, &[tick], HZ60_NS), HZ60_NS, tick).expect("shown");
-        pacer.report(k, refresh_at(at, HZ60_NS, phase), 0);
+        let _ = pacer.report(k, refresh_at(at, HZ60_NS, phase), 0);
     }
     // A stall: the frame of tick 120 is asked about only once 121's and 122's wait behind it.
     let late = START_NS + 122 * HZ60_NS;
@@ -171,7 +171,7 @@ fn a_frame_chosen_and_not_committed_keeps_the_report_of_the_one_before() {
         pacer.schedule(&waiting(1, &[next], HZ60_NS), display(HZ60_NS), next),
         Pacing::Show(_)
     ));
-    pacer.report(0, refresh_at(START_NS + HEADROOM_NS, HZ60_NS, START_NS), 0);
+    let _ = pacer.report(0, refresh_at(START_NS + HEADROOM_NS, HZ60_NS, START_NS), 0);
     assert!(
         pacer.pacer.ticks.known(),
         "frame 0's report placed the ticks"
@@ -182,7 +182,7 @@ fn a_frame_chosen_and_not_committed_keeps_the_report_of_the_one_before() {
 #[test]
 fn a_report_for_a_frame_never_shown_is_ignored() {
     let mut pacer = WindowPacer::new();
-    pacer.report(0, START_NS + 20_000_000, 0);
+    let _ = pacer.report(0, START_NS + 20_000_000, 0);
     assert!(
         ask(
             &mut pacer,
@@ -223,7 +223,7 @@ fn show_thread(
         match pacer.schedule(&frames, display(refresh_ns), now) {
             Pacing::Show(at_ns) => {
                 let shown = refresh_at(at_ns.max(now), refresh_ns, phase_ns);
-                pacer.report(front as u64, shown, 0);
+                let _ = pacer.report(front as u64, shown, 0);
                 latencies.push(shown - ticks[front]);
                 front += 1;
             }

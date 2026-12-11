@@ -1371,15 +1371,21 @@ fn a_record_without_a_schedule_takes_every_refresh() {
     let att = register(view, view + 8, &latches(AttachFlags::empty(), 1, None));
     let now = Instant::now();
     let refresh = Duration::from_millis(10);
-    assert!(att.take_refresh(now, refresh));
-    assert!(att.take_refresh(now, refresh), "nothing was booked");
-    att.clock_tick(PAL_CLOCK, now);
-    assert!(att.take_refresh(now, refresh));
+    assert!(att.take_refresh(now, refresh, refresh * 2 / 3));
     assert!(
-        att.take_refresh(now, refresh),
+        att.take_refresh(now, refresh, refresh * 2 / 3),
+        "nothing was booked"
+    );
+    att.clock_tick(PAL_CLOCK, now);
+    assert!(att.take_refresh(now, refresh, refresh * 2 / 3));
+    assert!(
+        att.take_refresh(now, refresh, refresh * 2 / 3),
         "the refresh before the tick"
     );
-    assert!(!att.take_refresh(now, refresh), "the schedule booked both");
+    assert!(
+        !att.take_refresh(now, refresh, refresh * 2 / 3),
+        "the schedule booked both"
+    );
     unregister(view);
 }
 

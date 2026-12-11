@@ -846,15 +846,52 @@ impl Attachment {
 
     /// Whether the display has a refresh free for the frame with tick `tick`, booked if so.
     ///
-    /// What [`takes_refresh`] answers on this record's schedule.
-    pub fn take_refresh(&self, tick: Instant, refresh: Duration) -> bool {
+    /// What [`takes_refresh`] answers on this record's schedule, for a clock of `period`.
+    ///
+    /// A display whose refresh is a whole number of the clock's periods
+    /// (120 on 60) has its next refresh booked from the tick kept, half a
+    /// period before the tick that whole number later: the tick kept stays
+    /// the same one of each run however the clock and the display's
+    /// nominal rate drift, and only [`Attachment::shift_refresh`] changes
+    /// it. Booked a refresh apart, the bookings would drift across the
+    /// ticks and keep the one between now and then on their own.
+    pub fn take_refresh(&self, tick: Instant, refresh: Duration, period: Duration) -> bool {
+        let mut guard = self
+            .clock_schedule
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let Some(schedule) = guard.as_mut() else {
+            return true;
+        };
+        let taken = takes_refresh(&mut schedule.free_at, tick, refresh);
+        if taken && let Some(ticks) = whole_ticks(refresh, period) {
+            schedule.free_at = (period * ticks)
+                .checked_sub(period / 2)
+                .and_then(|until| tick.checked_add(until));
+        }
+        drop(guard);
+        taken
+    }
+
+    /// Book the display's refreshes `by` later, or earlier: the rule keeps another tick for each.
+    ///
+    /// Nothing while no refresh is booked.
+    pub fn shift_refresh(&self, by: Duration, later: bool) {
         let mut schedule = self
             .clock_schedule
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        schedule
+        if let Some(free_at) = schedule
             .as_mut()
-            .is_none_or(|schedule| takes_refresh(&mut schedule.free_at, tick, refresh))
+            .and_then(|schedule| schedule.free_at.as_mut())
+            && let Some(moved) = if later {
+                free_at.checked_add(by)
+            } else {
+                free_at.checked_sub(by)
+            }
+        {
+            *free_at = moved;
+        }
     }
 
     /// The pacing word `pack_pacing` produced.
@@ -1050,6 +1087,17 @@ pub fn next_clock_tick(
         free_at: None,
     });
     ready
+}
+
+/// How many periods of a clock `period` long a display's `refresh` is, a whole number above one.
+///
+/// Within a hundredth of a period: a display's nominal rate and a clock
+/// set to a multiple of it differ by far less.
+fn whole_ticks(refresh: Duration, period: Duration) -> Option<u32> {
+    let ratio = refresh.as_secs_f64() / period.as_secs_f64();
+    let ticks = ratio.round();
+    ((ratio - ticks).abs() <= 0.01 && ticks >= 2.0)
+        .then(|| bounded_cast::f64_to_u32_saturating(ticks))
 }
 
 /// Whether the display has a refresh free for a frame with tick `tick`, booking it if so.

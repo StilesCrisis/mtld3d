@@ -72,7 +72,10 @@ use crate::{
 
 mod pacing;
 
-use pacing::window::{Display, Pacing, Waiting, WindowPacer};
+use pacing::{
+    thinned::Move,
+    window::{Display, Pacing, Waiting, WindowPacer},
+};
 
 /// A claimed ring slot and its texture, retained for the pass that writes it.
 pub type ClaimedSlot = (usize, Retained<ProtocolObject<dyn MTLTexture>>);
@@ -160,14 +163,30 @@ impl ClockState {
     ///
     /// Its copy completed on the GPU at `ready_ns` and it was shown at `shown_ns` (0: never).
     /// Nothing when the device's ring on the window is gone, and its pacer with it.
+    ///
+    /// When the frame shows the rate rule keeping a tick earlier than the
+    /// display needs, or one about to miss its refresh, its bookings move a
+    /// clock period (`pacing::thinned`), after the device's lock is let go.
     fn report(&self, att: *const Attachment, seq: u64, shown_ns: u64, ready_ns: u64) {
         let mut inner = self.lock();
-        if let Some(window) = inner
+        let Some(window) = inner
             .windows
             .iter_mut()
             .find(|window| window.att.as_ptr() == att)
-        {
-            window.pacer.report(seq, shown_ns, ready_ns);
+        else {
+            return;
+        };
+        let later = window.pacer.report(seq, shown_ns, ready_ns);
+        let owner = window.att.upgrade();
+        drop(inner);
+        match (later, owner) {
+            (Some(Move::Later(period)), Some(owner)) => {
+                owner.shift_refresh(Duration::from_nanos(period), true);
+            }
+            (Some(Move::Earlier(period)), Some(owner)) => {
+                owner.shift_refresh(Duration::from_nanos(period), false);
+            }
+            _ => {}
         }
     }
 
@@ -672,7 +691,11 @@ pub fn trace(seq: u64, tick: Instant, outcome: &str) {
 /// dropped later.
 pub fn rate_rule(att: &Attachment, clock: PresentClock, tick: Instant) -> Result<(), &'static str> {
     match clock.outrun_refresh() {
-        Some(refresh) if !att.take_refresh(tick, refresh) => Err("drop-rate"),
+        Some(refresh)
+            if !att.take_refresh(tick, refresh, Duration::from_nanos(clock.period_ns())) =>
+        {
+            Err("drop-rate")
+        }
         _ => Ok(()),
     }
 }
