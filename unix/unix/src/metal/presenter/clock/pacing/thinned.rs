@@ -24,8 +24,8 @@
 //! A clock a little slower than the display's refreshes drifts the other
 //! way: its frames are shown sooner and sooner after their times, until one
 //! misses its refresh and the display shows a frame twice. The reports show
-//! the drift coming: once a frame is shown within [`EDGE_NS`] of the
-//! soonest, having been well clear of it, the rule books a clock period
+//! the drift coming: once frames drifting sooner, frame after frame, come
+//! within [`EDGE_NS`] of the soonest, the rule books a clock period
 //! earlier ([`Move::Earlier`]) and keeps the tick between, a half step on
 //! the screen in place of a frame shown twice.
 //!
@@ -45,7 +45,7 @@ const WATCHED: usize = 16;
 
 /// How much later than the soonest a frame must be shown for its successor to make its refresh.
 ///
-/// Beyond a clock period; also how steady a streak must be. `presentedTime`
+/// Beyond a clock period. `presentedTime`
 /// is a refresh's time, steady to well under this on the panels measured.
 pub const MARGIN_NS: u64 = 1_000_000;
 
@@ -64,7 +64,7 @@ pub const DRIFT_STEP_NS: u64 = 250_000;
 /// Steady frames without a move before the rule tries a later tick.
 pub const PROBE_AFTER: u32 = 120;
 
-/// Consecutive frames past the mark before the bookings move.
+/// Frames in a row, steady or drifting, before the bookings move.
 ///
 /// One frame shown late by a hitch moves nothing.
 pub const STREAK: u32 = 4;
@@ -100,21 +100,15 @@ pub struct Thinned {
     watches: VecDeque<Shown>,
     /// The soonest after its time any frame was shown, among frames ready in time.
     soonest_ns: Option<u64>,
-    /// Frames past the mark in a row.
-    streak: u32,
-    /// The soonest and latest after its time the streak's frames were shown.
-    streak_span: (u64, u64),
     /// The tick of the newest frame chosen.
     newest_tick_ns: u64,
     /// Frames with ticks up to this were booked before the bookings last moved.
     moved_after_ns: u64,
-    /// A frame on its tick was shown well clear of the soonest since the last move earlier.
-    clear: bool,
     /// How long after its time the last frame reported was shown.
     last_after_ns: u64,
     /// Frames in a row each shown a little sooner after its time than the one before.
     drifting: u32,
-    /// Frames in a row each shown within a drift step of the one before.
+    /// Frames in a row each shown within a drift step of the one before it, the first included.
     steady: u32,
     /// Frames reported since the bookings last moved.
     since_move: u32,
@@ -172,8 +166,7 @@ impl Thinned {
     /// The frame `seq`, ready on the GPU at `ready_ns`, was shown at `shown_ns` (0: never).
     ///
     /// Which way the rule should move its bookings, if at all. The frames
-    /// already chosen by then were booked before, and count for nothing;
-    /// the few still in the ring the streak outlasts.
+    /// already chosen by then were booked before, and count for nothing.
     pub fn report(&mut self, seq: u64, shown_ns: u64, ready_ns: u64) -> Option<Move> {
         while self.watches.front().is_some_and(|shown| shown.seq < seq) {
             self.watches.pop_front();
@@ -199,7 +192,7 @@ impl Thinned {
         let drifts = after < self.last_after_ns && self.last_after_ns - after <= DRIFT_STEP_NS;
         self.drifting = if drifts { self.drifting + 1 } else { 0 };
         let steady = after.abs_diff(self.last_after_ns) <= DRIFT_STEP_NS;
-        self.steady = if steady { self.steady + 1 } else { 0 };
+        self.steady = if steady { self.steady + 1 } else { 1 };
         self.last_after_ns = after;
         self.since_move = self.since_move.saturating_add(1);
         if let Some(before) = self.trying.take()
@@ -214,61 +207,44 @@ impl Thinned {
         let mark = soonest
             .saturating_add(shown.period_ns)
             .saturating_add(MARGIN_NS);
-        if (soonest.saturating_add(2 * EDGE_NS)..mark).contains(&after) {
-            self.clear = true;
-        } else if self.clear && self.drifting >= STREAK && after < soonest.saturating_add(EDGE_NS) {
-            self.clear = false;
+        if self.drifting >= STREAK && after < soonest.saturating_add(EDGE_NS) {
             return Some(self.moved(Move::Earlier(shown.period_ns)));
         }
-        if after < mark {
-            self.streak = 0;
-            let sooner = after.saturating_sub(shown.period_ns);
-            let ruled_out = self
-                .too_soon_ns
-                .is_none_or(|too_soon| sooner <= too_soon.saturating_add(MARGIN_NS));
-            if !self.tried_out
-                && self.since_move >= PROBE_AFTER
-                && self.steady >= STREAK
-                && sooner < soonest
-                && !ruled_out
-            {
-                self.trying = Some(after);
-                return Some(self.moved(Move::Later(shown.period_ns)));
+        if after >= mark {
+            // Frames on the wrong tick are shown the same time after theirs,
+            // frame after frame; frames a stall held up are shown later or
+            // sooner each as the stall clears, and say nothing of which tick.
+            if self.steady < STREAK {
+                return None;
             }
+            // A frame shown about a refresh or more past the soonest could
+            // have made the refresh before: the display held a frame in front
+            // of it, and one frame fewer drains it, where a later tick would
+            // only wait behind the same one.
+            if after.saturating_add(MARGIN_NS) >= soonest.saturating_add(shown.refresh_ns) {
+                return Some(self.moved(Move::Drain));
+            }
+            return Some(self.moved(Move::Later(shown.period_ns)));
+        }
+        let sooner = after.saturating_sub(shown.period_ns);
+        let ruled_out = self
+            .too_soon_ns
+            .is_none_or(|too_soon| sooner <= too_soon.saturating_add(MARGIN_NS));
+        if self.tried_out
+            || self.since_move < PROBE_AFTER
+            || self.steady < STREAK
+            || sooner >= soonest
+            || ruled_out
+        {
             return None;
         }
-        // Frames on the wrong tick are shown the same time after theirs,
-        // frame after frame; frames a stall held up are shown later or
-        // sooner each as the stall clears, and say nothing of which tick.
-        let (soonest_in, latest_in) = if self.streak == 0 {
-            (after, after)
-        } else {
-            (self.streak_span.0.min(after), self.streak_span.1.max(after))
-        };
-        if latest_in - soonest_in >= MARGIN_NS {
-            self.streak = 1;
-            self.streak_span = (after, after);
-            return None;
-        }
-        self.streak_span = (soonest_in, latest_in);
-        self.streak += 1;
-        if self.streak < STREAK {
-            return None;
-        }
-        // A frame shown about a refresh or more past the soonest could have made
-        // the refresh before: the display held a frame in front of it, and
-        // one frame fewer drains it, where a later tick would only wait
-        // behind the same one.
-        if after.saturating_add(MARGIN_NS) >= soonest.saturating_add(shown.refresh_ns) {
-            return Some(self.moved(Move::Drain));
-        }
+        self.trying = Some(after);
         Some(self.moved(Move::Later(shown.period_ns)))
     }
 
     /// The bookings move: the frames already chosen were booked before, and the counts start over.
     const fn moved(&mut self, shift: Move) -> Move {
         self.moved_after_ns = self.newest_tick_ns;
-        self.streak = 0;
         self.drifting = 0;
         self.steady = 0;
         self.since_move = 0;

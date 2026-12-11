@@ -457,8 +457,8 @@ fn a_clock_above_the_panel_rate_fills_every_refresh_at_a_steady_latency() {
 /// A clock that outruns the panel drains the backlog a stall leaves.
 ///
 /// The rate rule lets one frame through per refresh and the show thread
-/// shows one per refresh, so a backlog would stay for good: the show thread
-/// drops a frame a newer one has overtaken instead. 240 on 120 runs at most
+/// shows one per refresh, so a backlog would stay for good: the display's
+/// reports show it, and one frame is dropped. 240 on 120 runs at most
 /// a refresh behind the earliest refresh each tick allows, the same for
 /// every frame; within 200 ms of a 50 ms stall it runs as it did before, at
 /// every phase of the panel, and no frame is dropped after that. The

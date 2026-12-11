@@ -142,19 +142,13 @@ impl WindowPacer {
         // A clock the rate rule thins on a fixed display has a frame for
         // every refresh: each is shown in order a short headroom after its
         // tick, so the display's queue fills every refresh. A refresh the
-        // display loses, or a drawable that comes back late, leaves the
-        // frames a refresh behind, and with one let through per refresh
-        // nothing would drain it: a frame whose successor is already due is
-        // dropped. A clock within the rule's tolerance is not thinned and
-        // goes through the pacer, which drains a backlog its own way.
+        // display loses leaves the frames a refresh behind, and with one let
+        // through per refresh nothing else would drain it: the display's
+        // reports drop one frame ([`Thinned`]). A clock within the rule's
+        // tolerance is not thinned and goes through the pacer, which drains
+        // a backlog its own way.
         if !adaptive && oldest.thinned {
             let headroom = THINNED_HEADROOM_NS.min(oldest.period_ns);
-            if frames
-                .get(1)
-                .is_some_and(|newer| newer.tick_ns.saturating_add(headroom) <= now_ns)
-            {
-                return Pacing::Discard;
-            }
             if self.drain {
                 self.drain = false;
                 return Pacing::Discard;
