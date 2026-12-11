@@ -207,14 +207,13 @@ fn the_show_thread_sizes_the_drawable_to_the_slot() {
         (128, 64),
     );
     queue_frame_of(clock, frame);
-    let frame = clock.lock().take_front().expect("the queued frame");
-    assert_eq!(show(&record, &queue, &frame), Ok(()), "the frame is shown");
+    assert!(show_frame(&record, &queue), "the show thread went on");
+    assert!(clock.lock().queue.is_empty(), "the frame was taken");
     assert_eq!(
         drawable_size(&layer),
         (f64::from(NEW.0), f64::from(NEW.1)),
         "the drawable is the slot's size"
     );
-    drop(frame);
     settle(clock, None);
     stop_and_join(clock);
     unregister(view);

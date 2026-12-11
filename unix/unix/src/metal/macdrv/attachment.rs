@@ -34,7 +34,7 @@
 //! the registry lock sits at the bottom of every order. It is not taken
 //! anywhere else.
 
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::{
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -67,6 +67,28 @@ use clock_ring::ClockRings;
 /// the interval is measured in frames, which at 30 to 300 fps puts the
 /// refresh somewhere between one second and a tenth of one.
 pub const HEADROOM_REFRESH_PRESENTS: u64 = 32;
+
+/// How the window server shows a window's layer, for the present pacer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Compositing {
+    /// Not known: never read, the screen is locked, or this macOS does not say.
+    Unknown,
+    /// The display scans the layer out itself.
+    Direct,
+    /// The window server draws the layer into the screen first.
+    Composited,
+}
+
+impl Compositing {
+    const fn from_u8(value: u8) -> Self {
+        match value {
+            1 => Self::Direct,
+            2 => Self::Composited,
+            _ => Self::Unknown,
+        }
+    }
+}
 
 /// Paced presents in a row the display did not show before a visible window counts as unshown.
 ///
@@ -265,6 +287,13 @@ pub struct Attachment {
     /// reconciliation that finds the window on another display; each writes
     /// its own half. Read by the presenter per present.
     present_clock_bits: AtomicU64,
+    /// Whether the display under the window varies its refresh (`ProMotion`, Adaptive-Sync).
+    ///
+    /// Written with the display's rate, read by the show thread's pacer: an
+    /// adaptive panel shows frames on a finer grid than its refresh, or on none.
+    display_adaptive: AtomicBool,
+    /// How the window server shows the layer ([`Compositing`]), as last read on the main thread.
+    compositing: AtomicU8,
     /// Where the present clock's ticks are counted from, `None` until the first clocked present.
     ///
     /// Locked by the presenter of each device presenting into the window, for
@@ -355,6 +384,8 @@ impl Attachment {
             unshown_release_ns: AtomicU64::new(0),
             undisplayed_paced: AtomicU32::new(0),
             present_clock_bits: AtomicU64::new(0),
+            display_adaptive: AtomicBool::new(false),
+            compositing: AtomicU8::new(Compositing::Unknown as u8),
             clock_schedule: Mutex::new(None),
             clock_rings: Mutex::new(ClockRings::new()),
             present_pacing_bits: AtomicU64::new(latches.pacing_bits),
@@ -671,6 +702,26 @@ impl Attachment {
     /// Set the display's precise rate in micro-hertz, and keep the clock's.
     pub fn set_display_rate(&self, display_micro_hz: u32) {
         self.update_clock(|rate, _| (rate, display_micro_hz));
+    }
+
+    /// Whether the display under the window varies its refresh.
+    pub fn display_adaptive(&self) -> bool {
+        self.display_adaptive.load(Ordering::Relaxed)
+    }
+
+    /// Note whether the display under the window varies its refresh.
+    pub fn set_display_adaptive(&self, adaptive: bool) {
+        self.display_adaptive.store(adaptive, Ordering::Relaxed);
+    }
+
+    /// How the window server shows the layer, as last read.
+    pub fn compositing(&self) -> Compositing {
+        Compositing::from_u8(self.compositing.load(Ordering::Relaxed))
+    }
+
+    /// Note how the window server shows the layer; whether that changed.
+    pub fn set_compositing(&self, compositing: Compositing) -> bool {
+        self.compositing.swap(compositing as u8, Ordering::Relaxed) != compositing as u8
     }
 
     /// Rewrite the clock word's halves with `update(rate, display)`.
