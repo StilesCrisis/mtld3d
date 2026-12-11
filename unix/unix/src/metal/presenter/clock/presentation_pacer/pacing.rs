@@ -82,7 +82,13 @@ const PROBE_FAILS: u32 = 4;
 ///
 /// Not told the window is composited, the pacer tries for itself whether a raised latency
 /// still holds ([`Probe`]).
-pub use crate::metal::macdrv::attachment::Compositing;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Compositing {
+    Unknown,
+    Direct,
+    Composited,
+}
 
 /// A try at the latency floor while no report says the compositor keeps the window.
 ///

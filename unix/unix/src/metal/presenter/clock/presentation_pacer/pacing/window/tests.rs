@@ -8,7 +8,7 @@
 //! and that a report for a frame never shown changes nothing.
 
 use super::{Display, Pacing, Waiting, WindowPacer};
-use crate::metal::presenter::clock::pacing::{Compositing, HEADROOM_NS};
+use crate::metal::presenter::clock::presentation_pacer::pacing::{Compositing, HEADROOM_NS};
 
 const HZ60_NS: u64 = 16_666_667;
 const START_NS: u64 = 1_000_000_000;
@@ -31,7 +31,7 @@ fn waiting(first: u64, ticks: &[u64], period_ns: u64) -> Vec<Waiting> {
             seq,
             tick_ns,
             period_ns,
-            thinned: false,
+            thinned_at_ns: None,
         })
         .collect()
 }

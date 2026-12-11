@@ -21,13 +21,6 @@ use crate::metal::{command::PRESENT_LOG_TARGET, macdrv::attachment::clock_ring::
 
 /// Frames shown and not yet reported that a pacer keeps a watch for.
 const WATCHED: usize = 16;
-/// How long after its tick a frame of a clock faster than a fixed display is shown.
-///
-/// At most a clock period.
-/// Room for the copy to finish before the refresh it is meant for; the
-/// rate rule keeps the frames a refresh apart, so none waits behind another.
-const THINNED_HEADROOM_NS: u64 = 4_000_000;
-
 /// A frame of the window waiting to be shown.
 #[derive(Clone, Copy)]
 pub struct Waiting {
@@ -36,11 +29,13 @@ pub struct Waiting {
     pub tick_ns: u64,
     /// Its clock's period, in ns.
     pub period_ns: u64,
-    /// Its clock outruns the display.
+    /// When it is shown, if its clock outruns the display: its tick plus the clock's headroom.
     ///
     /// The rate rule drops the ticks the display has no refresh for
-    /// (`PresentClock::outrun_refresh`).
-    pub thinned: bool,
+    /// (`PresentClock::outrun_refresh`) and keeps the rest a refresh apart,
+    /// so none waits behind another; the headroom (`PresentClock::show_target`)
+    /// leaves the copy room to finish before the refresh it is meant for.
+    pub thinned_at_ns: Option<u64>,
 }
 
 /// The display under the window, as the pacer reads it at each call.
@@ -114,7 +109,7 @@ impl Waiting {
         seq: 0,
         tick_ns: 0,
         period_ns: 0,
-        thinned: false,
+        thinned_at_ns: None,
     };
 }
 
@@ -147,13 +142,11 @@ impl WindowPacer {
         // reports drop one frame ([`Thinned`]). A clock within the rule's
         // tolerance is not thinned and goes through the pacer, which drains
         // a backlog its own way.
-        if !adaptive && oldest.thinned {
-            let headroom = THINNED_HEADROOM_NS.min(oldest.period_ns);
+        if !adaptive && let Some(at_ns) = oldest.thinned_at_ns {
             if self.drain {
                 self.drain = false;
                 return Pacing::Discard;
             }
-            let at_ns = oldest.tick_ns.saturating_add(headroom);
             self.thinned.chose(
                 oldest.seq,
                 oldest.tick_ns,

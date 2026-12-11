@@ -15,7 +15,7 @@ use objc2::{
 };
 use objc2_quartz_core::CAMetalLayer;
 
-use super::attachment::Compositing;
+use super::pacing::Compositing;
 
 /// What every layer reads while the screen is locked: it says nothing of the window.
 const LOCKED: u64 = u64::MAX;

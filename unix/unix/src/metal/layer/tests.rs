@@ -68,14 +68,32 @@ fn only_a_clock_that_outruns_the_display_drops_for_the_rate() {
 }
 
 #[test]
-fn a_clock_names_its_period_and_the_displays_refresh_in_ns() {
+fn a_clocked_frame_is_shown_its_headroom_after_its_tick() {
+    let ms = |ms: u64| Duration::from_millis(ms);
+    let earlier = Instant::now();
+    let now = earlier + ms(10);
+    let target = |clock: PresentClock, tick| clock.show_target(tick, now);
     let pal = clock(50.0, 60.0);
-    assert_eq!(pal.period_ns(), 20_000_000);
-    assert_eq!(pal.refresh_ns(), 16_666_667);
+    assert_eq!(target(pal, now + ms(5)), now + ms(9));
     assert_eq!(
-        clock(50.0, 0.0).refresh_ns(),
-        0,
-        "a display of unknown rate has no refresh"
+        target(pal, earlier + ms(8)),
+        now + ms(2),
+        "a frame late by less than the headroom keeps the target its tick set"
+    );
+    assert_eq!(
+        target(pal, earlier),
+        now,
+        "a later one is shown at the next refresh, never in the past"
+    );
+    assert_eq!(
+        target(clock(1000.0, 60.0), now),
+        now + ms(1),
+        "the headroom is never more than a clock period"
+    );
+    assert_eq!(
+        target(clock(50.0, 0.0), now),
+        now + ms(4),
+        "an unknown display rate changes nothing"
     );
 }
 

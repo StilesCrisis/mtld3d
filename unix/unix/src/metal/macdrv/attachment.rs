@@ -34,7 +34,7 @@
 //! the registry lock sits at the bottom of every order. It is not taken
 //! anywhere else.
 
-use core::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::{
     sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError},
     time::{Duration, Instant},
@@ -67,28 +67,6 @@ use clock_ring::ClockRings;
 /// the interval is measured in frames, which at 30 to 300 fps puts the
 /// refresh somewhere between one second and a tenth of one.
 pub const HEADROOM_REFRESH_PRESENTS: u64 = 32;
-
-/// How the window server shows a window's layer, for the present pacer.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Compositing {
-    /// Not known: never read, the screen is locked, or this macOS does not say.
-    Unknown,
-    /// The display scans the layer out itself.
-    Direct,
-    /// The window server draws the layer into the screen first.
-    Composited,
-}
-
-impl Compositing {
-    const fn from_u8(value: u8) -> Self {
-        match value {
-            1 => Self::Direct,
-            2 => Self::Composited,
-            _ => Self::Unknown,
-        }
-    }
-}
 
 /// Paced presents in a row the display did not show before a visible window counts as unshown.
 ///
@@ -287,13 +265,6 @@ pub struct Attachment {
     /// reconciliation that finds the window on another display; each writes
     /// its own half. Read by the presenter per present.
     present_clock_bits: AtomicU64,
-    /// Whether the display under the window varies its refresh (`ProMotion`, Adaptive-Sync).
-    ///
-    /// Written with the display's rate, read by the show thread's pacer: an
-    /// adaptive panel shows frames on a finer grid than its refresh, or on none.
-    display_adaptive: AtomicBool,
-    /// How the window server shows the layer ([`Compositing`]), as last read on the main thread.
-    compositing: AtomicU8,
     /// Where the present clock's ticks are counted from, `None` until the first clocked present.
     ///
     /// Locked by the presenter of each device presenting into the window, for
@@ -307,6 +278,9 @@ pub struct Attachment {
     /// on it sleep on; freed with the record, so a destroyed window's
     /// textures go with the last frame that names it.
     clock_rings: Mutex<ClockRings>,
+    /// What the presentation pacer reads of the window's display.
+    #[cfg(feature = "presentation-pacer")]
+    presentation_pacer: crate::metal::presenter::clock::presentation_pacer::DisplayFacts,
     /// Present pacing latched from the PE side, encoded by `pack_pacing`.
     ///
     /// Attach and the D3D9 Reset path both write it, and the display-follow
@@ -384,10 +358,11 @@ impl Attachment {
             unshown_release_ns: AtomicU64::new(0),
             undisplayed_paced: AtomicU32::new(0),
             present_clock_bits: AtomicU64::new(0),
-            display_adaptive: AtomicBool::new(false),
-            compositing: AtomicU8::new(Compositing::Unknown as u8),
             clock_schedule: Mutex::new(None),
             clock_rings: Mutex::new(ClockRings::new()),
+            #[cfg(feature = "presentation-pacer")]
+            presentation_pacer:
+                crate::metal::presenter::clock::presentation_pacer::DisplayFacts::new(),
             present_pacing_bits: AtomicU64::new(latches.pacing_bits),
             current_backing_scale: AtomicU32::new(latches.backing_scale),
             present_streak: GeometryStreak::new(),
@@ -704,26 +679,6 @@ impl Attachment {
         self.update_clock(|rate, _| (rate, display_micro_hz));
     }
 
-    /// Whether the display under the window varies its refresh.
-    pub fn display_adaptive(&self) -> bool {
-        self.display_adaptive.load(Ordering::Relaxed)
-    }
-
-    /// Note whether the display under the window varies its refresh.
-    pub fn set_display_adaptive(&self, adaptive: bool) {
-        self.display_adaptive.store(adaptive, Ordering::Relaxed);
-    }
-
-    /// How the window server shows the layer, as last read.
-    pub fn compositing(&self) -> Compositing {
-        Compositing::from_u8(self.compositing.load(Ordering::Relaxed))
-    }
-
-    /// Note how the window server shows the layer; whether that changed.
-    pub fn set_compositing(&self, compositing: Compositing) -> bool {
-        self.compositing.swap(compositing as u8, Ordering::Relaxed) != compositing as u8
-    }
-
     /// Rewrite the clock word's halves with `update(rate, display)`.
     ///
     /// A compare-and-swap loop, so the Reset path writing the rate and the
@@ -760,54 +715,35 @@ impl Attachment {
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether the display has a refresh free for the frame with tick `tick`, booked if so.
-    ///
-    /// What [`takes_refresh`] answers on this record's schedule, for a clock of `period`.
-    ///
-    /// A display whose refresh is a whole number of the clock's periods
-    /// (120 on 60) has its next refresh booked from the tick kept, half a
-    /// period before the tick that whole number later: the tick kept stays
-    /// the same one of each run however the clock and the display's
-    /// nominal rate drift, and only [`Attachment::shift_refresh`] changes
-    /// it. Booked a refresh apart, the bookings would drift across the
-    /// ticks and keep the one between now and then on their own.
-    pub fn take_refresh(&self, tick: Instant, refresh: Duration, period: Duration) -> bool {
-        let mut guard = self
-            .clock_schedule
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let Some(schedule) = guard.as_mut() else {
-            return true;
-        };
-        let taken = takes_refresh(&mut schedule.free_at, tick, refresh);
-        if taken && let Some(ticks) = whole_ticks(refresh, period) {
-            schedule.free_at = (period * ticks)
-                .checked_sub(period / 2)
-                .and_then(|until| tick.checked_add(until));
-        }
-        drop(guard);
-        taken
+    /// What the presentation pacer reads of the window's display.
+    #[cfg(feature = "presentation-pacer")]
+    pub const fn presentation_pacer(
+        &self,
+    ) -> &crate::metal::presenter::clock::presentation_pacer::DisplayFacts {
+        &self.presentation_pacer
     }
 
-    /// Book the display's refreshes `by` later, or earlier: the rule keeps another tick for each.
+    /// `f` on the time the rate rule's next refresh is free from; `None` before the first tick.
+    #[cfg(feature = "presentation-pacer")]
+    pub fn with_free_refresh<R>(&self, f: impl FnOnce(&mut Option<Instant>) -> R) -> Option<R> {
+        self.clock_schedule
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .map(|schedule| f(&mut schedule.free_at))
+    }
+
+    /// Whether the display has a refresh free for the frame with tick `tick`, booked if so.
     ///
-    /// Nothing while no refresh is booked.
-    pub fn shift_refresh(&self, by: Duration, later: bool) {
+    /// What [`takes_refresh`] answers on this record's schedule.
+    pub fn take_refresh(&self, tick: Instant, refresh: Duration) -> bool {
         let mut schedule = self
             .clock_schedule
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        if let Some(free_at) = schedule
+        schedule
             .as_mut()
-            .and_then(|schedule| schedule.free_at.as_mut())
-            && let Some(moved) = if later {
-                free_at.checked_add(by)
-            } else {
-                free_at.checked_sub(by)
-            }
-        {
-            *free_at = moved;
-        }
+            .is_none_or(|schedule| takes_refresh(&mut schedule.free_at, tick, refresh))
     }
 
     /// The pacing word `pack_pacing` produced.
@@ -913,17 +849,6 @@ pub fn next_clock_tick(
         free_at: None,
     });
     ready
-}
-
-/// How many periods of a clock `period` long a display's `refresh` is, a whole number above one.
-///
-/// Within a hundredth of a period: a display's nominal rate and a clock
-/// set to a multiple of it differ by far less.
-fn whole_ticks(refresh: Duration, period: Duration) -> Option<u32> {
-    let ratio = refresh.as_secs_f64() / period.as_secs_f64();
-    let ticks = ratio.round();
-    ((ratio - ticks).abs() <= 0.01 && ticks >= 2.0)
-        .then(|| bounded_cast::f64_to_u32_saturating(ticks))
 }
 
 /// Whether the display has a refresh free for a frame with tick `tick`, booking it if so.
