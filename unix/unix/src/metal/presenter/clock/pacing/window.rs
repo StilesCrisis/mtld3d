@@ -13,7 +13,10 @@
 
 use std::collections::VecDeque;
 
-use super::{Compositing, FrameSchedule, Next, Present, PresentPacer, WaitingFrames, Watch};
+use super::{
+    Compositing, FrameSchedule, Next, Present, PresentPacer, WaitingFrames, Watch,
+    thinned::{Move, Thinned},
+};
 use crate::metal::{command::PRESENT_LOG_TARGET, macdrv::attachment::clock_ring::CLOCK_SLOTS};
 
 /// Frames shown and not yet reported that a pacer keeps a watch for.
@@ -69,6 +72,10 @@ pub struct WindowPacer {
     chosen: Option<Present>,
     /// Frames shown, by `seq`, until their reports come.
     watches: VecDeque<(u64, Watch)>,
+    /// The frames of a clock the rate rule thins, shown outside the pacer.
+    thinned: Thinned,
+    /// The next thinned frame is dropped: the display holds a frame more than it needs.
+    drain: bool,
 }
 
 /// The window's frames waiting, as [`PresentPacer::next`] reads and drops them.
@@ -118,6 +125,8 @@ impl WindowPacer {
             pacer: PresentPacer::new(),
             chosen: None,
             watches: VecDeque::with_capacity(WATCHED),
+            thinned: Thinned::new(),
+            drain: false,
         }
     }
 
@@ -146,7 +155,19 @@ impl WindowPacer {
             {
                 return Pacing::Discard;
             }
-            return Pacing::Show(oldest.tick_ns.saturating_add(headroom));
+            if self.drain {
+                self.drain = false;
+                return Pacing::Discard;
+            }
+            let at_ns = oldest.tick_ns.saturating_add(headroom);
+            self.thinned.chose(
+                oldest.seq,
+                oldest.tick_ns,
+                at_ns,
+                oldest.period_ns,
+                refresh_ns,
+            );
+            return Pacing::Show(at_ns);
         }
         let mut asked = Asked {
             frames: [(0, FrameSchedule::NONE); CLOCK_SLOTS],
@@ -183,6 +204,9 @@ impl WindowPacer {
     /// it commits is the one chosen with the drawable in hand, and a frame
     /// that went stale while it waited gave way at the second asking.
     pub fn commit(&mut self, seq: u64) {
+        if self.thinned.commit(seq) {
+            return;
+        }
         let Some(present) = self.chosen.take().filter(|present| present.seq == seq) else {
             return;
         };
@@ -198,7 +222,17 @@ impl WindowPacer {
     ///
     /// A frame ready late for its time, after its own GPU work or a wait for
     /// a drawable, says nothing about the display's latency.
-    pub fn report(&mut self, seq: u64, shown_ns: u64, ready_ns: u64) {
+    ///
+    /// Which way the rate rule should move the window's bookings ([`Thinned::report`]).
+    pub fn report(&mut self, seq: u64, shown_ns: u64, ready_ns: u64) -> Option<Move> {
+        if let Some(shift) = self.thinned.report(seq, shown_ns, ready_ns) {
+            log::debug!(target: PRESENT_LOG_TARGET, "pacer: frame {seq:#x}: {shift:?}");
+            if shift == Move::Drain {
+                self.drain = true;
+                return None;
+            }
+            return Some(shift);
+        }
         while self
             .watches
             .front()
@@ -215,6 +249,7 @@ impl WindowPacer {
             self.pacer.shown(&watch, shown_ns, ready_ns);
             self.log_events();
         }
+        None
     }
 
     /// Log the pacer's events: how it follows the display, for a pacing trace.

@@ -504,8 +504,8 @@ fn a_frame_that_finds_no_refresh_is_dropped() {
     assert_eq!(rule(0), Ok(()));
     assert_eq!(
         rule(8),
-        Ok(()),
-        "the refresh before the first tick was free"
+        Err("drop-rate"),
+        "a clock at twice the display books from the tick it keeps"
     );
     assert_eq!(rule(12), Err("drop-rate"));
     assert_eq!(rule(17), Ok(()));
@@ -546,16 +546,10 @@ fn ticks_shown_in_a_minute(hwnd: u64, clock: PresentClock) -> Vec<Instant> {
 fn a_clock_at_twice_the_display_shows_one_frame_per_refresh_for_a_minute() {
     let clock = clock_on(240, 120);
     let shown = ticks_shown_in_a_minute(0x60, clock);
-    assert_eq!(
-        shown.len(),
-        7201,
-        "one per refresh, and the refresh before the first tick"
-    );
+    assert_eq!(shown.len(), 7200, "one per refresh");
     let refresh = clock.outrun_refresh().expect("240 outruns 120");
     let period = Duration::from_secs_f64(clock.period_secs());
-    // The first tick and the next both pass: the first books the refresh
-    // before its tick.
-    let steady = &shown[1..];
+    let steady = &shown[..];
     let gaps: Vec<Duration> = steady[1..]
         .windows(2)
         .map(|pair| pair[1] - pair[0])

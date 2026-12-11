@@ -38,6 +38,7 @@ use crate::metal::command::PRESENT_LOG_TARGET;
 
 #[cfg(test)]
 mod sim;
+pub mod thinned;
 mod ticks;
 pub mod window;
 

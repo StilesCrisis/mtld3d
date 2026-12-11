@@ -410,17 +410,22 @@ fn refreshes_without_a_frame(
 
 /// A clock that outruns the panel shows a frame every refresh, whatever the panel's phase.
 ///
-/// No frame is dropped after the first second, the latency varies by less
-/// than a refresh over the minute, and at most two frames wait in the ring.
+/// After the first seconds, in which a later tick tried and missed leaves
+/// at most one refresh without a new frame, no refresh goes without one
+/// and no frame is dropped; the latency varies by less than a refresh over
+/// the rest of the minute, and at most two frames wait in the ring.
 #[test]
 fn a_clock_above_the_panel_rate_fills_every_refresh_at_a_steady_latency() {
     let start = Instant::now();
     let refresh = Duration::from_secs_f64(1.0 / f64::from(PANEL_HZ));
-    let settled = start + Duration::from_secs(1);
+    let settled = start + Duration::from_secs(5);
     for (rate, hwnd) in [(240_000_000, 0x70), (144_000_000, 0x71)] {
         for eighths in 0..8 {
             let run = run_clock(hwnd, clock_at(rate), Display::at(start, eighths), 60, start);
             let label = format!("{rate} uHz, panel phase {eighths}/8");
+            let tried =
+                refreshes_without_a_frame(&run.shown, refresh, start + Duration::from_secs(1));
+            assert!(tried.len() <= 1, "{label}: {tried:?}");
             assert_eq!(
                 refreshes_without_a_frame(&run.shown, refresh, settled),
                 [],
@@ -430,7 +435,7 @@ fn a_clock_above_the_panel_rate_fills_every_refresh_at_a_steady_latency() {
             let late_drops: Vec<_> = run
                 .dropped
                 .iter()
-                .filter(|(seq, _)| *seq >= u64::from(rate / 1_000_000))
+                .filter(|(seq, _)| *seq >= 5 * u64::from(rate / 1_000_000))
                 .collect();
             assert_eq!(late_drops, [] as [&(u64, &str); 0], "{label}");
             assert!(run.most_queued <= 2, "{label}: {}", run.most_queued);
@@ -453,10 +458,11 @@ fn a_clock_above_the_panel_rate_fills_every_refresh_at_a_steady_latency() {
 ///
 /// The rate rule lets one frame through per refresh and the show thread
 /// shows one per refresh, so a backlog would stay for good: the show thread
-/// drops a frame a newer one has overtaken instead. 240 on 120 runs a
-/// refresh behind the earliest refresh each tick allows from its start;
-/// within 200 ms of a 50 ms stall it runs as it did before, at every phase
-/// of the panel, and no frame is dropped after that.
+/// drops a frame a newer one has overtaken instead. 240 on 120 runs at most
+/// a refresh behind the earliest refresh each tick allows, the same for
+/// every frame; within 200 ms of a 50 ms stall it runs as it did before, at
+/// every phase of the panel, and no frame is dropped after that. The
+/// frames the stall holds up do not move the rule's bookings.
 #[test]
 fn after_a_stall_a_clock_above_the_panel_rate_drains_its_backlog() {
     let clock = clock_at(240_000_000);
@@ -482,15 +488,21 @@ fn after_a_stall_a_clock_above_the_panel_rate_drains_its_backlog() {
         let before: Vec<Duration> = run
             .shown
             .iter()
-            .filter(|frame| frame.1 >= start + Duration::from_secs(1) && frame.2 < from)
+            .filter(|frame| frame.1 >= start + Duration::from_secs(5) && frame.2 < from)
             .map(|frame| run.screen.behind(clock, frame.1, frame.2))
             .collect();
-        let refreshes = |late: &[Duration], count: u32| {
-            late.iter()
-                .all(|late| late.abs_diff(refresh * count) < Duration::from_micros(1))
+        let Some(&steady) = before.first() else {
+            panic!("panel phase {eighths}/8: no frame before the stall");
         };
-        assert!(refreshes(&before, 1), "panel phase {eighths}/8: {before:?}");
-        assert!(refreshes(&behind, 1), "panel phase {eighths}/8: {behind:?}");
+        let at = |late: &[Duration]| {
+            late.iter()
+                .all(|late| late.abs_diff(steady) < Duration::from_micros(1))
+        };
+        assert!(
+            steady < refresh * 2 && at(&before),
+            "panel phase {eighths}/8: {before:?}"
+        );
+        assert!(at(&behind), "panel phase {eighths}/8: {behind:?}");
         let first_past = run
             .shown
             .iter()
@@ -845,5 +857,64 @@ fn a_clock_below_the_panel_rate_keeps_its_cadence() {
         assert!(intervals.len() > 3_500, "{label}: {}", intervals.len());
         assert!(intervals.iter().all(|&n| n == 2), "{label}");
         assert_eq!(run.dropped, [], "{label}");
+    }
+}
+
+/// A thinned clock's frames show the latest tick that makes each refresh as the panel drifts.
+///
+/// 120 on a 60 Hz panel keeps one tick of two, and the panel's refreshes
+/// drift against the rule's bookings: 119.982 (a Lightning Model's clock)
+/// on a panel at 60.0024, 120 on one at 60.0085, and on a 59.94 TV. Over
+/// two minutes at every phase, a later tick tried in the first seconds
+/// leaves at most one refresh without a new frame; after them none goes
+/// without one, the frames are shown within a clock period of each other's
+/// latency, and on average within a refresh and a clock period of the
+/// compositor's. A clock slower than twice the panel's rate keeps the tick
+/// between now and then, a half step in place of a frame shown twice.
+#[test]
+fn a_thinned_clock_keeps_the_tick_that_makes_each_refresh() {
+    let start = Instant::now();
+    for (rate, panel_micro_hz, reported) in [
+        (119_982_000, 60_002_400, 60_000_000),
+        (120_000_000, 60_008_500, 60_000_000),
+        (120_000_000, 59_940_000, 59_940_000),
+    ] {
+        let clock = PresentClock {
+            rate_micro_hz: rate,
+            display_micro_hz: reported,
+        };
+        let refresh = Duration::from_secs_f64(1e6 / f64::from(panel_micro_hz));
+        let bound = COMPOSITOR_LATENCY + refresh + Duration::from_nanos(clock.period_ns());
+        for eighths in 0..8 {
+            let mut display = Display::at(start, 0);
+            display.refresh = refresh;
+            display.first_vsync = start
+                .checked_sub(Duration::from_secs(1))
+                .expect("the test started a second after boot")
+                + refresh * eighths / 8;
+            let run = run_clock(0x7c, clock, display, 120, start);
+            let label = format!("{rate} uHz on {panel_micro_hz}, panel phase {eighths}/8");
+            let settled = start + Duration::from_secs(5);
+            let shown: Vec<Duration> = run
+                .shown
+                .iter()
+                .filter(|frame| frame.2 >= settled)
+                .map(|frame| frame.2 - frame.1)
+                .collect();
+            let mean =
+                shown.iter().sum::<Duration>() / u32::try_from(shown.len()).expect("fits u32");
+            assert!(mean < bound, "{label}: {mean:?} on average");
+            let tried = refreshes_without_a_frame(&run.shown, refresh, start);
+            assert!(tried.len() <= 1, "{label}: {tried:?}");
+            let empty = refreshes_without_a_frame(&run.shown, refresh, settled);
+            assert_eq!(empty, [], "{label}");
+            let least = shown.iter().min().copied().unwrap_or_default();
+            let most = shown.iter().max().copied().unwrap_or_default();
+            assert!(
+                most.saturating_sub(least)
+                    < Duration::from_nanos(clock.period_ns()) + Duration::from_micros(1_500),
+                "{label}: {least:?} to {most:?}"
+            );
+        }
     }
 }
