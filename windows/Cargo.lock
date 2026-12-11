@@ -61,7 +61,7 @@ dependencies = [
 
 [[package]]
 name = "d3d8"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "log",
  "mtld3d-core",
@@ -72,7 +72,7 @@ dependencies = [
 
 [[package]]
 name = "d3d9"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bitflags 2.13.2",
  "d3d8",
@@ -255,7 +255,7 @@ checksum = "cf8baf1c55e62ffcace7a9f06f4bd9cd3f0c4beb022d3b367256b91b87513d98"
 
 [[package]]
 name = "mtld3d"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "log",
  "mtld3d-shared",
@@ -263,11 +263,10 @@ dependencies = [
 
 [[package]]
 name = "mtld3d-core"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bitflags 2.13.2",
  "log",
- "mtld3d-frame-pacer",
  "mtld3d-shared",
  "mtld3d-types",
  "objc2-foundation",
@@ -280,23 +279,19 @@ dependencies = [
 ]
 
 [[package]]
-name = "mtld3d-frame-pacer"
-version = "0.18.1"
-
-[[package]]
 name = "mtld3d-hookable"
-version = "0.18.1"
+version = "0.19.0"
 
 [[package]]
 name = "mtld3d-lock-memory"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "cc",
 ]
 
 [[package]]
 name = "mtld3d-shared"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bitflags 2.13.2",
  "env_logger",
@@ -307,7 +302,7 @@ dependencies = [
 
 [[package]]
 name = "mtld3d-tests"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bitflags 2.13.2",
  "libc",
@@ -325,14 +320,14 @@ dependencies = [
 
 [[package]]
 name = "mtld3d-types"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bitflags 2.13.2",
 ]
 
 [[package]]
 name = "mtld3d-unix"
-version = "0.18.1"
+version = "0.19.0"
 dependencies = [
  "bitflags 2.13.2",
  "block2",

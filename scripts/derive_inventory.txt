@@ -6,10 +6,6 @@ unix/conformance/src/model.rs Subtest Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Deb
 unix/conformance/src/model.rs Variant Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
 unix/e2e/src/run.rs ExitKind Debug,Clone,Copy,PartialEq,Eq
 unix/e2e/src/run.rs Loader Debug,Clone,PartialEq,Eq
-unix/frame-pacer/src/lib.rs DefaultPacer Clone,Copy,Debug,Default
-unix/frame-pacer/src/lib.rs HostTable Clone,Copy
-unix/frame-pacer/src/lib.rs Pacers Clone,Copy
-unix/frame-pacer/src/lib.rs Pacing Clone,Copy,Debug,PartialEq,Eq
 unix/shared/src/commands.rs BlitCommand Clone,Copy
 unix/shared/src/commands.rs BlitCommandType Clone,Copy,Debug,PartialEq,Eq,FromRepr
 unix/shared/src/commands.rs Command Clone,Copy
@@ -64,7 +60,6 @@ unix/shared/src/shader_create.rs DeclUsage Clone,Copy,Debug,PartialEq,Eq
 unix/unix/src/encoder.rs ClearQuadKey Hash,PartialEq,Eq,Clone,Copy
 unix/unix/src/encoder.rs FrameEncoderFlags Clone,Copy,Debug,Default,PartialEq,Eq
 unix/unix/src/encoder.rs MipStagingBuffer Clone,Default
-unix/unix/src/encoder.rs PsSamplerDecls Clone,Copy,Default
 unix/unix/src/encoder.rs StageLibHandles Clone,Copy
 unix/unix/src/encoder.rs SubmitMode Clone,Copy,PartialEq,Eq
 unix/unix/src/metal/clear_quad.rs ClearQuadKey Hash,PartialEq,Eq,Clone,Copy
@@ -87,6 +82,21 @@ unix/unix/src/metal/null_texture.rs NullTextures Clone,Copy
 unix/unix/src/metal/present.rs GammaStage Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/present.rs PresentPipelines Clone,Copy
 unix/unix/src/metal/presenter.rs PresenterFlags Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing.rs Compositing Clone,Copy,Debug,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing.rs FrameSchedule Clone,Copy,Debug,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing.rs PacerFlags Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/sim.rs Display Clone,Copy,Debug
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/sim.rs Disturbance Clone,Copy,Debug
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/sim.rs Kind Clone,Copy,Debug
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/sim.rs Wire Clone,Copy,Debug
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/sim/clock_model.rs ClockCounts Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/sim/clock_model.rs ClockPeriod Clone,Copy,Debug,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/sim/clock_model.rs ShownPresent Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/thinned.rs Move Clone,Copy,Debug,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/thinned.rs Shown Clone,Copy,Debug,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/ticks.rs RunFlags Clone,Copy,Debug,Default,PartialEq,Eq
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/window.rs Display Clone,Copy,Debug
+unix/unix/src/metal/presenter/clock/presentation_pacer/pacing/window.rs Waiting Clone,Copy
 unix/unix/src/metal/submission.rs RetirementCounter Clone,Copy
 unix/unix/src/metal/upscale.rs ScalerKey Clone,Copy,PartialEq,Eq,Hash
 unix/unix/src/metal/upscale.rs ScratchKey Clone,Copy,PartialEq,Eq,Hash
@@ -154,6 +164,7 @@ windows/core/src/dxso/ir.rs WriteMask Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dxso/link.rs Element Clone,Copy
 windows/core/src/dxso/link.rs Semantic Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dxso/opcode.rs Opcode Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/dxso/reads.rs ProgramReads Clone,Copy,Default
 windows/core/src/encoder_data.rs DepthBinding Clone
 windows/core/src/encoder_data.rs FrameDataFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/encoder_data.rs RtBinding Clone
@@ -166,6 +177,7 @@ windows/core/src/format.rs StandaloneSurfaceKind Clone,Copy
 windows/core/src/fullscreen_resize.rs ExternalResizeAction Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/gpu_caps.rs GpuCaps Clone,Copy,Debug
 windows/core/src/guest_completions.rs CompletionPool Clone
+windows/core/src/ids.rs BodyId Clone,Copy,PartialEq,Eq,Hash,Debug
 windows/core/src/ids.rs BufferId Clone,Copy,PartialEq,Eq,Hash,Debug
 windows/core/src/ids.rs ProgramId Clone,Copy,PartialEq,Eq,Hash,Debug
 windows/core/src/ids.rs TextureId Clone,Copy,PartialEq,Eq,Hash,Debug
@@ -184,6 +196,7 @@ windows/core/src/passes.rs PassDepthFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/passes.rs StencilClearOutcome Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/passes.rs StencilLoad Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/passes.rs StoreAction Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/pending_reads.rs PendingSpan Clone,Copy
 windows/core/src/perf.rs ApiCategory Clone,Copy,Debug,strum::EnumCount
 windows/core/src/perf.rs BindSubCategory Clone,Copy,Debug,strum::EnumCount
 windows/core/src/perf.rs Bottleneck Clone,Copy,PartialEq,Eq,Debug
@@ -218,7 +231,7 @@ windows/core/src/shader_cache.rs ShaderRecordRef Clone,Copy,PartialEq,Eq,Hash
 windows/core/src/shader_cache/source.rs ShaderSource Clone,Debug,PartialEq,Eq
 windows/core/src/shader_cache/source.rs Specialization Clone,Debug,PartialEq,Eq
 windows/core/src/shader_compile_stats.rs CompileBucket Clone,Copy,Debug,PartialEq,Eq
-windows/core/src/shader_compile_stats.rs Snapshot Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/shader_compile_stats.rs SkipCause Clone,Copy
 windows/core/src/shader_key.rs CachedKind Clone,Copy,Debug,PartialEq,Eq,Hash
 windows/core/src/staging_coverage.rs CoverageState Debug,Clone,Copy,PartialEq,Eq
 windows/core/src/stretch_rect.rs RejectReason Clone,Copy,Debug,PartialEq,Eq

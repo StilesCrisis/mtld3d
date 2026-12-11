@@ -141,14 +141,16 @@ endef
 
 # The goals that read nothing in WINE_SDK: the native build's, those that
 # format, audit, clean or set up, `setup-wine` among them, which fetches the
-# pinned release itself, `fetch`, which runs only `cargo fetch`, and the two
-# Makefile tests, whose scripts name every Wine their makes use. A make naming
-# only these runs with WINE_SDK unset and fetches nothing for it.
+# pinned release itself, `fetch`, which runs only `cargo fetch`, the two
+# Makefile tests, whose scripts name every Wine their makes use, and
+# `clock-measure-report` and `test-clock-measure`, which read logs and run a
+# stand-in Wine. A make naming only these runs with WINE_SDK unset and
+# fetches nothing for it.
 WINE_FREE_GOALS := native-d3d clippy-native-d3d doc-native-d3d test-e2e-native-d3d bundle-native-d3d \
 	native-host clippy-native-host \
 	fmt fmt-check audit version-check clean clean-isolated clean-isolated-orphans clean-bench-ab \
 	upgrade upgrade-incompat setup setup-rust setup-nextest setup-dev setup-wine fetch \
-	test-isolation test-e2e-discovery
+	test-isolation test-e2e-discovery clock-measure-report test-clock-measure
 
 # The default WINE_SDK, fetched here at parse time rather than by a recipe: the
 # Makefile reads WINE_SDK while it parses (WINE_SDK_IDENTITY, the ISOLATED=1
@@ -222,8 +224,8 @@ ISOLATED_CLEANING := $(call only_goals,clean-isolated clean-isolated-orphans cle
 # Checked before the clones below are made, which the cleanup at the start of
 # the target would delete from under the Wine this invocation names.
 ifneq ($(filter 1,$(ISOLATED)),)
-ifneq ($(filter bench-ab,$(MAKECMDGOALS)),)
-$(error `make bench-ab` sets up an isolated tree of its own for both its legs; run it without ISOLATED=1)
+ifneq ($(filter bench-ab clock-measure-ab,$(MAKECMDGOALS)),)
+$(error `make $(firstword $(filter bench-ab clock-measure-ab,$(MAKECMDGOALS)))` sets up an isolated tree of its own for both its legs; run it without ISOLATED=1)
 endif
 endif
 
@@ -373,6 +375,24 @@ ifneq ($(filter-out bench-host,$(MAKECMDGOALS)),)
 $(error `make bench-host` runs alone: its PROD=1 default would also apply to $(filter-out bench-host,$(MAKECMDGOALS)))
 endif
 PROD ?= 1
+endif
+# `make clock-measure` measures the build that ships, as `make bench` does,
+# and `make clock-measure-ab` builds both legs in it alone, without the perf
+# summary, for the reason `make bench-ab` fixes its own.
+ifneq ($(filter clock-measure,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clock-measure,$(MAKECMDGOALS)),)
+$(error `make clock-measure` runs alone: its PROD=1 default would also apply to $(filter-out clock-measure,$(MAKECMDGOALS)))
+endif
+PROD ?= 1
+endif
+ifneq ($(filter clock-measure-ab,$(MAKECMDGOALS)),)
+ifneq ($(filter-out clock-measure-ab,$(MAKECMDGOALS)),)
+$(error `make clock-measure-ab` runs alone: its PROD=1 would also apply to $(filter-out clock-measure-ab,$(MAKECMDGOALS)))
+endif
+PROD ?= 1
+ifneq ($(strip $(PROD) $(filter-out 0,$(PERF))),1)
+$(error `make clock-measure-ab` builds both legs with PROD=1 and no perf summary; PROD=$(PROD) PERF=$(PERF) would compare another profile)
+endif
 endif
 
 ifeq ($(PROD),1)
@@ -564,14 +584,11 @@ endif
 # (WINE_TESTS_PINNED, below).
 # The conformance runner takes explicit paths and knows no Wine layout, so
 # this is the only place the layout is written down. One binary per leg, one
-# runner process per binary, named by the leg: the i686 leg runs the i386
-# binary against the i686 build, and the arm64x leg the x86_64 binary, whose
-# process the arm64 Wine runs as an ARM64EC one and which therefore loads the
-# ARM64X build.
-#
-# The leg is also the label the runner records under (`--arch`): the i686 leg
-# records as `i686-arm64` (I686_LEG), the 64-bit leg as `arm64x`.
-I686_LEG := i686-arm64
+# runner process per binary, each leg named after its test binary: the i686
+# leg runs the i386 binary against the i686 build, and the x86_64 leg the
+# x86_64 binary, whose process the arm64 Wine runs as an ARM64EC one and which
+# therefore loads the ARM64X build. The leg is also the label the runner
+# records under (`--arch`).
 
 # The tests every leg runs unless WINE_TESTS is given: the `lib/wine/tests` of
 # the pinned release's tree (WINE_RELEASE_TREE), and under ISOLATED=1 a clone
@@ -584,10 +601,10 @@ I686_LEG := i686-arm64
 WINE_TESTS_PINNED := $(if $(filter 1,$(ISOLATED)),$(ISOLATED_ROOT)/tests/$(WINE_RELEASE),$(if $(WINE_RELEASE_TREE),$(WINE_RELEASE_TREE)/lib/wine/tests))
 WINE_TESTS ?= $(WINE_TESTS_PINNED)
 WINE_TESTS_FETCH := $(if $(filter file,$(origin WINE_TESTS)),wine-tests)
-D3D9_TEST_i686-arm64 := $(WINE_TESTS)/i386-windows/d3d9_test.exe
-D3D9_TEST_arm64x     := $(WINE_TESTS)/x86_64-windows/d3d9_test.exe
+D3D9_TEST_i686   := $(WINE_TESTS)/i386-windows/d3d9_test.exe
+D3D9_TEST_x86_64 := $(WINE_TESTS)/x86_64-windows/d3d9_test.exe
 # `d3d8.dll` is built for i686 alone, so only that leg runs `d3d8_test.exe`.
-D3D8_TEST_i686-arm64 := $(WINE_TESTS)/i386-windows/d3d8_test.exe
+D3D8_TEST_i686   := $(WINE_TESTS)/i386-windows/d3d8_test.exe
 
 # The Wine version the tests were built from, which the baseline's `# Wine:`
 # header records and the runner holds it against (`--tests-wine-version`):
@@ -717,8 +734,10 @@ TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 #                    (see the comment there), and the host leg spans a crate
 #                    from each workspace, so no workspace name would fit it.
 #
-# The arch suffix is the target's own spelling, i686 / arm64x for PE and
-# arm64 for the unix `.so`, matching the OUT_* variables above. A `-perf`
+# The arch suffix of a build, install or lint leaf is the target's own
+# spelling, i686 / arm64x for PE and arm64 for the unix `.so`, matching the
+# OUT_* variables above. A test leg (`test-e2e-*`, `conformance-*`) is named
+# after its test binary instead: i686, x86_64 or arm64. A `-perf`
 # suffix runs the legs it names again on a PERF=1 build: `clippy-perf`,
 # `test-unit-perf`. A `-native-d3d` suffix names a leg of the native build,
 # `d3d9` and the unix side linked into one dylib for this machine's arch:
@@ -733,13 +752,15 @@ TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 	clean-isolated clean-isolated-orphans \
 	configure-test-prefix configure-test-prefix-locked configure-test-prefix-session \
 	configure-test-prefix-boot \
-	hybrid-winebuild-check test test-unit test-e2e-i686 test-e2e-arm64x test-e2e-arm64 \
+	hybrid-winebuild-check test test-unit test-e2e-i686 test-e2e-x86_64 test-e2e-arm64 \
 	test-e2e-native-d3d \
 	bench bench-ab bench-compare bench-shape clean-bench-ab bench-host bench-host-build \
-	conformance conformance-i686 conformance-arm64x \
-	conformance-baseline conformance-baseline-i686 conformance-baseline-arm64x \
-	conformance-scale conformance-scale-i686 conformance-scale-arm64x \
-	conformance-baseline-scale-i686 conformance-baseline-scale-arm64x \
+	clock-measure clock-measure-ab clock-measure-report test-clock-measure \
+	cache-inventory \
+	conformance conformance-i686 conformance-x86_64 \
+	conformance-baseline conformance-baseline-i686 conformance-baseline-x86_64 \
+	conformance-scale conformance-scale-i686 conformance-scale-x86_64 \
+	conformance-baseline-scale-i686 conformance-baseline-scale-x86_64 \
 	conformance-isolate wine-tests fmt fmt-check clippy clippy-pe-i686 clippy-pe-arm64x \
 	clippy-host clippy-native-d3d native-d3d bundle-native-d3d clippy-perf test-unit-perf audit test-isolation test-e2e-discovery doc doc-windows doc-unix doc-native-d3d check clean upgrade \
 	upgrade-incompat setup setup-rust setup-nextest setup-dev setup-wine fetch e2e-example
@@ -907,7 +928,7 @@ endef
 # surfacing as a build-script or link error. ARM64X_REQUIRE_TARGETS is what
 # cargo needs for the two halves beyond the Wine archives: both Rust targets,
 # and the targets $(1) adds, the x64 one where a recipe builds or lints the
-# x64 test binaries the arm64x legs run. ARM64X_REQUIRE_LINK is the linker the
+# x64 test binaries the x86_64 legs run. ARM64X_REQUIRE_LINK is the linker the
 # link adds. Each is one shell line that exits 2 with a message on the first
 # thing missing.
 define ARM64X_REQUIRE_TARGETS
@@ -1471,7 +1492,7 @@ stage-build: all
 
 # `stage-tests` holds the e2e test binaries per PE arch, built in the order
 # i686, x86_64, aarch64; a failed build stages no arch after it. The x86_64
-# binaries are the x64 suite the arm64x legs run as ARM64EC processes, and
+# binaries are the x64 suite the x86_64 legs run as ARM64EC processes, and
 # the aarch64 ones the native ARM64 leg's. They import `d3d9.dll` by name
 # (`raw-dylib`) and link nothing `all` builds, so they need no layer build:
 # only the Wine's link archives and llvm-mingw's CRT, which their build
@@ -1552,9 +1573,72 @@ MTLD3D_TEST_ENV_NATIVE := MTLD3D_CONFIG='$(MTLD3D_CONF_TEST_NATIVE)'
 # wine.inf's `11,,*` wildcard stamps its marker along with every other builtin.
 # A prefix that predates the install does not get one and cannot load mtld3d;
 # `wineboot -u`, or deleting it and re-running, fixes that.
-# $(1) = the `reg add` arguments. Captured and shown only on failure.
+#
+# The output goes to a file and is shown only on failure. Not to a pipe: Wine
+# hands a new process the stdin and stdout its parent asks for but always its
+# parent's stderr, and wineserver keeps its own, so every process of the
+# session the call boots holds the write end, and a pipe would end only when
+# the whole session has, never when `reg` has. A session that does not end
+# would hold it forever. With the file, `reg` returning is the end of the call.
+# A call that succeeds leaves the session to the `wineserver -k` the recipe
+# runs after it; one that fails ends the session itself with `wineserver -k`,
+# which kills a server that does not exit within about ten seconds.
+#
+# Bounded by WINE_REG_ADD_TIMEOUT seconds. Past it the call prints what `reg`
+# said so far, lists and samples the Wine processes still running
+# (WINE_SESSION_REPORT), kills `reg` and fails. The state is polled through ps
+# rather than `kill -0`, which reports a child that has exited but is not yet
+# reaped as running.
+# $(1) = the `reg add` arguments.
 define WINE_REG_ADD
-out=$$($(WINE_LOADER) reg add $(1) 2>&1) || { echo "wine reg add $(1) failed:" >&2; echo "$$out" >&2; exit 1; }
+log=$$(mktemp "$${TMPDIR:-/tmp}/mtld3d-reg-add.XXXXXX") || exit 1; \
+$(WINE_LOADER) reg add $(1) </dev/null >"$$log" 2>&1 & pid=$$!; timed_out=; \
+deadline=$$(($$(date +%s) + $(WINE_REG_ADD_TIMEOUT))); \
+while :; do \
+	case "$$(ps -o stat= -p $$pid 2>/dev/null)" in ''|Z*) break ;; esac; \
+	[ "$$(date +%s)" -lt $$deadline ] || { \
+		echo "wine reg add $(1) did not finish in $(WINE_REG_ADD_TIMEOUT) s; what it said so far:" >&2; cat "$$log" >&2; \
+		$(WINE_SESSION_REPORT); \
+		kill -9 $$pid 2>/dev/null; timed_out=1; break; \
+	}; \
+	sleep 0.2; \
+done; \
+wait $$pid 2>/dev/null; status=$$?; \
+if [ -n "$$timed_out" ]; then status=1; \
+elif [ $$status -ne 0 ]; then echo "wine reg add $(1) failed:" >&2; cat "$$log" >&2; fi; \
+rm -f "$$log"; \
+[ $$status -eq 0 ] || $(WINE_SERVER) -k >/dev/null 2>&1; \
+exit $$status
+endef
+
+# How long one `reg add` of `configure-test-prefix-session` may take. The first
+# one creates the prefix, which takes up to 24 s on a hosted runner; this is
+# about three times that, so a creation that hangs fails the leg with an
+# account of where it waits, well inside the job's budget.
+WINE_REG_ADD_TIMEOUT := 70
+
+# Lists on stderr the processes of the Wine session in TEST_PREFIX, with a
+# `sample` of each. A process belongs to it when its cwd is in the prefix or it
+# maps an image out of the Wine tree WINE_LOADER is in: a service process
+# carries a Windows path as its name, which says nothing (`clean_isolated_at`
+# recognises them the same way). Both paths are resolved first, since lsof
+# reports resolved ones. One logical shell line.
+define WINE_SESSION_REPORT
+prefix=$$(cd '$(TEST_PREFIX)' 2>/dev/null && pwd -P); \
+tree=$$(cd '$(dir $(WINE_LOADER))..' 2>/dev/null && pwd -P); \
+pids=$$(lsof -n -P -w -d cwd,txt -F pn 2>/dev/null \
+	| awk -v prefix="$$prefix" -v tree="$$tree" 'function under(path, root) { return root != "" && (path == root || index(path, root "/") == 1) } /^p/ { pid = substr($$0, 2); next } /^n/ { path = substr($$0, 2); if (under(path, prefix) || under(path, tree)) print pid }' \
+	| sort -un); \
+if [ -z "$$pids" ]; then echo "no process of the Wine session in $(TEST_PREFIX) is running" >&2; else \
+	echo "the processes of the Wine session in $(TEST_PREFIX):" >&2; \
+	ps -o pid,ppid,stat,etime,command -p "$$(echo $$pids | tr ' ' ',')" >&2; \
+	sampled=$$(mktemp "$${TMPDIR:-/tmp}/mtld3d-sample.XXXXXX") || exit 1; \
+	for p in $$pids; do \
+		echo "== sample of $$p" >&2; \
+		sample $$p 1 -mayDie -file "$$sampled" >/dev/null 2>&1 && cat "$$sampled" >&2 || echo "sample of $$p failed" >&2; \
+	done; \
+	rm -f "$$sampled"; \
+fi
 endef
 
 # Reads one value back through the running wineserver, so the answer is the
@@ -1678,7 +1762,7 @@ configure-test-prefix-session:
 	-$(WINE_SERVER) -p >/dev/null 2>&1
 	-$(WINE_LOADER) wineboot >/dev/null 2>&1
 
-test: test-unit test-e2e-native-d3d test-e2e-i686 test-e2e-arm64x test-e2e-arm64
+test: test-unit test-e2e-native-d3d test-e2e-i686 test-e2e-x86_64 test-e2e-arm64
 
 # Host-native unit tests, built for this machine's native arch. Needs no
 # install and no wine at all, which is why it is its own leg: the windows
@@ -1690,11 +1774,12 @@ test-unit:
 	cd windows && cargo +$(RUST_STABLE) nextest run -p mtld3d-core -p mtld3d-types --features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET)
 	cd unix && cargo +$(RUST_STABLE) nextest run
 
-# The e2e suite, one leg per build a game loads from WINE_SDK: the i686
-# binaries against the i686 build (`test-e2e-i686`), and the x86_64 binaries
-# against the ARM64X build (`test-e2e-arm64x`), whose ARM64EC half their x64
-# processes run. Each installs the build it exercises plus the arm64 `.so`
-# into WINE_SDK (or its ISOLATED=1 clone) and boots the one prefix both share:
+# The e2e suite, one leg per build a game loads from WINE_SDK, each named
+# after its test binaries: the i686 binaries against the i686 build
+# (`test-e2e-i686`), and the x86_64 binaries against the ARM64X build
+# (`test-e2e-x86_64`), whose ARM64EC half their x64 processes run. Each
+# installs the build it exercises plus the arm64 `.so` into WINE_SDK (or its
+# ISOLATED=1 clone) and boots the one prefix both share:
 # the two builds go into different directories of the one tree, so the legs
 # are independent jobs. `test-e2e-arm64` adds the aarch64 binaries as native
 # ARM64 processes against the ARM64X build's ARM64 half, in a tree and prefix
@@ -1729,15 +1814,18 @@ test-unit:
 # round), so a window torn down on one thread while another thread creates,
 # moves or destroys its own deadlocks the process. The report is still
 # right there, because the watchdog charges the hang and runs the rest one
-# at a time, but the suite takes ~130 s instead of ~10 s and JOBS=1 avoids
+# at a time, but the suite takes minutes instead of ~10 s and JOBS=1 avoids
 # it outright.
 #
 # TIMEOUT=<secs> is how long a process may go without reporting a result
 # before the runner kills it and charges the hang to the test that was
-# running (default 60); the same bound covers a process that has closed
-# stdout but will not exit. A process tree that keeps stderr open after the
-# process is gone gets a one-second grace, not the bound: nothing it says
-# after that is the test's.
+# running (default 120, as in CI); the same bound covers a process that has
+# closed stdout but will not exit. It stays above the harness's bound on one
+# workload child (`CHILD_BOUND` in windows/tests/src/harness.rs), so a hung
+# child is killed and reported by its test, with its log kept, before the
+# runner kills the whole process. A process tree that keeps stderr open
+# after the process is gone gets a one-second grace, not the bound: nothing
+# it says after that is the test's.
 #
 # A scaled run reports the whole suite instead of stopping at the first
 # failure, and FAIL_FAST=0 asks for that on any run. The point of `SCALE` is
@@ -1751,7 +1839,7 @@ test-unit:
 # whitespace-separated patterns: `msaa::` is one file, `stencil` every test
 # with the word. A filter that selects nothing passes.
 JOBS ?= 4
-TIMEOUT ?= 60
+TIMEOUT ?= 120
 E2E_FLAGS := --jobs $(JOBS) --timeout $(TIMEOUT) $(if $(filter 0,$(FAIL_FAST))$(SCALE),--no-fail-fast) $(if $(FILTER),--filter '$(FILTER)') $(if $(LOG_DIR),--log-dir '$(LOG_DIR)')
 
 # The test binaries of one PE arch, from cargo's own account of what it built:
@@ -1833,7 +1921,7 @@ test-e2e-i686: install-windows-i686 install-unix-arm64
 
 # A stage carries the x64 test binaries, so only a build here checks for the
 # target they are built for.
-test-e2e-arm64x: install-windows-arm64x install-unix-arm64
+test-e2e-x86_64: install-windows-arm64x install-unix-arm64
 	$(if $(STAGE),,$(call ARM64X_REQUIRE_TARGETS,$(PE_x64)))
 	$(MAKE) configure-test-prefix
 	$(call E2E_EXES_ASSIGN,$(E2E_EXES_x86_64)); cd $(E2E_RUNNER_DIR) && $(MTLD3D_TEST_ENV) \
@@ -1883,7 +1971,7 @@ endef
 # The native ARM64 leg: the aarch64 test binaries, native
 # ARM64 processes, against the ARM64 half of the ARM64X build, which the
 # arm64 Wine's compatdb gives them from arm64-11.19-2 on. It installs the
-# same build `test-e2e-arm64x` does, but in a tree of its own with a prefix
+# same build `test-e2e-x86_64` does, but in a tree of its own with a prefix
 # booted after that install, because a native ARM64 process loads a builtin
 # only behind a hybrid placeholder in the prefix's `system32`: a prefix made
 # before the install stamped hybrid ones keeps the AMD64 copies it took then,
@@ -1923,7 +2011,7 @@ test-e2e-native-d3d: $(if $(STAGE),,native-d3d)
 # crate dir.
 #
 # Two legs, like the e2e suite's in `make test`: `i686`, the i386 binary
-# against the i686 build, and `arm64x`, the x86_64 binary against the ARM64X
+# against the i686 build, and `x86_64`, the x86_64 binary against the ARM64X
 # build. One leg per runner process, so the two gates are independent jobs,
 # each recording under its leg's name as the `--arch` label. Every leg runs
 # the same four d3d9 subtests; the i686 leg runs `d3d8_test.exe`'s three
@@ -1940,7 +2028,7 @@ CONFORMANCE_RUN = $(CONFORMANCE_BIN) --wine $(WINE_LOADER) --wineserver $(WINE_S
 	--assets $(CURDIR)/unix/conformance $(call tests_version_arg,$(WINE_TESTS_VERSION)) \
 	--tests-release '$(WINE_RELEASE)'
 
-# $(1) = the leg (i686-arm64 or arm64x), $(2) = extra runner args. Checks
+# $(1) = the leg (i686 or x86_64), $(2) = extra runner args. Checks
 # the exe up front so a bundle that predates the published test binaries says
 # so, rather than failing four times inside the runner.
 # LOG=<filter> is the RUST_LOG the test processes run under (the runner's
@@ -1966,23 +2054,23 @@ wine-tests:
 		$(call wine_tests_complete,"$$clone") || { rm -rf "$$clone" "$$clone.new" && \
 		$(call clone_tree,'$(WINE_RELEASE_TREE)/lib/wine/tests',"$$clone.new") && mv "$$clone.new" "$$clone" ; })
 
-conformance: conformance-i686 conformance-arm64x
+conformance: conformance-i686 conformance-x86_64
 
 conformance-i686: install-windows-i686 install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,$(I686_LEG))
+	$(call conformance_leg,i686)
 
-conformance-arm64x: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,arm64x)
+conformance-x86_64: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
+	$(call conformance_leg,x86_64)
 
 # The same binary at `render.scale = 0.75`, the scaled leg CI runs for one
 # arch; both legs exist as local tools and both record in the baseline.
-conformance-scale: conformance-scale-i686 conformance-scale-arm64x
+conformance-scale: conformance-scale-i686 conformance-scale-x86_64
 
 conformance-scale-i686: install-windows-i686 install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,$(I686_LEG),--variant scale)
+	$(call conformance_leg,i686,--variant scale)
 
-conformance-scale-arm64x: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,arm64x,--variant scale)
+conformance-scale-x86_64: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
+	$(call conformance_leg,x86_64,--variant scale)
 
 # Re-record the baseline. All four legs write the same baseline.txt (each
 # replacing only its own entries), so they must run in sequence: hence
@@ -1990,43 +2078,47 @@ conformance-scale-arm64x: install-windows-arm64x install-unix-arm64 $(WINE_TESTS
 # interleave.
 conformance-baseline:
 	$(MAKE) conformance-baseline-i686
-	$(MAKE) conformance-baseline-arm64x
+	$(MAKE) conformance-baseline-x86_64
 	$(MAKE) conformance-baseline-scale-i686
-	$(MAKE) conformance-baseline-scale-arm64x
+	$(MAKE) conformance-baseline-scale-x86_64
 
 conformance-baseline-i686: install-windows-i686 install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,$(I686_LEG),--update-baseline)
+	$(call conformance_leg,i686,--update-baseline)
 
-conformance-baseline-arm64x: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,arm64x,--update-baseline)
+conformance-baseline-x86_64: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
+	$(call conformance_leg,x86_64,--update-baseline)
 
 conformance-baseline-scale-i686: install-windows-i686 install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,$(I686_LEG),--variant scale --update-baseline)
+	$(call conformance_leg,i686,--variant scale --update-baseline)
 
-conformance-baseline-scale-arm64x: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,arm64x,--variant scale --update-baseline)
+conformance-baseline-scale-x86_64: install-windows-arm64x install-unix-arm64 $(WINE_TESTS_FETCH)
+	$(call conformance_leg,x86_64,--variant scale --update-baseline)
 
 # Flap characterization: run ONE subtest REPEAT times and print a per-site flap
 # report (which sites fire deterministically vs flutter run-to-run), the
 # evidence for tagging a site `flaky` in CONFORMANCE.md, and the way to make a
 # subtest that dies one run in a few die in one sitting. Tune with ONLY (device|
-# visual|stateblock|d3d9ex), ARCH (the leg, i686 or arm64x), REPEAT
+# visual|stateblock|d3d9ex), ARCH (the leg, i686 or x86_64), REPEAT
 # (default 20), VARIANT (native|scale, the `scale` legs' render scale) and
 # LOG (see above).
 # With MTLD3D_CONFORMANCE_RAW_DIR set, every run keeps its own raw output,
 # `<leg>-<subtest>-<n>.log`, and its process's log file beside it. ARCH is
-# also the build `make bench` and `make bench-ab` measure (below).
+# also the leg `make bench` and `make bench-ab` measure (below).
+# LEG_BUILD_<leg> is the PE build a leg's test binary loads: the i686 binary
+# the i686 build, the x86_64 binary the ARM64X build.
 ONLY ?= device
 ARCH ?= i686
 REPEAT ?= 20
 VARIANT ?= native
+LEG_BUILD_i686   := i686
+LEG_BUILD_x86_64 := arm64x
 ifneq ($(filter conformance-isolate,$(MAKECMDGOALS)),)
-ifeq ($(filter i686 arm64x,$(ARCH)),)
-$(error ARCH=$(ARCH): `make conformance-isolate` runs a leg of its own, ARCH=i686 or ARCH=arm64x)
+ifeq ($(filter i686 x86_64,$(ARCH)),)
+$(error ARCH=$(ARCH): `make conformance-isolate` runs a leg of its own, ARCH=i686 or ARCH=x86_64)
 endif
 endif
-conformance-isolate: install-windows-$(ARCH) install-unix-arm64 $(WINE_TESTS_FETCH)
-	$(call conformance_leg,$(if $(filter i686,$(ARCH)),$(I686_LEG),$(ARCH)),--only $(ONLY) --repeat $(REPEAT) --variant $(VARIANT))
+conformance-isolate: install-windows-$(LEG_BUILD_$(ARCH)) install-unix-arm64 $(WINE_TESTS_FETCH)
+	$(call conformance_leg,$(ARCH),--only $(ONLY) --repeat $(REPEAT) --variant $(VARIANT))
 
 # The synthetic benchmarks (NOT part of `make test`), the `#[ignore]`d tests of
 # `windows/tests/tests/e2e/bench_*.rs` (`windows/tests/COVERAGE.md` has a row
@@ -2044,7 +2136,7 @@ conformance-isolate: install-windows-$(ARCH) install-unix-arm64 $(WINE_TESTS_FET
 # time in one process, through the runner's `--ignored`, against one build
 # installed into WINE_SDK the way `make test` installs it: ARCH=i686 (the
 # default, the arch the game ships) runs the i686 binary against the i686
-# build, ARCH=arm64x the x86_64 binary against the ARM64X build. They measure
+# build, ARCH=x86_64 the x86_64 binary against the ARM64X build. They measure
 # and never assert on a time, so a run is red only when a device call fails.
 #
 # The layer and the benchmark binary are built with the production profile,
@@ -2122,17 +2214,16 @@ define BENCH_SUITE_COPY
 bin='$(ISOLATED_ROOT)/bench-bin/$(PROFILE)/deps' && rm -rf '$(ISOLATED_ROOT)/bench-bin' && mkdir -p "$$bin" && cp -c "$$suite" "$$bin/" && \
 	suite="$$bin/$$(basename "$$suite")"
 endef
-# ARCH is the build `make bench` and `make bench-ab` measure, and
-# BENCH_EXE_ARCH the arch of the benchmark binary that loads it: x86_64 for
-# the ARM64X build.
+# ARCH is the leg `make bench` and `make bench-ab` measure, named after the
+# arch of its benchmark binary, and LEG_BUILD_$(ARCH) the build that binary
+# loads: the ARM64X build for x86_64.
 ifneq ($(filter bench bench-ab,$(MAKECMDGOALS)),)
-ifeq ($(filter i686 arm64x,$(ARCH)),)
-$(error ARCH=$(ARCH): a benchmark measures the i686 build (ARCH=i686) or the ARM64X build (ARCH=arm64x))
+ifeq ($(filter i686 x86_64,$(ARCH)),)
+$(error ARCH=$(ARCH): a benchmark runs the i686 binary against the i686 build (ARCH=i686) or the x86_64 binary against the ARM64X build (ARCH=x86_64))
 endif
 endif
-BENCH_EXE_ARCH := $(if $(filter arm64x,$(ARCH)),x86_64,$(ARCH))
-BENCH_TARGET := $(if $(filter x86_64,$(BENCH_EXE_ARCH)),$(PE_x64),$(PE_i386))
-BENCH_EXES = $(if $(STAGE),$(STAGE)/tests/$(BENCH_EXE_ARCH)/*.exe,$(call E2E_EXES,$(BENCH_TARGET),--profile $(PROFILE)))
+BENCH_TARGET := $(if $(filter x86_64,$(ARCH)),$(PE_x64),$(PE_i386))
+BENCH_EXES = $(if $(STAGE),$(STAGE)/tests/$(ARCH)/*.exe,$(call E2E_EXES,$(BENCH_TARGET),--profile $(PROFILE)))
 BENCH_CONF := shaderCache.enable=false;color.hdr.enable=false
 MTLD3D_CONF_BENCH := $(BENCH_CONF);log.dir=Z:$(BENCH_DIR)$(if $(BENCH_CONFIG),;$(BENCH_CONFIG))
 # Builds the benchmark binaries and names the one that carries the benchmarks,
@@ -2142,7 +2233,7 @@ $(call E2E_EXES_ASSIGN,$(BENCH_EXES)); suite=; \
 	for exe in $$exes; do case $$exe in */e2e-*.exe|*/e2e.exe) suite=$$exe;; esac; done; \
 	[ -n "$$suite" ] || { echo "no e2e test binary among: $$exes" >&2; exit 2; }
 endef
-bench: install-windows-$(ARCH) install-unix-arm64
+bench: install-windows-$(LEG_BUILD_$(ARCH)) install-unix-arm64
 	$(MAKE) configure-test-prefix
 	mkdir -p '$(BENCH_DIR)' && rm -f '$(BENCH_DIR)'/bench-*.txt '$(BENCH_DIR)'/bench-*.metrics
 	$(call bench_stage_corpus,$(BENCH_DIR))
@@ -2178,7 +2269,7 @@ bench: install-windows-$(ARCH) install-unix-arm64
 # compares them against the commit they sit on.
 #
 # ARCH picks the build both legs measure, as for `make bench`: i686 (the
-# default) or arm64x. Both legs build PROD=1 PERF=1: BASE in a detached
+# default) or x86_64. Both legs build PROD=1 PERF=1: BASE in a detached
 # worktree under the main checkout's `.codex/worktrees`, kept for the next run
 # and removed by `make clean-bench-ab`, and this checkout where it is. Both
 # then run in one tree, the `.wine-isolated` of this checkout, with one
@@ -2264,6 +2355,8 @@ BENCH_FILTERS = $(if $(filter full,$(BENCH_SET)),,--bench '$(BENCH_FILTER_WORDS)
 BENCH_HOST_WANTED = $(strip $(filter wow full,$(BENCH_SET))$(foreach w,$(BENCH_SET),$(findstring $(w),host::emit_corpus)))
 BENCH_CHECKOUT = $(patsubst %/,%,$(dir $(shell git rev-parse --path-format=absolute --git-common-dir)))
 BENCH_AB_ROOT = $(abspath $(or $(LOG_DIR),$(BENCH_CHECKOUT)/.codex/evidence/bench-ab))
+# Where `make clock-measure` and `make clock-measure-ab` put their runs (below).
+CLOCK_ROOT = $(abspath $(or $(LOG_DIR),$(BENCH_CHECKOUT)/.codex/evidence/clock-measure))
 BENCH_CONF_AB := $(BENCH_CONF)$(if $(BENCH_CONFIG),;$(BENCH_CONFIG))
 # The variables each leg's build sub-make is given. A BASE whose Makefile
 # predates WINE_SDK as the one Wine builds against the Wine its own variables
@@ -2285,10 +2378,10 @@ BENCH_SUBMAKE = $(MAKE)
 # What each leg's sub-make builds: the i686 build, which LEG_INSTALL always
 # installs, the ARM64X build when ARCH names it, the `mtld3d.so` WINE_SDK
 # loads, and its host emitter benchmark when BASE has one.
-BENCH_LEG_BUILD = windows-i686 $(if $(filter arm64x,$(ARCH)),windows-arm64x) unix-arm64 $(if $(BENCH_HOST_RUN),bench-host-build)
+BENCH_LEG_BUILD = windows-i686 $(if $(filter x86_64,$(ARCH)),windows-arm64x) unix-arm64 $(if $(BENCH_HOST_RUN),bench-host-build)
 # Says, in a recipe's shell, that the step $(2) failed when the status $(1) is
 # not zero, and shows the end of its log $(3) in the run's directory.
-bench_leg_failed = [ $(1) -eq 0 ] || { echo "make bench-ab: the $(2) failed; the end of $(BENCH_AB_OUT)/$(3):" >&2; tail -n 40 '$(BENCH_AB_OUT)/$(3)' >&2; }
+bench_leg_failed = [ $(1) -eq 0 ] || { echo "make $(AB_GOAL): the $(2) failed; the end of $(BENCH_AB_OUT)/$(3):" >&2; tail -n 40 '$(BENCH_AB_OUT)/$(3)' >&2; }
 # The layer directory of the leg $(1), `base` or `cand`, in the one tree.
 bench_layers = $(ISOLATED_ROOT)/layers/$(1)
 # $(1) = a Wine root. Takes the layer out of its mtld3d trees and leaves the
@@ -2313,7 +2406,7 @@ define BENCH_LAYER_DIR
 mkdir -p '$(1)/i386-windows' '$(1)/$(UNIX_WINEDIR_arm64)' || exit ; \
 cp -c $(foreach f,d3d9.dll d3d9.pdb mtld3d.dll mtld3d.pdb,'$(2)/windows/target/$(PE_i386)/production/$(f)') '$(1)/i386-windows/' || exit ; \
 $(WINEBUILD) --builtin '$(1)/i386-windows/d3d9.dll' || exit ; \
-$(if $(filter arm64x,$(ARCH)),mkdir -p '$(1)/aarch64-windows' || exit ; \
+$(if $(filter x86_64,$(ARCH)),mkdir -p '$(1)/aarch64-windows' || exit ; \
 	cp -c $(foreach f,d3d9.dll d3d9.pdb mtld3d.dll mtld3d.pdb,'$(2)/windows/target/arm64x/production/$(f)') '$(1)/aarch64-windows/' || exit ; \
 	$(WINEBUILD) --builtin '$(1)/aarch64-windows/d3d9.dll' || exit ;) \
 cp -c '$(2)/unix/target/$(UNIX_TARGET_arm64)/production/mtld3d.so' '$(1)/$(UNIX_WINEDIR_arm64)/' || exit ; \
@@ -2325,7 +2418,7 @@ endef
 # is booted and configured as every leg's is; then the layer is taken out of
 # the clone's mtld3d tree again, and each leg's build is laid out in its
 # layer directory.
-BENCH_TREE_SETUP = $(call LEG_TREE_SETUP,$(ISOLATED_ROOT),$(call LEG_INSTALL,$(ISOLATED_ROOT)/sdk,$(CURDIR)/windows/target/$(PE_i386)/production,$(if $(filter arm64x,$(ARCH)),$(CURDIR)/windows/target/arm64x/production),$(CURDIR)/unix/target/$(UNIX_TARGET_arm64)/production)) ; $(call BENCH_TREE_STRIP,$(ISOLATED_ROOT)/sdk) ; $(call BENCH_LAYER_DIR,$(call bench_layers,base),$(BENCH_BASE_DIR)) ; $(call BENCH_LAYER_DIR,$(call bench_layers,cand),$(CURDIR))
+BENCH_TREE_SETUP = $(call LEG_TREE_SETUP,$(ISOLATED_ROOT),$(call LEG_INSTALL,$(ISOLATED_ROOT)/sdk,$(CURDIR)/windows/target/$(PE_i386)/production,$(if $(filter x86_64,$(ARCH)),$(CURDIR)/windows/target/arm64x/production),$(CURDIR)/unix/target/$(UNIX_TARGET_arm64)/production)) ; $(call BENCH_TREE_STRIP,$(ISOLATED_ROOT)/sdk) ; $(call BENCH_LAYER_DIR,$(call bench_layers,base),$(BENCH_BASE_DIR)) ; $(call BENCH_LAYER_DIR,$(call bench_layers,cand),$(CURDIR))
 # The runner's `bench-ab` command both runs of `make bench-ab` share, the
 # first and its confirmation run, run from E2E_RUNNER_DIR; each adds its own
 # `--out`, and the confirmation run `--confirm`, then `--` and the binary.
@@ -2350,13 +2443,16 @@ define BENCH_STOP_SERVERS
 stop_servers() { [ -x '$(ISOLATED_ROOT)/sdk/bin/wineserver' ] && \
 	WINEPREFIX='$(ISOLATED_ROOT)/prefix' '$(ISOLATED_ROOT)/sdk/bin/wineserver' -k >/dev/null 2>&1 ; true ; }
 endef
-ifneq ($(filter bench-ab,$(MAKECMDGOALS)),)
+# `make bench-ab` and `make clock-measure-ab` take BASE, its worktree, both
+# stamps and the run's directory from here; AB_GOAL names the one that runs.
+ifneq ($(filter bench-ab clock-measure-ab,$(MAKECMDGOALS)),)
+AB_GOAL := $(firstword $(filter bench-ab clock-measure-ab,$(MAKECMDGOALS)))
 ifeq ($(strip $(BENCH_SET)),)
 $(error BENCH_SET is wow, full or a list of test-name filters, not empty)
 endif
 BENCH_BASE_SHA := $(shell git rev-parse --verify --quiet '$(BASE)^{commit}')
 ifeq ($(BENCH_BASE_SHA),)
-$(error `make bench-ab` needs BASE=<ref>, the commit to compare this checkout against$(if $(BASE),; $(BASE) names none))
+$(error `make $(AB_GOAL)` needs BASE=<ref>, the commit to compare this checkout against$(if $(BASE),; $(BASE) names none))
 endif
 BENCH_BASE_SHORT := $(shell git rev-parse --short=12 $(BENCH_BASE_SHA))
 # Whether the checkout differs from its commit. Untracked files do not count,
@@ -2375,17 +2471,17 @@ BENCH_BASE_ISO := $(BENCH_BASE_DIR)/.wine-isolated
 # carries its commit's stamp.
 BENCH_BASE_STAMP := $(shell git describe --tags --always $(BENCH_BASE_SHA))
 BENCH_CAND_STAMP := $(shell git describe --tags --always)
-BENCH_AB_OUT := $(BENCH_AB_ROOT)/$(BENCH_BASE_SHORT)-vs-$(BENCH_CAND_SHORT)-$(shell date +%Y%m%d-%H%M%S)
+BENCH_AB_OUT := $(if $(filter clock-measure-ab,$(AB_GOAL)),$(CLOCK_ROOT),$(BENCH_AB_ROOT))/$(BENCH_BASE_SHORT)-vs-$(BENCH_CAND_SHORT)-$(shell date +%Y%m%d-%H%M%S)
 # Whether BASE carries the host emitter benchmark, read from its Makefile in
 # git, since its worktree may not exist yet.
 BENCH_HOST_AB := $(shell git show $(BENCH_BASE_SHA):Makefile 2>/dev/null | grep -q '^bench-host-build:' && echo 1)
 # Whether BASE reads WINE_SDK as its one Wine and refuses the older variables.
 BENCH_BASE_ONE_WINE := $(shell git show $(BENCH_BASE_SHA):Makefile 2>/dev/null | grep -q '^OLD_WINE_VARIABLES :=' && echo 1)
-# The ARM64X leg builds BASE's own `windows-arm64x`, which a BASE from before
+# The x86_64 leg builds BASE's own `windows-arm64x`, which a BASE from before
 # the leg existed does not have.
-ifeq ($(ARCH),arm64x)
+ifeq ($(ARCH),x86_64)
 ifeq ($(shell git show $(BENCH_BASE_SHA):Makefile 2>/dev/null | grep -q '^windows-arm64x:' && echo 1),)
-$(error ARCH=arm64x make bench-ab: BASE $(BENCH_BASE_SHORT) has no windows-arm64x target, so it has no ARM64X build to compare against)
+$(error ARCH=x86_64 make bench-ab: BASE $(BENCH_BASE_SHORT) has no windows-arm64x target, so it has no ARM64X build to compare against)
 endif
 endif
 # Whether this run runs it: BASE carries it and BENCH_SET asks for it.
@@ -2436,6 +2532,123 @@ bench-compare:
 	cd $(E2E_RUNNER_DIR) && $(E2E_RUNNER) bench-compare '$(abspath $(AB_DIR))' \
 		$(if $(ACCEPT),--accept '$(ACCEPT)') --report '$(abspath $(AB_DIR))/report-compare-$(shell date +%Y%m%d-%H%M%S).txt'
 
+# `make clock-measure` measures the opt-in present clock (`present.clock`) on
+# screen: tick-to-screen latency, drops, empty refreshes and off-pattern
+# intervals per case (docs/BUILDING.md, Present clock, says how to read them).
+# CLOCK_CASES names the cases of the probe
+# `windows/tests/examples/clock_measure.rs`, each run once per round in a
+# Wine process of its own that takes the case by its exact name, and
+# CLOCK_ROUNDS (default 1) is how many rounds run. The probe is an example of
+# the test crate, so neither `make test` nor CI builds or runs it.
+# `scripts/clock-measure.py` runs it under `caffeinate -d`, waits for an
+# idle machine before each run, keeps the Wine window frontmost, fails a run
+# that lost the window, crashed, loaded another build or holds more than one
+# case's output, stops the batch at a crash, and reads the numbers from the
+# layer's `mtld3d::unix::present` trace. The configuration is the benchmarks'
+# (BENCH_CONF) without the Main Thread Checker, then BENCH_CONFIG as for
+# `make bench`. Each run's files, and `report.md` with the table, go under
+# LOG_DIR (default `.codex/evidence/clock-measure` in the main checkout). It
+# installs a PROD=1 build into WINE_SDK the way `make test` installs one and
+# ends the prefix's Wine session after each run, so it runs only with
+# ISOLATED=1. Exit 1 when a run failed or was not measured.
+#
+# `make clock-measure-ab BASE=<ref>` runs the same cases against BASE and this
+# checkout, both built PROD=1 without the perf summary, in the one Wine tree
+# `make bench-ab` sets up (BENCH_TREE_SETUP) and in its base worktree. The
+# leg that goes first alternates from case to case (ABBA). It sets up its own
+# tree and refuses ISOLATED=1, and a BASE whose presenter traces no clock
+# ticks. The two legs must load two `mtld3d.so` images, except in an A/A run
+# (BENCH_SAME_IMAGE).
+#
+# The A/B loop, the stamp check and the idle wait repeat what the runner's
+# `bench-ab` does (`unix/e2e/src/bench/ab.rs` and `bench/machine.rs`); that
+# runner is built around test binaries, their metrics files and ratio
+# verdicts, none of which a run of the probe has.
+#
+# `make clock-measure-report CLOCK_DIR=<dir>` prints the table of a run's
+# directory again and rewrites its `report.md` and each run's `summary.txt`.
+#
+# The screen, the display's rate and the window's focus are part of what
+# they measure: nothing else may run meanwhile, and the display stays awake.
+CLOCK_CASES ?= full_50hz full_59_94hz full_60hz full_119_98hz full_120hz full_144hz full_240hz long_120hz
+CLOCK_ROUNDS ?= 1
+CLOCK_CONF := $(BENCH_CONF);debug.mainThreadChecker=false$(if $(BENCH_CONFIG),;$(BENCH_CONFIG))
+CLOCK_LOG_FILTER := warn,mtld3d::unix=info,mtld3d::unix::present=trace
+CLOCK_SCRIPT := python3 -I '$(CURDIR)/scripts/clock-measure.py'
+# The variables each leg's build sub-make is given, as BENCH_LEG_MAKE.
+CLOCK_LEG_MAKE = PROD=1 PERF=0 WINE_SDK='$(WINE_SDK)'
+CLOCK_BASE_MAKE = $(CLOCK_LEG_MAKE)$(if $(BENCH_BASE_ONE_WINE),, $(BENCH_OLD_LAYOUT))
+CLOCK_EXAMPLE_BUILD = cargo +$(RUST_STABLE) build -p mtld3d-tests --target $(PE_i386) --example clock_measure
+# $(1) = a run's directory. Copies the probe into its `bin`, which holds
+# nothing else, for the reason BENCH_SUITE_COPY gives.
+clock_bin_copy = rm -rf '$(1)/bin' && mkdir -p '$(1)/bin' && \
+	cp -c '$(CURDIR)/windows/target/$(PE_i386)/debug/examples/clock_measure.exe' '$(1)/bin/'
+# $(1) = a run's directory. The driver's `run` command; each target adds its
+# Wine, prefix and legs.
+clock_run = $(CLOCK_SCRIPT) run --out '$(1)' --exe '$(1)/bin/clock_measure.exe' --cases '$(CLOCK_CASES)' \
+	--rounds $(CLOCK_ROUNDS) --config '$(CLOCK_CONF)' --log-filter '$(CLOCK_LOG_FILTER)'
+ifneq ($(filter clock-measure clock-measure-ab,$(MAKECMDGOALS)),)
+ifneq ($(ARCH),i686)
+$(error ARCH=$(ARCH): the present clock probe is the i686 program against the i686 build; run it without ARCH)
+endif
+endif
+# The driver ends each run's Wine session with `wineserver -k`, which in a
+# shared prefix would also end the Wine processes a game or another
+# checkout runs there.
+ifneq ($(filter clock-measure,$(MAKECMDGOALS)),)
+ifneq ($(ISOLATED),1)
+$(error `make clock-measure` ends every Wine process of its prefix after each run; run it with ISOLATED=1)
+endif
+CLOCK_STAMP := $(shell git describe --tags --always)
+CLOCK_OUT := $(CLOCK_ROOT)/$(shell git rev-parse --short=12 HEAD)$(if $(shell git status --porcelain --untracked-files=no),-dirty)-$(shell date +%Y%m%d-%H%M%S)
+endif
+# A BASE whose presenter traces no clock ticks has nothing for the driver to read.
+ifneq ($(filter clock-measure-ab,$(MAKECMDGOALS)),)
+ifeq ($(shell git show $(BENCH_BASE_SHA):unix/unix/src/metal/presenter/clock.rs 2>/dev/null | grep -q 'tick_us=' && echo 1),)
+$(error `make clock-measure-ab`: BASE $(BENCH_BASE_SHORT) traces no `clock: seq= tick_us=` lines, so it has no present clock to measure)
+endif
+endif
+clock-measure: install-windows-i686 install-unix-arm64
+	$(MAKE) configure-test-prefix
+	cd windows && $(CLOCK_EXAMPLE_BUILD)
+	mkdir -p '$(CLOCK_OUT)' && $(call clock_bin_copy,$(CLOCK_OUT))
+	$(call clock_run,$(CLOCK_OUT)) --wine '$(WINE_LOADER)' --prefix '$(TEST_PREFIX)' --leg this '$(CLOCK_STAMP)'
+
+clock-measure-ab:
+	git -C '$(BENCH_CHECKOUT)' check-ignore -q '$(BENCH_BASE_DIR)' || \
+		{ echo "make clock-measure-ab: $(BENCH_CHECKOUT)/.codex is not ignored; add .codex/ to .git/info/exclude" >&2; exit 2; }
+	[ -d '$(BENCH_BASE_DIR)' ] || git worktree add --detach '$(BENCH_BASE_DIR)' $(BENCH_BASE_SHA)
+	test "$$(git -C '$(BENCH_BASE_DIR)' rev-parse HEAD)" = $(BENCH_BASE_SHA) || \
+		{ echo "make clock-measure-ab: $(BENCH_BASE_DIR) is not at $(BENCH_BASE_SHA); make clean-bench-ab removes it" >&2; exit 2; }
+	$(call clean_isolated_at,$(BENCH_BASE_ISO))
+	$(call clean_isolated_at,$(ISOLATED_ROOT))
+	mkdir -p '$(BENCH_AB_OUT)'
+	env $(foreach v,$(PE_CC_EXPORTS),-u $(v)) $(BENCH_SUBMAKE) -C '$(BENCH_BASE_DIR)' $(CLOCK_BASE_MAKE) windows-i686 unix-arm64 >'$(BENCH_AB_OUT)/build-base.log' 2>&1 & base=$$!; \
+		$(BENCH_SUBMAKE) $(CLOCK_LEG_MAKE) windows-i686 unix-arm64; cand=$$?; \
+		wait $$base; base=$$?; \
+		$(call bench_leg_failed,$$base,base leg's build,build-base.log); \
+		[ $$base -eq 0 ] && [ $$cand -eq 0 ] || exit 2; \
+		echo "make clock-measure-ab: base leg built; its output is in $(BENCH_AB_OUT)/build-base.log"
+	( $(BENCH_TREE_SETUP) ) > '$(BENCH_AB_OUT)/configure.log' 2>&1 & tree=$$!; \
+		( cd windows && $(CLOCK_EXAMPLE_BUILD) ); built=$$?; \
+		wait $$tree; tree=$$?; \
+		$(call bench_leg_failed,$$tree,Wine tree's setup,configure.log); \
+		[ $$tree -eq 0 ] && [ $$built -eq 0 ] || { $(BENCH_STOP_SERVERS); stop_servers; exit 2; }
+	$(call clock_bin_copy,$(BENCH_AB_OUT))
+	$(BENCH_STOP_SERVERS); trap stop_servers EXIT; \
+		$(call clock_run,$(BENCH_AB_OUT)) --wine '$(ISOLATED_ROOT)/sdk/bin/wine' --prefix '$(ISOLATED_ROOT)/prefix' \
+		--leg base '$(BENCH_BASE_STAMP)' '$(call bench_layers,base)' \
+		--leg cand '$(BENCH_CAND_STAMP)' '$(call bench_layers,cand)' $(BENCH_SAME_IMAGE)
+
+clock-measure-report:
+	test -n '$(CLOCK_DIR)' || { echo "make clock-measure-report needs CLOCK_DIR=<a directory make clock-measure wrote>" >&2; exit 2; }
+	$(CLOCK_SCRIPT) report '$(abspath $(CLOCK_DIR))'
+
+# The driver's own tests, against a stand-in Wine and stand-in macOS tools:
+# the ABBA order, the checks that fail a run, and the analyzer's numbers.
+test-clock-measure:
+	python3 -I scripts/test-clock-measure.py
+
 # `make bench-shape GAME_LOG=<layer log> BENCH_METRICS=<bench-<name>.metrics>`
 # calibrates a benchmark's scene against a game: it reads the last complete
 # frame the game dumped with Ctrl+Shift+P into passes and prints them beside the
@@ -2482,15 +2695,41 @@ clean-bench-ab:
 BENCH_HOST_DIR := $(BENCH_DIR)/host
 # The benchmark `bench-host-build` builds in the checkout $(1).
 BENCH_HOST_EXE = $(1)/windows/target/$(UNIX_NATIVE_TARGET)/$(PROFILE)/examples/emit_corpus
+BENCH_HOST_BUILD = cd windows && cargo +$(RUST_STABLE) build --profile $(PROFILE) -p mtld3d-core \
+	--features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET) --example emit_corpus
 bench-host-build:
-	cd windows && cargo +$(RUST_STABLE) build --profile $(PROFILE) -p mtld3d-core \
-		--features mtld3d-core/disk-cache --target $(UNIX_NATIVE_TARGET) --example emit_corpus
+	$(BENCH_HOST_BUILD)
 
 bench-host: bench-host-build
 	mkdir -p '$(BENCH_HOST_DIR)' && rm -f '$(BENCH_HOST_DIR)'/bench-host_emit_*.metrics
 	$(call bench_stage_corpus,$(BENCH_HOST_DIR))
 	'$(call BENCH_HOST_EXE,$(CURDIR))' --metrics '$(abspath $(BENCH_HOST_DIR))' \
 		$(foreach f,$(BENCH_CORPUS),'$(call bench_corpus_copy,$(BENCH_HOST_DIR),$(f))')
+
+# The shader cache inventory (no benchmark, no Wine): `make cache-inventory
+# CACHE='<path> <path>'` builds the host emitter as `bench-host-build` does,
+# in the default profile, and runs it with `--inventory`, which times nothing
+# and writes no file. Per cache it prints how many stored shader records hold
+# the same MSL body under different keys, how many pipeline recipes are left
+# once recipes name their shaders by body, how many distinct pipeline keys
+# they build, also under a few candidate recipe rules, and which
+# specialization inputs differ between records of one program that share a
+# body (`windows/core/examples/emit_corpus/inventory.rs` says what each row
+# counts). Each CACHE entry is a `mtld3d_shaders.bin`, or a directory: its own
+# `mtld3d_shaders.bin` or, without one, the one in each directory directly
+# under it. CACHE is split at spaces: to read a cache whose path has a space,
+# copy it into a directory whose path has none, one
+# `<name>/mtld3d_shaders.bin` apiece, and name that directory. A cache whose
+# header this build cannot read gets one line with the versions it found. A
+# passing run prints the report and nothing else.
+ifneq ($(filter cache-inventory,$(MAKECMDGOALS)),)
+ifeq ($(strip $(CACHE)),)
+$(error cache-inventory: CACHE names no cache; run make cache-inventory CACHE='<cache or directory> ...')
+endif
+endif
+cache-inventory:
+	@$(BENCH_HOST_BUILD) --quiet
+	@'$(call BENCH_HOST_EXE,$(CURDIR))' --inventory $(foreach f,$(CACHE),'$(abspath $(f))')
 
 fmt:
 	cd windows && cargo +$(RUST_NIGHTLY) fmt
@@ -2526,7 +2765,7 @@ clippy-pe-i686:
 # never takes, in the windows workspace and in `unix/shared` (its ARM64EC
 # clock), the way `clippy-pe-i686` reaches the latter, and the e2e tests as
 # the two legs of the ARM64X build run them: the aarch64 binaries of the
-# native ARM64 leg and the x86_64 ones of the arm64x legs.
+# native ARM64 leg and the x86_64 ones of the x86_64 legs.
 clippy-pe-arm64x:
 	$(WINE_SDK_REQUIRE)
 	$(call ARM64X_REQUIRE_TARGETS,$(PE_x64))
@@ -2598,7 +2837,7 @@ NATIVE_D3D_DYLIB_REL = windows/target/native/$(UNIX_NATIVE_TARGET)/$(PROFILE)/li
 NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
 # The symbols `libd3d9.dylib` exports, and the only ones it may: the link
 # exports these and NATIVE_EXPORT_GATE fails a dylib that exports another.
-NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source _mtld3d_set_frame_pacer
+NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source
 # Writes the `.dSYM` of a staged or bundled dylib; a variable so the
 # Makefile's own tests can stage a file that is no Mach-O image.
 DSYMUTIL := dsymutil
@@ -2783,6 +3022,7 @@ check:
 	$(MAKE) audit
 	$(MAKE) test-isolation
 	$(MAKE) test-e2e-discovery
+	$(MAKE) test-clock-measure
 	$(MAKE) test-unit-perf
 	$(MAKE) doc
 

@@ -155,16 +155,17 @@ divergences from D3D9 it keeps on purpose. The tested games are in
   to the same pace itself, so such a window presents no faster than a shown
   one. So it does for a window that reads visible while the display shows
   none of its last paced presents, until it shows one. A device has one
-  presenter thread, so while it holds a clocked window's frame to its tick,
-  or a hidden window's paced frame to its pace, a present into another
-  window of the same device (an additional swap chain) waits behind it and
-  goes no faster than that window's rate. It has one show thread too, so
-  while one clocked window's `nextDrawable` waits out its 1 s timeout, the
-  frames of the device's other clocked windows wait behind it. A device
-  with one window is unaffected
-  ([#1397](https://github.com/athei/mtld3d/issues/1397)). A window's clock
-  schedule is the window's, not a device's, so two devices presenting into
-  one clocked window take alternate ticks, each at half the rate.
+  presenter thread and one show thread, so once a device presents into more
+  than one window, a frame held to a clocked window's tick or to a hidden
+  window's pace, or a clocked window's `nextDrawable` waiting out its 1 s
+  timeout, would hold back the presents into its other windows. That delay
+  is latent: a device has one layer, so every present goes into the device
+  window (Additional swap chains under *Not implemented yet*). It becomes
+  reachable with [#1198](https://github.com/athei/mtld3d/issues/1198), and
+  [#1397](https://github.com/athei/mtld3d/issues/1397) tracks it. A
+  window's clock schedule is the window's, not a device's, so two devices
+  presenting into one clocked window take alternate ticks, each at half the
+  rate.
 - `D3DCREATE_MULTITHREADED`: a device created with it, and every object it
   creates, may be called from any thread; each entry point holds a reentrant
   per-device lock, and a device created without the flag pays nothing.
@@ -401,9 +402,9 @@ does less than the build Wine loads:
 - No shared texture is opened or created: a slot holding null creates the
   resource unshared and leaves the slot null.
 - The capture hotkey is not read, which is logged once.
-- Only the `csgo` and `left4dead` app profiles can match, on the executable
-  name and the Steam app id: the others need a field of the PE version
-  resource, which a host has none of.
+- App profiles match only by a Steam app id: a host has no PE version
+  resource and no PE header, so only the `csgo`, `left4dead` and `postal2`
+  profiles can match, `postal2` by its Steam identity alone.
 - No adapter monitor, and a zero adapter LUID.
 - Four exported symbols, the three factories (`Direct3DCreate9`,
   `Direct3DCreate9Ex`, `Direct3DCreate8`) and
@@ -499,8 +500,18 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   a load of the depth surface every frame on a tile-based GPU. A game that
   tests against an earlier frame's depth or stencil without clearing reads
   undefined values. No knob.
-- A partial `Lock` of a dynamic vertex or index buffer without
-  `D3DLOCK_DISCARD` returns a pointer a queued draw may still read. No knob.
+- A partial `Lock` of a dynamic vertex buffer without
+  `D3DLOCK_DISCARD` returns a pointer a queued draw may still read. Index
+  buffers are not part of this divergence and keep D3D9's behaviour: such a
+  lock over the bytes queued draws read gets a fresh backing with every
+  byte copied, or waits for those draws while another lock is open, and a
+  NOOVERWRITE lock gets the same test against the draws queued before the
+  last lock without that flag. For both buffer kinds, a DISCARD or plain
+  whole-buffer lock taken while another lock is open, and while a queued
+  draw still reads the buffer, gets a fresh backing: the earlier lock's
+  pointer keeps addressing the old backing, which stays allocated until the
+  last `Unlock`, and what the game writes through it reaches no later draw.
+  No knob.
 - A `D3DLOCK_DISCARD` lock of a DEFAULT-pool texture level, cube face or
   offscreen plain surface whose pages an upload still reads hands out fresh
   pages that hold a released resource's bytes, and the whole level uploads,

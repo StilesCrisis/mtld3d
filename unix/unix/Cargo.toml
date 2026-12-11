@@ -10,6 +10,11 @@ authors.workspace = true
 [lib]
 crate-type = ["rlib"]
 
+[features]
+# The frame pacing of the show thread (`presenter/clock/presentation_pacer`).
+default = ["presentation-pacer"]
+presentation-pacer = []
+
 [dependencies]
 mtld3d-core = { path = "../../windows/core", features = ["disk-cache"] }
 mtld3d-types = { path = "../../windows/types" }

@@ -216,10 +216,21 @@ the hosted runners, a texture opened over a shared texture's Mach port can
 come back over other, zeroed storage while another process opens and
 releases shared textures.
 
+Each workspace's `.config/nextest.toml` also sets a per-test limit, so a
+plain `cargo nextest run` gets it as well as `make test-unit`. A test still
+running after 60 s prints a `SLOW` line. At 180 s nextest prints
+`TERMINATING` and sends SIGTERM to the test's process group, then SIGKILL
+after the default 10 s grace period if it is still running, so a test that
+ignores SIGTERM ends at about 190 s. It then prints `TIMEOUT` with the test's
+name and counts it as failed. The run starts no new tests, lets the running
+ones finish and fails, so a test that never returns ends the leg within
+minutes instead of at the CI job's time limit. The slowest unit test takes a
+few seconds on a hosted runner.
+
 `make test` runs the end-to-end suite four times: once against the native
 build, without Wine (`test-e2e-native-d3d`, below), and three times under
-`WINE_SDK`. `test-e2e-i686`
-runs the 32-bit suite against the i686 build, and `test-e2e-arm64x` the x64
+`WINE_SDK`, each leg named after its test binaries. `test-e2e-i686`
+runs the 32-bit suite against the i686 build, and `test-e2e-x86_64` the x64
 suite against the ARM64X build, whose ARM64EC half its processes run. Both
 install into the one tree and share one prefix, since the two builds go into
 different directories. The third leg, `test-e2e-arm64`, runs the suite built
@@ -315,7 +326,7 @@ dylib alone, in the profile `stage-build` builds the PE DLLs in.
 `make conformance` runs Wine's own d3d9 test suite against the installed
 builds and compares the failures per site against a baseline: the i386
 `d3d9_test.exe` against the i686 build (`conformance-i686`) and the x86_64
-one against the ARM64X build (`conformance-arm64x`). Both legs run one build
+one against the ARM64X build (`conformance-x86_64`). Both legs run one build
 of those tests, the one the Mach9 release `WINE_RELEASE` pins publishes in
 its `lib/wine/tests`: the baseline names each failing site by its
 `file:line`, which moves between Wine versions. `WINE_TESTS` names that
@@ -323,7 +334,7 @@ directory. Its `{i386,x86_64}-windows/d3d9_test.exe` are the two binaries.
 The unscaled i686 leg also runs `i386-windows/d3d8_test.exe`'s `device`,
 `visual` and `stateblock` subtests against `d3d8.dll` (the runner's
 `--exe8`), whose sites the baseline names under `d3d8/`; `d3d8.dll` is built
-for i686 alone, so the ARM64X legs run none, and it draws through the D3D9
+for i686 alone, so the x86_64 legs run none, and it draws through the D3D9
 device, whose scaled leg already covers the scaled coordinate space, so the
 scaled legs run none either. The runner runs those subtests with Wine's
 `+loaddll` trace and refuses one whose process loaded no `mtld3d.dll` beside
@@ -407,7 +418,8 @@ naming it when it is unset or points at the wrong thing.
   and `bundle-native-d3d`, and `fmt`, `fmt-check`, `audit`, `version-check`,
   `clean`, `clean-isolated`, `clean-isolated-orphans`, `clean-bench-ab`,
   `upgrade`, `upgrade-incompat`, `setup` and its `setup-*` pieces, `fetch`,
-  `test-isolation` and `test-e2e-discovery`. A make naming only those runs
+  `test-isolation`, `test-e2e-discovery`, `test-clock-measure` and
+  `clock-measure-report`. A make naming only those runs
   with it unset and fetches nothing; a make naming any other goal, or none,
   takes the fetched tree when it is unset, and under CI stops
   ([Prerequisites](#prerequisites)). The PE builds, lints and docs take
@@ -463,11 +475,77 @@ visible probes `windows/tests/COVERAGE.md` describes, builds with
 benchmarks against both in one Wine tree and prefix, each leg loading its
 own build, in alternating rounds, after one unmeasured round
 of both that the comparison leaves out, which is how a change is checked
-for a slowdown. Both measure the i686 build by default and the
-ARM64X build with `ARCH=arm64x`. Both build the production profile, and
-`bench-ab` adds the perf telemetry.
+for a slowdown. Both measure the i686 build by default and the ARM64X build,
+under the x86_64 benchmark binary, with `ARCH=x86_64`. Both build the
+production profile, and `bench-ab` adds the perf telemetry.
 [`CONTRIBUTING.md`](../CONTRIBUTING.md#benchmarks) explains how to run them
 and how to read the results.
+
+## Present clock
+
+`make clock-measure` measures the opt-in present clock (`present.clock`) on
+the screen: how long a clocked frame takes from its tick to the display, and
+how many frames the clock drops or the display repeats. `make
+clock-measure-ab BASE=<ref>` measures `BASE` and this checkout the same way,
+in one Wine tree as `bench-ab` does, the leg that goes first alternating from
+case to case. This is how a change to the clock or the presenter is compared
+against main:
+
+```sh
+make clock-measure ISOLATED=1           # the default cases, this checkout
+make clock-measure-ab BASE=origin/main  # this checkout against main
+make clock-measure-ab BASE=origin/main \
+    CLOCK_CASES='full_120hz long_120hz' CLOCK_ROUNDS=2
+make clock-measure-report CLOCK_DIR=<run directory>  # the table again
+```
+
+Each case is one run of the probe `windows/tests/examples/clock_measure.rs`:
+a visible window, fullscreen or windowed, presenting under one
+`present.clock` rate for a 15 s warm-up and then a measured span. `CASES` in
+that file lists the cases; a name says the mode and the rate
+(`full_59_94hz` is fullscreen at 59.94 Hz). A one-minute case takes about
+90 s with the Wine session's start and the wait for an idle machine, and
+`long_120hz` about 3.5 minutes, so the default cases take about 14 minutes
+a leg: `clock-measure-ab` runs about 28 minutes after its two production
+builds. The run's directory, under `.codex/evidence/clock-measure` in the
+main checkout, holds a directory per run with the layer's log and
+`summary.txt`, and `report.md` with one row per run:
+
+| Column | What it is |
+| --- | --- |
+| panel Hz | the display's rate, from the run's own `display at <N> Hz` log line |
+| Present ppm | how far the rate `Present` returned at lies from the clock's rate |
+| frames not shown/min | clocked frames the display never showed, by outcome: each `drop-*` outcome the layer traced, `shown-unpresented` (shown, no `presented:` line), `released-only` (released, no outcome) |
+| empty refreshes/min | refreshes that showed no new frame; only for a clock at or above the panel's rate |
+| off-pattern/min | screen intervals other than the one or two refresh counts the clock's period lies between |
+| tick-to-screen ms | p50, p99 and max of a frame's display time less its clock tick |
+| display events | intervals of 1.5 frames or more, warm-up included; per event, whether tick-to-screen came back to within 1 ms of its level before it, and how long that took |
+| errors | why a run does not count (below) |
+
+A clock below the panel's rate should drop nothing and show each frame for
+one of the two whole refresh counts its period lies between; above it, the
+expected drops per minute are the difference of the two rates times 60.
+
+The measurement needs the screen to itself. A run counts only when:
+
+- the machine was idle before it: no process used more than a quarter of a
+  core over half a second, three samples in a row, within two minutes (a
+  timeout stops the batch);
+- the Wine window stayed frontmost. The driver keeps it there through
+  System Events, so the terminal running make needs the Automation
+  permission for System Events (System Settings, Privacy & Security,
+  Automation); without it the driver stops before the first case;
+- the layer it loaded carries its leg's stamp, every run of a leg loaded one
+  `mtld3d.so` image, and the two legs loaded two, except in an A/A run;
+- no Wine process crashed: its output (`wine.txt`) has no `Unhandled
+  exception` or `Unhandled page fault` line and no `winedbg` ran when it
+  ended. A crash also stops the batch.
+
+The driver keeps the display awake (`caffeinate -d`) while it runs. On a
+MacBook with a ProMotion panel the display runs at 120 Hz and lowers its
+rate when frames come slower, so a clock below 120 Hz goes through that
+adaptive path and measures differently than on a fixed-rate external
+display; compare legs on the same display only.
 
 ## Release bundle
 

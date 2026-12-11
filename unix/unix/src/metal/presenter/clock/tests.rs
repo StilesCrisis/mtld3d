@@ -8,11 +8,9 @@
 //! wait for the one being shown, which another thread frees, that only an
 //! idle wait waits for a committed copy to complete, and that leaving waits
 //! out the last show time; that two devices on one window keep rings of
-//! their own and a stop takes its device's away; the rate rule; that
-//! mtld3d's own pacer takes the oldest frame at its tick plus the headroom;
-//! and that a host pacer's drops free their slots and its held frame gives
-//! way to a newer one.
-//! `pipeline` runs the ring and the queue against a model of the display.
+//! their own and a stop takes its device's away; and the rate rule.
+//! `pipeline` runs the ring and the queue against a model of the display;
+//! `resize` resizes a clocked window while a thread waits in `nextDrawable`.
 
 use std::{sync::mpsc, thread, time::Duration};
 
@@ -24,7 +22,16 @@ use crate::metal::macdrv::attachment::{
     AttachFlags, AttachLatches, clock_ring::CLOCK_SLOTS, register, test_address_block, unregister,
 };
 
+#[cfg(not(feature = "presentation-pacer"))]
 mod pipeline;
+// The pacer's own show thread, in the same harness.
+#[cfg(feature = "presentation-pacer")]
+#[path = "presentation_pacer/tests.rs"]
+mod pacer;
+#[cfg(feature = "presentation-pacer")]
+#[path = "presentation_pacer/tests/pipeline.rs"]
+mod pipeline;
+mod resize;
 
 /// A 50 Hz clock on a 60 Hz display, which keeps up with it.
 const PAL_CLOCK: PresentClock = PresentClock {
@@ -83,7 +90,8 @@ fn frame_at(
         layer: MetalHandle::NULL,
         slot,
         tick,
-        tick_ns: 0,
+        #[cfg(feature = "presentation-pacer")]
+        tick_ns: presentation_pacer::host_ns(tick),
         clock,
         source: (640, 480),
     }
@@ -453,138 +461,6 @@ fn a_device_that_stops_frees_its_ring_and_leaves_the_other_presenting() {
     unregister(view);
 }
 
-/// A host pacer that drops a frame a newer one waits behind, and times the newest `LEAD_NS` on.
-///
-/// With `hold`, it asks again much later about a frame alone in the queue
-/// instead, so only a newer frame ends the wait. Counts its reports.
-struct TestPacer {
-    hold: bool,
-    reports: Arc<Mutex<Vec<(u64, u64)>>>,
-}
-
-const LEAD_NS: u64 = 5_000_000;
-
-impl FramePacer for TestPacer {
-    fn schedule(&mut self, _tick_ns: u64, _period_ns: u64, newer: bool, now_ns: u64) -> Pacing {
-        if newer {
-            Pacing::Discard
-        } else if self.hold {
-            Pacing::Defer(now_ns + 60_000_000_000)
-        } else {
-            Pacing::Show(now_ns + LEAD_NS)
-        }
-    }
-
-    fn report(&mut self, tick_ns: u64, shown_ns: u64) {
-        self.reports
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .push((tick_ns, shown_ns));
-    }
-}
-
-fn with_pacer(clock: &ClockState, hold: bool) -> Arc<Mutex<Vec<(u64, u64)>>> {
-    let reports = Arc::new(Mutex::new(Vec::new()));
-    *clock.pacer() = Box::new(TestPacer {
-        hold,
-        reports: Arc::clone(&reports),
-    });
-    reports
-}
-
-/// mtld3d's own pacer takes the oldest frame, at its tick plus the headroom.
-#[test]
-fn the_default_pacer_takes_the_oldest_frame_at_its_headroom() {
-    let (view, att) = window(0x70);
-    let clock = ClockState::new();
-    let (tick, host_tick) = host_clock_now();
-    let ticked = |seq, slot| {
-        let mut frame = frame_at(&att, seq, slot, tick, PAL_CLOCK);
-        frame.tick_ns = host_seconds_to_ns(host_tick);
-        frame
-    };
-    queue_frame_of(&clock, ticked(1, 0));
-    queue_frame_of(&clock, ticked(2, 1));
-    let (frame, at) = take(&clock).expect("a frame waits");
-    assert_eq!(frame.seq, 1);
-    let target = PAL_CLOCK.show_target(tick, tick);
-    let off = at.max(target) - at.min(target);
-    assert!(
-        off < Duration::from_micros(100),
-        "{off:?} from the tick plus the headroom"
-    );
-    assert_eq!(queued_seqs(&clock), [2]);
-    drop(frame);
-    stop_and_join(&clock);
-    unregister(view);
-}
-
-/// The frames a pacer drops leave the queue and free their slots; the one it times is taken.
-#[test]
-fn a_pacer_drops_older_frames_and_times_the_newest() {
-    let (view, att) = window(0x71);
-    let clock = ClockState::new();
-    with_pacer(&clock, false);
-    queue(&clock, &att, 1, 0);
-    queue(&clock, &att, 2, 1);
-    queue(&clock, &att, 3, 2);
-    let before = Instant::now();
-    let (frame, at) = take(&clock).expect("a frame waits");
-    assert_eq!(frame.seq, 3);
-    assert!(at > before && at <= Instant::now() + Duration::from_nanos(LEAD_NS));
-    assert_eq!(
-        uses_of(&clock, &att),
-        [SlotUse::Free, SlotUse::Free, SlotUse::Showing]
-    );
-    drop(frame);
-    stop_and_join(&clock);
-    unregister(view);
-}
-
-/// A frame the pacer holds for later is asked about again as soon as a newer frame is queued.
-#[test]
-fn a_held_frame_gives_way_when_a_newer_one_comes() {
-    let (view, att) = window(0x72);
-    let clock = Arc::new(ClockState::new());
-    with_pacer(&clock, true);
-    queue(&clock, &att, 1, 0);
-    let (tx, rx) = mpsc::channel();
-    let waiter = Arc::clone(&clock);
-    let handle = thread::spawn(move || {
-        let taken = take(&waiter).map(|(frame, _)| frame.seq);
-        tx.send(taken).expect("the test waits for the answer");
-    });
-    assert!(rx.recv_timeout(PARKED).is_err(), "a held frame waits");
-    queue(&clock, &att, 2, 1);
-    clock.changed.notify_all();
-    // The newer frame drops the held one; the pacer then holds the newer one too.
-    assert!(
-        rx.recv_timeout(PARKED).is_err(),
-        "the newer frame is held in turn"
-    );
-    assert_eq!(queued_seqs(&clock), [2]);
-    assert_eq!(uses_of(&clock, &att)[0], SlotUse::Free);
-    clock.lock().stop = true;
-    clock.changed.notify_all();
-    assert_eq!(rx.recv_timeout(WOKEN).expect("a stop ends the wait"), None);
-    handle.join().expect("the waiter ends");
-    stop_and_join(&clock);
-    unregister(view);
-}
-
-/// A report reaches the device's pacer.
-#[test]
-fn a_report_reaches_the_pacer() {
-    let clock = ClockState::new();
-    clock.report(1, 2);
-    let reports = with_pacer(&clock, false);
-    clock.report(10, 25);
-    assert_eq!(
-        *reports.lock().unwrap_or_else(PoisonError::into_inner),
-        [(10, 25)]
-    );
-}
-
 /// A stop ends a wait for a frame being shown, which the stopped thread may never free.
 #[test]
 fn a_stop_ends_the_wait_for_the_frame_being_shown() {
@@ -635,10 +511,17 @@ fn a_frame_that_finds_no_refresh_is_dropped() {
     att.clock_tick(FAST_CLOCK, start);
     let rule = |ms: u64| rate_rule(&att, FAST_CLOCK, start + Duration::from_millis(ms));
     assert_eq!(rule(0), Ok(()));
+    #[cfg(not(feature = "presentation-pacer"))]
     assert_eq!(
         rule(8),
         Ok(()),
         "the refresh before the first tick was free"
+    );
+    #[cfg(feature = "presentation-pacer")]
+    assert_eq!(
+        rule(8),
+        Err("drop-rate"),
+        "a clock at twice the display books from the tick it keeps"
     );
     assert_eq!(rule(12), Err("drop-rate"));
     assert_eq!(rule(17), Ok(()));
@@ -679,16 +562,22 @@ fn ticks_shown_in_a_minute(hwnd: u64, clock: PresentClock) -> Vec<Instant> {
 fn a_clock_at_twice_the_display_shows_one_frame_per_refresh_for_a_minute() {
     let clock = clock_on(240, 120);
     let shown = ticks_shown_in_a_minute(0x60, clock);
+    #[cfg(not(feature = "presentation-pacer"))]
     assert_eq!(
         shown.len(),
         7201,
         "one per refresh, and the refresh before the first tick"
     );
+    #[cfg(feature = "presentation-pacer")]
+    assert_eq!(shown.len(), 7200, "one per refresh");
     let refresh = clock.outrun_refresh().expect("240 outruns 120");
     let period = Duration::from_secs_f64(clock.period_secs());
     // The first tick and the next both pass: the first books the refresh
     // before its tick.
+    #[cfg(not(feature = "presentation-pacer"))]
     let steady = &shown[1..];
+    #[cfg(feature = "presentation-pacer")]
+    let steady = &shown[..];
     let gaps: Vec<Duration> = steady[1..]
         .windows(2)
         .map(|pair| pair[1] - pair[0])

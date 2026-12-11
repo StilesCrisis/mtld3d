@@ -1706,8 +1706,10 @@ impl DeviceInner {
 
     /// Push a VB/IB backing into the retention pipeline.
     ///
-    /// Called from `vb_lock` / `ib_lock` rename paths and from VB/IB release
-    /// on refcount→0. Drained into `FrameData` at `present()` and from there
+    /// Called from `vb_lock` / `ib_lock` rename paths, from the `Unlock` that
+    /// ends a buffer's last open lock (for the backings renamed under it, see
+    /// `mtld3d_core::open_locks`), and from VB/IB release on refcount→0.
+    /// Drained into `FrameData` at `present()` and from there
     /// into the encoder's retention queue; destruction of the wrapped
     /// `MTLBuffer` + drop of the `PageBox` happens once
     /// `coherent_seq >= last_submit_seq`.
@@ -3510,9 +3512,10 @@ impl DeviceInner {
             .and_then(crate::platform::fullscreen::held_mode)
     }
 
-    /// Take `hwnd` fullscreen: set `mode`, then borderless, covering the monitor.
+    /// Take `hwnd` fullscreen: borderless at the mode's size, then set `mode`.
     ///
-    /// The z-order is left alone. The mode-set keeps the client rect and the
+    /// The window covers the monitor once the mode is set, and the z-order
+    /// is left alone. The mode-set keeps the client rect and the
     /// back buffer in one space; present scales the back buffer to the
     /// display. A device created with `D3DCREATE_NOWINDOWCHANGES` leaves the
     /// window untouched, which is what the flag asks for, and still sets the
@@ -10209,7 +10212,7 @@ impl QueuedReadback {
 /// finished meanwhile. The wait for the frame itself runs on this thread on
 /// the device's frame signal, which a draw buffer retiring wakes. A device
 /// without the signal waits through `retire_uploads_through`.
-fn await_frame_seq(dev: &mut DeviceInner, seq: u64) -> Result<(), i32> {
+pub fn await_frame_seq(dev: &mut DeviceInner, seq: u64) -> Result<(), i32> {
     dev.encoder_status()?;
     let finished = |dev: &DeviceInner| frame_finished(dev, seq);
     if finished(dev) {
@@ -14043,7 +14046,7 @@ extern "system" fn device_draw_indexed_primitive(
             .recording_status()
             .map_or_else(|hr| hr, |()| D3D_OK);
     };
-    let Some(index_source) = snapshot_bound_index_source(dev, start_index) else {
+    let Some(index_source) = snapshot_bound_index_source(dev, start_index, index_count) else {
         std::hint::cold_path();
         if let Err(hr) = obj.inner().recording_status() {
             return hr;
@@ -14190,14 +14193,18 @@ fn snapshot_stream_binding(bound: &BoundBuffers, stream: u32, seq: u64) -> Optio
 
 /// Snapshot the bound index buffer directly into its fixed draw record.
 ///
-/// Mirrors `snapshot_bound_vertex_source`: stamps the current submit seq and
-/// collapses the draw's `start_index` into a byte offset.
-fn snapshot_bound_index_source(dev: &DeviceInner, start_index: u32) -> Option<IndexBuffer> {
+/// Mirrors `snapshot_bound_vertex_source`: stamps the current submit seq,
+/// records the index bytes the draw reads, and collapses the draw's
+/// `start_index` into a byte offset.
+fn snapshot_bound_index_source(
+    dev: &DeviceInner,
+    start_index: u32,
+    index_count: u32,
+) -> Option<IndexBuffer> {
     let ptr = dev.bound_buffers().index_buffer();
     if ptr.is_null() {
         return None;
     }
-    let seq = dev.current_seq();
     // SAFETY: `ptr` is non-null (checked above) and points to a live
     // `Direct3DIndexBuffer9` whose refcount keeps it alive while bound
     // on the device.
@@ -14215,13 +14222,14 @@ fn snapshot_bound_index_source(dev: &DeviceInner, start_index: u32) -> Option<In
             return None;
         }
     };
-    inner.stamp_submit_seq(seq);
+    let offset = start_index * index_stride;
+    inner.note_draw(dev, offset, index_count.saturating_mul(index_stride));
     Some(IndexBuffer {
         buffer: inner.buffer_id().raw(),
         address: inner.current_backing_ptr() as u64,
         length: inner.current_backing_len() as u64,
         generation: inner.current_backing_generation(),
-        offset: start_index * index_stride,
+        offset,
         kind: index_type as u8,
         reserved: [0; 3],
     })

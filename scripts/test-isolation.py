@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 
 
@@ -244,9 +245,11 @@ class IsolationTests(MakeTestCase):
                 self.assertFalse((self.work / ".wine-isolated").exists())
 
     def test_bench_ab_refuses_isolation_before_cloning(self):
-        output = self.run_make("ISOLATED=1", "BASE=HEAD", "bench-ab", succeeds=False)
-        self.assertIn("run it without ISOLATED=1", output)
-        self.assertFalse((self.work / ".wine-isolated").exists())
+        for goal in ("bench-ab", "clock-measure-ab"):
+            with self.subTest(goal=goal):
+                output = self.run_make("ISOLATED=1", "BASE=HEAD", goal, succeeds=False)
+                self.assertIn(f"`make {goal}` sets up an isolated tree of its own", output)
+                self.assertFalse((self.work / ".wine-isolated").exists())
 
 
 class VariableTests(MakeTestCase):
@@ -309,7 +312,8 @@ class VariableTests(MakeTestCase):
                       ("native-d3d", "clippy-native-d3d", "doc-native-d3d"),
                       ("fmt-check",), ("clean",), ("audit",), ("clean-isolated",),
                       ("fmt", "clean", "clean-bench-ab"),
-                      ("fetch", "test-isolation", "test-e2e-discovery")):
+                      ("fetch", "test-isolation", "test-e2e-discovery"),
+                      ("clock-measure-report",)):
             with self.subTest(goals=goals):
                 output = self.run_make("-n", *goals)
                 self.assertNotIn("WINE_SDK is not set", output)
@@ -412,10 +416,11 @@ class VariableTests(MakeTestCase):
                     self.assertNotIn(assignment, cand)
                     self.assertEqual(assignment in base, not one_wine, base)
 
-    def test_a_benchmark_takes_the_i686_or_the_arm64x_build(self):
-        output = self.run_make("ARCH=x86_64", "BASE=HEAD", "bench-ab", succeeds=False)
-        self.assertIn("ARCH=x86_64: a benchmark measures the i686 build (ARCH=i686) or the ARM64X "
-                      "build (ARCH=arm64x)", output)
+    def test_a_benchmark_takes_the_i686_or_the_x86_64_leg(self):
+        output = self.run_make("ARCH=arm64x", "BASE=HEAD", "bench-ab", succeeds=False)
+        self.assertIn("ARCH=arm64x: a benchmark runs the i686 binary against the i686 build "
+                      "(ARCH=i686) or the x86_64 binary against the ARM64X build (ARCH=x86_64)",
+                      output)
 
 
 class FakeWineTestCase(MakeTestCase):
@@ -520,7 +525,7 @@ class LegTests(FakeWineTestCase):
                 # The refusal messages name `lib/wine/x86_64-unix`, no path under it.
                 for word in ("x86_64-apple-darwin", "x86_64-unix/", "x86_64-windows", "rosetta"):
                     self.assertNotIn(word, output)
-        # The stage builds the x64 test binaries, which the arm64x legs run.
+        # The stage builds the x64 test binaries, which the x86_64 legs run.
         self.assertIn("--target x86_64-pc-windows-msvc --message-format",
                       self.dry_run(self.arm64, "-o", "all", "stage"))
         self.assertNotIn("x86_64-pc-windows-msvc", self.dry_run(self.arm64, "windows"))
@@ -587,7 +592,7 @@ class LegTests(FakeWineTestCase):
             with self.subTest(goal=goal):
                 runs = [line for line in self.dry_run(self.arm64, goal).splitlines() if "--arch " in line]
                 self.assertEqual([re.search(r"--arch (\S+)", line)[1] for line in runs],
-                                 ["i686-arm64", "arm64x"] * rounds)
+                                 ["i686", "x86_64"] * rounds)
                 for line in runs:
                     self.assertIn(variant, line)
                     self.assertNotIn("--variant intel", line)
@@ -608,16 +613,14 @@ class LegTests(FakeWineTestCase):
         stage = self.dry_run(self.arm64, "PROD=1", "stage-tests")
         for output in (bundle, test, stage):
             self.assertIn("--profile production -p d3d9 ", output)
-            # The link exports the three factories, the Lock memory source and
-            # the frame pacer alone, and the export gate reads the file it wrote.
+            # The link exports the three factories and the Lock memory source
+            # alone, and the export gate reads the file it wrote.
             self.assertIn("--crate-type staticlib", output)
             self.assertIn("-Wl,-exported_symbol,_Direct3DCreate9 -Wl,-u,_Direct3DCreate9 "
                           "-Wl,-exported_symbol,_Direct3DCreate9Ex -Wl,-u,_Direct3DCreate9Ex "
                           "-Wl,-exported_symbol,_Direct3DCreate8 -Wl,-u,_Direct3DCreate8 "
                           "-Wl,-exported_symbol,_mtld3d_set_lock_memory_source "
-                          "-Wl,-u,_mtld3d_set_lock_memory_source "
-                          "-Wl,-exported_symbol,_mtld3d_set_frame_pacer "
-                          "-Wl,-u,_mtld3d_set_frame_pacer ", output)
+                          "-Wl,-u,_mtld3d_set_lock_memory_source ", output)
             link = output.index(" -dynamiclib ")
             self.assertLess(link, output.index("native-export-gate: "), output)
         # The leg links the file again with the very command the bundle's
@@ -690,8 +693,7 @@ class LegTests(FakeWineTestCase):
         cc.write_text("#!/bin/sh\nexit 0\n")
         dyld_info = tools / "dyld_info"
         dyld_info.write_text("#!/bin/sh\nprintf '    0x1000  _Direct3DCreate9\\n    0x1100  _Direct3DCreate9Ex\\n"
-                             "    0x1180  _Direct3DCreate8\\n    0x1200  _mtld3d_set_lock_memory_source\\n"
-                             "    0x1280  _mtld3d_set_frame_pacer\\n'\n")
+                             "    0x1180  _Direct3DCreate8\\n    0x1200  _mtld3d_set_lock_memory_source\\n'\n")
         dsymutil = tools / "dsymutil"
         dsymutil.write_text('#!/bin/sh\n[ "$1" = -o ] || exit 1\n'
                             'mkdir -p "$2/Contents/Resources/DWARF"\n'
@@ -793,14 +795,17 @@ class LegTests(FakeWineTestCase):
                             self.assertNotIn("--tests-wine-version", line)
 
     def test_conformance_isolate_takes_one_of_the_two_legs(self):
-        output = self.run_make("ARCH=x86_64", "-n", "conformance-isolate", succeeds=False)
-        self.assertIn("ARCH=x86_64: `make conformance-isolate` runs a leg of its own, "
-                      "ARCH=i686 or ARCH=arm64x", output)
-        labels = [re.search(r"--arch (\S+)", line)[1]
-                  for arch in ("i686", "arm64x")
-                  for line in self.dry_run(self.arm64, f"ARCH={arch}", "conformance-isolate").splitlines()
-                  if "--arch " in line]
-        self.assertEqual(labels, ["i686-arm64", "arm64x"])
+        output = self.run_make("ARCH=arm64x", "-n", "conformance-isolate", succeeds=False)
+        self.assertIn("ARCH=arm64x: `make conformance-isolate` runs a leg of its own, "
+                      "ARCH=i686 or ARCH=x86_64", output)
+        labels = []
+        for arch in ("i686", "x86_64"):
+            output = self.dry_run(self.arm64, f"ARCH={arch}", "conformance-isolate")
+            labels += [re.search(r"--arch (\S+)", line)[1]
+                       for line in output.splitlines() if "--arch " in line]
+            # The x86_64 binary loads the ARM64X build, so that leg installs it.
+            self.assertEqual("arm64x/release/d3d9.dll" in output, arch == "x86_64", output)
+        self.assertEqual(labels, ["i686", "x86_64"])
 
     def test_a_pe_build_needs_llvm_mingw(self):
         # Without an llvm-mingw install the build stops naming LLVM_MINGW,
@@ -844,6 +849,49 @@ class LegTests(FakeWineTestCase):
         self.assertLess(output.index("configure-test-prefix"), strip)
         self.assertLess(strip, output.index(f"mkdir -p '{tree}/layers/base/i386-windows'"))
         self.assertNotIn("configure-base.log", output)
+
+    def test_both_clock_measure_ab_legs_run_in_the_bench_ab_tree_built_without_perf(self):
+        # The tree and layer directories of `bench-ab`, each leg's build in
+        # the shipped profile without the perf summary, and the probe given
+        # each leg's directory and stamp.
+        output = self.dry_run(self.arm64, "BASE=HEAD", "clock-measure-ab")
+        tree = self.work / ".wine-isolated"
+        for leg in ("base", "cand"):
+            self.assertRegex(output, rf"--leg {leg} '[^']+' '{re.escape(str(tree))}/layers/{leg}'")
+            self.assertIn(f"mkdir -p '{tree}/layers/{leg}/i386-windows'", output)
+        self.assertIn(f"--wine '{tree}/sdk/bin/wine' --prefix '{tree}/prefix'", output)
+        builds = [line for line in output.splitlines() if "windows-i686 unix-arm64" in line]
+        self.assertTrue(builds)
+        for line in builds:
+            self.assertIn("PROD=1 PERF=0", line)
+        self.assertIn("--example clock_measure", output)
+
+    def test_clock_measure_takes_the_i686_leg_and_the_ab_the_shipped_profile(self):
+        output = self.run_make("ARCH=x86_64", "clock-measure", succeeds=False)
+        self.assertIn("the present clock probe is the i686 program", output)
+        output = self.run_make("PERF=1", "BASE=HEAD", "clock-measure-ab", succeeds=False)
+        self.assertIn("builds both legs with PROD=1 and no perf summary", output)
+        output = self.run_make("clock-measure", "test", succeeds=False)
+        self.assertIn("`make clock-measure` runs alone", output)
+
+    def test_clock_measure_runs_only_in_an_isolated_prefix(self):
+        # Each run ends with `wineserver -k`, which would end every Wine
+        # process of a shared prefix.
+        output = self.run_make(f"WINE_SDK={self.arm64}", "-n", "clock-measure", succeeds=False)
+        self.assertIn("run it with ISOLATED=1", output)
+
+    def test_a_clock_measure_ab_base_without_the_clock_trace_is_refused(self):
+        # A commit of the empty tree, which no ref names: a BASE that has no
+        # presenter, so no `clock:` lines, whatever the depth of the clone.
+        git = dict(os.environ, GIT_AUTHOR_NAME="test", GIT_AUTHOR_EMAIL="test@example.invalid",
+                   GIT_COMMITTER_NAME="test", GIT_COMMITTER_EMAIL="test@example.invalid")
+        tree = subprocess.run(["git", "mktree"], input="", cwd=MAKEFILE.parent, env=git, text=True,
+                              capture_output=True, check=True).stdout.strip()
+        base = subprocess.run(["git", "commit-tree", tree, "-m", "no presenter"], cwd=MAKEFILE.parent,
+                              env=git, text=True, capture_output=True, check=True).stdout.strip()
+        output = self.run_make(f"WINE_SDK={self.arm64}", "-n", f"BASE={base}", "clock-measure-ab",
+                               succeeds=False)
+        self.assertIn("traces no `clock: seq= tick_us=` lines", output)
 
     def test_an_isolated_clone_of_another_wine_is_refused(self):
         clone = self.work / ".wine-isolated/sdk"
@@ -1542,8 +1590,7 @@ esac
             "cargo": self.FAKE_CARGO,
             "cc": '#!/bin/sh\nprintf "%s\\n" "$*" > "$FAKE_LOG.cc"\n',
             "dyld_info": "#!/bin/sh\nprintf '    0x1000  _Direct3DCreate9\\n    0x1100  _Direct3DCreate9Ex\\n"
-                         "    0x1180  _Direct3DCreate8\\n    0x1200  _mtld3d_set_lock_memory_source\\n"
-                         "    0x1280  _mtld3d_set_frame_pacer\\n'\n",
+                         "    0x1180  _Direct3DCreate8\\n    0x1200  _mtld3d_set_lock_memory_source\\n'\n",
         }
         for name, text in scripts.items():
             (tools / name).write_text(text)
@@ -1619,20 +1666,18 @@ class NativeExportGateTests(MakeTestCase):
                                succeeds=succeeds)
         return [line for line in output.splitlines() if line.startswith("native-export-gate: ")]
 
-    EXPORTS = ["_Direct3DCreate9", "_Direct3DCreate9Ex", "_Direct3DCreate8", "_mtld3d_set_lock_memory_source",
-               "_mtld3d_set_frame_pacer"]
+    EXPORTS = ["_Direct3DCreate9", "_Direct3DCreate9Ex", "_Direct3DCreate8", "_mtld3d_set_lock_memory_source"]
 
-    def test_the_five_exports_pass_silently(self):
+    def test_the_four_exports_pass_silently(self):
         self.assertEqual(self.gate(self.EXPORTS, True), [])
 
-    def test_a_sixth_export_fails_naming_it(self):
+    def test_a_fifth_export_fails_naming_it(self):
         lines = self.gate([*self.EXPORTS, "___CLASS_Mtld3dViewCursor"], False)
         self.assertEqual(lines, [f"native-export-gate: {self.dylib} exports ___CLASS_Mtld3dViewCursor, "
                                  "which is not one of " + " ".join(self.EXPORTS)])
 
     def test_a_missing_export_fails_naming_it(self):
-        lines = self.gate(["_Direct3DCreate9", "_Direct3DCreate8", "_mtld3d_set_lock_memory_source",
-                           "_mtld3d_set_frame_pacer"], False)
+        lines = self.gate(["_Direct3DCreate9", "_Direct3DCreate8", "_mtld3d_set_lock_memory_source"], False)
         self.assertEqual(lines, [f"native-export-gate: {self.dylib} does not export _Direct3DCreate9Ex"])
 
     def test_an_unreadable_dylib_fails(self):
@@ -1691,6 +1736,77 @@ class ConfigureTests(MakeTestCase):
         # file is not trusted while a server may be about to rewrite it.
         self.assertEqual(self.configure_decision(True, USER_REG.format(retina="Y")),
                          ["sub-make configure-test-prefix-session"])
+
+    def session(self, reg, *arguments, succeeds=True):
+        # `configure-test-prefix-session` with a `wineserver` that only records
+        # its arguments in `self.server_calls` and a `wine` that runs the shell
+        # text `reg` for `wine reg` and does nothing for anything else. The
+        # processes it records in `self.pids` are killed when the test ends.
+        self.pids = self.root / "pids"
+        self.server_calls = self.root / "wineserver.log"
+        self.server_calls.unlink(missing_ok=True)
+        self.addCleanup(self.kill_recorded)
+        wineserver = self.work / "wineserver"
+        wineserver.write_text(f"#!/bin/sh\necho \"$*\" >> '{self.server_calls}'\nexit 0\n")
+        wine = self.work / "wine"
+        wine.write_text(f"#!/bin/sh\n[ \"$1\" = reg ] || exit 0\n{reg}")
+        for script in (wineserver, wine):
+            script.chmod(0o755)
+        return self.run_make(f"WINE_SERVER={wineserver}", f"WINE_LOADER={wine}", *arguments,
+                             "configure-test-prefix-session", succeeds=succeeds)
+
+    def kill_recorded(self):
+        for pid in self.recorded():
+            try:
+                os.kill(pid, 9)
+            except ProcessLookupError:
+                pass
+
+    def recorded(self):
+        return [int(line) for line in self.pids.read_text().split()] if self.pids.exists() else []
+
+    def server_called(self):
+        return self.server_calls.read_text().splitlines() if self.server_calls.exists() else []
+
+    def test_a_reg_add_is_quiet_when_it_works_and_shows_its_output_when_it_fails(self):
+        output = self.session("echo 'reg said this'\nexit 0\n")
+        self.assertNotIn("reg said this", output)
+        output = self.session("echo 'reg said this'\nexit 1\n", succeeds=False)
+        self.assertIn("failed:", output)
+        self.assertIn("reg said this", output)
+
+    def test_a_failed_reg_add_ends_the_session_it_booted(self):
+        self.session("exit 1\n", succeeds=False)
+        self.assertEqual(self.server_called(), ["-k"])
+
+    def test_a_process_left_holding_the_output_of_reg_add_does_not_hold_the_target(self):
+        # What a resident of the session does: it inherits the stderr of the
+        # `wine` that started it and outlives it.
+        started = time.monotonic()
+        self.session(f"sleep 25 &\necho $! >> '{self.root / 'pids'}'\nexit 0\n")
+        self.assertLess(time.monotonic() - started, 15)
+
+    def test_a_reg_add_past_its_bound_fails_listing_and_sampling_the_session(self):
+        prefix = self.sources["WINEPREFIX"]
+        output = self.session(f"cd '{prefix}' || exit 1\necho 'reg said this'\n"
+                              f"echo $$ >> '{self.root / 'pids'}'\nexec sleep 25\n",
+                              "WINE_REG_ADD_TIMEOUT=1", succeeds=False)
+        [pid] = self.recorded()
+        self.assertIn("did not finish in 1 s", output)
+        self.assertIn("reg said this", output)
+        self.assertRegex(output, rf"(?m)^\s*{pid}\s.*sleep 25")
+        self.assertIn(f"sample of {pid}", output)
+        self.assertEqual(self.server_called(), ["-k"])
+        # Killed rather than left to run out its sleep.
+        deadline = time.monotonic() + 5
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.1)
+        else:
+            self.fail(f"{pid} still runs after the target failed")
 
 
 if __name__ == "__main__":

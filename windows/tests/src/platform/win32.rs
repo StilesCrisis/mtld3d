@@ -105,6 +105,7 @@ unsafe extern "system" {
     fn SetPropA(hwnd: usize, name: *const c_char, data: usize) -> i32;
     fn GetPropA(hwnd: usize, name: *const c_char) -> usize;
     fn RemovePropA(hwnd: usize, name: *const c_char) -> usize;
+    fn InSendMessage() -> i32;
     fn SetParent(hwnd: usize, parent: usize) -> usize;
     fn ShowWindow(hwnd: usize, cmd: i32) -> i32;
 }
@@ -138,6 +139,10 @@ unsafe extern "system" {
     fn VirtualAlloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void;
     fn VirtualProtect(address: *mut c_void, size: usize, protect: u32, old: *mut u32) -> i32;
     fn VirtualFree(address: *mut c_void, size: usize, kind: u32) -> i32;
+    fn CreateJobObjectA(attributes: *const c_void, name: *const c_char) -> *mut c_void;
+    fn SetInformationJobObject(job: *mut c_void, class: i32, info: *const c_void, len: u32) -> i32;
+    fn AssignProcessToJobObject(job: *mut c_void, process: *mut c_void) -> i32;
+    fn CloseHandle(handle: *mut c_void) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -188,24 +193,33 @@ const GUARD_SPAN: usize = 16 * 1024;
 /// The directory of the machine-wide display-mode lock, relative to the user's home.
 const MODESET_LOCK_DIR: &str = r"Library\Caches\mtld3d";
 
+/// Win32 `CREATE_SUSPENDED`: the new process's first thread starts suspended.
+const CREATE_SUSPENDED: u32 = 0x0000_0004;
+/// `JobObjectExtendedLimitInformation`, the class of [`JobLimits`].
+const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: i32 = 9;
+/// `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`: closing a job's last handle ends its processes.
+const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+
 pub mod os {
-    //! What only the Win32 tests reach: user32 windows, messages, display modes, Direct3D 11.
+    //! What only the Win32 tests reach: windows, messages, display modes, Direct3D 11, processes.
     //!
     //! The [`HarnessWin32`] and [`SurfaceDcGdi`] traits carry the harness's
     //! Win32-only methods; a test that calls them brings the trait into scope.
 
     pub use super::{
-        Activation, GWL_STYLE, HARNESS_PROBE_REPLY, OsWindowStyle, Rect, WA_ACTIVE, WA_INACTIVE,
-        WM_ACTIVATE, WM_ACTIVATEAPP, WM_HARNESS_PROBE, WM_HARNESS_RESTORE, WM_SIZE, WS_CAPTION,
-        WS_CHILD, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, activation, current_display_bits_per_pel,
-        current_display_mode, current_display_refresh_hz, cursor_is_live, cursor_mask_bits,
+        Activation, GWL_STYLE, HARNESS_PROBE_REPLY, OsWindowStyle, Rect, SuspendedChild, WA_ACTIVE,
+        WA_INACTIVE, WM_ACTIVATE, WM_ACTIVATEAPP, WM_HARNESS_PROBE, WM_HARNESS_RESTORE, WM_SIZE,
+        WS_CAPTION, WS_CHILD, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE, activation,
+        current_display_bits_per_pel, current_display_mode, current_display_refresh_hz,
+        cursor_is_live, cursor_mask_bits,
         d3d11::{D3d11Device, D3d11Texture},
         enumerate_display_sizes, enumerate_user32_display_modes, foreground_window,
         harness_ext::{HarnessWin32, SurfaceDcGdi, fullscreen_harness},
         harness_window_proc, make_topmost, move_window_on_next_display_change, post_quit_message,
-        pump_until_quiet, registry_display_mode, registry_display_refresh_hz, screen_size,
-        send_message, set_opengl_pixel_format, set_parent, set_window_long, set_window_pos,
-        show_window, window_long, window_proc, window_rect,
+        pump_until_quiet, record_window_at_next_display_change, registry_display_mode,
+        registry_display_refresh_hz, screen_size, send_message, set_opengl_pixel_format,
+        set_parent, set_window_long, set_window_pos, show_window, spawn_suspended_child,
+        window_at_display_change, window_long, window_proc, window_rect,
     };
 }
 
@@ -225,6 +239,82 @@ pub fn terminate(code: u32) -> ! {
     // self-terminate form.
     unsafe { TerminateProcess(process, code) };
     unreachable!("TerminateProcess of the current process returned")
+}
+
+/// A suspended copy of this test executable, created with handle inheritance.
+///
+/// `std::process::Command` creates every child with `bInheritHandles` set, as
+/// the workload children of other tests are, so the child holds a reference on
+/// every inheritable handle this process has open while it lives, without
+/// running any code.
+///
+/// The child is ended by the drop of the guard, or by this process's exit: it
+/// runs in a job that kills its processes when its last handle closes, and the
+/// guard holds that handle, so a failed assertion, which ends the test process
+/// from the panic hook before any drop runs, leaves no child behind either.
+///
+/// # Panics
+///
+/// Panics when the executable's path is unknown, or the job or the process is
+/// not created.
+#[must_use]
+pub fn spawn_suspended_child() -> SuspendedChild {
+    use std::os::windows::{io::AsRawHandle, process::CommandExt};
+    let exe = std::env::current_exe().expect("the test executable's path");
+    // SAFETY: Win32 CreateJobObjectA with no attributes (a handle no child
+    // inherits) and no name; a null return is checked below.
+    let job = unsafe { CreateJobObjectA(core::ptr::null(), core::ptr::null()) };
+    assert!(!job.is_null(), "create a job for the child");
+    let limits = JobLimits {
+        limit_flags: JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        ..JobLimits::default()
+    };
+    // SAFETY: `job` is the live job handle created above; `limits` is a
+    // `JOBOBJECT_EXTENDED_LIMIT_INFORMATION` of the size passed, read only
+    // during the call.
+    let limited = unsafe {
+        SetInformationJobObject(
+            job,
+            JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+            (&raw const limits).cast(),
+            u32::try_from(size_of::<JobLimits>()).expect("the limits' size fits a DWORD"),
+        )
+    };
+    assert!(
+        limited != 0,
+        "make the child's job end its processes when it closes"
+    );
+    let process = std::process::Command::new(exe)
+        .creation_flags(CREATE_SUSPENDED)
+        .spawn()
+        .expect("create a suspended copy of the test executable");
+    let child = SuspendedChild { process, job };
+    // SAFETY: both handles are live and owned by `child`; the call keeps neither.
+    let assigned = unsafe { AssignProcessToJobObject(child.job, child.process.as_raw_handle()) };
+    if assigned == 0 {
+        drop(child);
+        panic!("put the child in the job that ends it with this process");
+    }
+    child
+}
+
+/// A child process [`spawn_suspended_child`] created, killed when the guard drops.
+pub struct SuspendedChild {
+    /// The child, suspended from its creation until it is killed.
+    process: std::process::Child,
+    /// The job the child runs in; the guard holds its only handle.
+    job: *mut c_void,
+}
+
+impl Drop for SuspendedChild {
+    fn drop(&mut self) {
+        // A child that already ended fails the kill, and the wait then returns
+        // at once; neither leaves anything to do.
+        let _ = self.process.kill();
+        let _ = self.process.wait();
+        // SAFETY: the job handle the guard created and holds alone; closed once.
+        unsafe { CloseHandle(self.job) };
+    }
 }
 
 /// `Direct3DCreate9(sdk_version)` of the `d3d9.dll` the process loaded.
@@ -542,6 +632,28 @@ struct ProcessMemoryCounters {
     peak_pagefile_usage: usize,
 }
 
+/// `JOBOBJECT_EXTENDED_LIMIT_INFORMATION`, its basic limits and I/O counters inlined.
+///
+/// The `SIZE_T` and `ULONG_PTR` fields are `usize`, which fits both PE targets.
+#[repr(C)]
+#[derive(Default)]
+struct JobLimits {
+    per_process_user_time_limit: i64,
+    per_job_user_time_limit: i64,
+    limit_flags: u32,
+    minimum_working_set_size: usize,
+    maximum_working_set_size: usize,
+    active_process_limit: u32,
+    affinity: usize,
+    priority_class: u32,
+    scheduling_class: u32,
+    io_counters: [u64; 6],
+    process_memory_limit: usize,
+    job_memory_limit: usize,
+    peak_process_memory_used: usize,
+    peak_job_memory_used: usize,
+}
+
 #[repr(C)]
 struct WndClassExA {
     size: u32,
@@ -625,6 +737,7 @@ extern "system" fn wnd_proc(hwnd: usize, msg: u32, wparam: usize, lparam: isize)
         return 0;
     }
     if msg == WM_DISPLAYCHANGE {
+        record_armed_display_change(hwnd);
         move_to_armed_top(hwnd);
     }
     if msg == WM_DESTROY {
@@ -878,6 +991,21 @@ const SCRIPT_HIDES: &core::ffi::CStr = c"mtld3d_test_script_hides";
 /// The window property holding what the last scripted `ShowCursor(FALSE)` returned.
 const SCRIPT_LAST_HIDE: &core::ffi::CStr = c"mtld3d_test_script_last_hide";
 
+/// The window property saying whether the next `WM_DISPLAYCHANGE` is recorded, or was.
+const DISPLAY_CHANGE_STATE: &core::ffi::CStr = c"mtld3d_test_display_change_state";
+/// [`DISPLAY_CHANGE_STATE`] of a window whose next `WM_DISPLAYCHANGE` is recorded.
+const DISPLAY_CHANGE_ARMED: usize = 1;
+/// [`DISPLAY_CHANGE_STATE`] of a window that recorded a `WM_DISPLAYCHANGE`.
+const DISPLAY_CHANGE_RECORDED: usize = 2;
+/// The window properties of a record: the style, then the rect's left, top, right and bottom.
+const DISPLAY_CHANGE_VALUES: [&core::ffi::CStr; 5] = [
+    c"mtld3d_test_display_change_style",
+    c"mtld3d_test_display_change_left",
+    c"mtld3d_test_display_change_top",
+    c"mtld3d_test_display_change_right",
+    c"mtld3d_test_display_change_bottom",
+];
+
 /// Have the window's own procedure hide `device`'s cursor whenever it receives `hide_on`.
 ///
 /// The procedure calls `IDirect3DDevice9::ShowCursor(FALSE)` from inside its
@@ -1087,6 +1215,93 @@ fn move_to_armed_top(hwnd: usize) {
             SWP_NOZORDER | SWP_NOACTIVATE,
         );
     }
+}
+
+/// Have the window's procedure record its style and rect at its thread's next mode change.
+///
+/// A mode change sends the message from inside the mode-set, to the windows
+/// of the thread that makes it by a direct call before the mode-set returns,
+/// so what the procedure reads there is the window as the mode-set found it.
+/// The message another thread's or process's mode change sends is not
+/// recorded: a thread waiting for its turn at the display mode answers those.
+/// [`window_at_display_change`] answers the record; one record per call.
+///
+/// # Panics
+///
+/// Panics if `SetPropA` fails, which for a live window means it is out of memory.
+pub fn record_window_at_next_display_change(hwnd: usize) {
+    // SAFETY: Win32 thunk; `hwnd` is a window this process created and the
+    // name is a NUL-terminated string valid for the call.
+    let set = unsafe { SetPropA(hwnd, DISPLAY_CHANGE_STATE.as_ptr(), DISPLAY_CHANGE_ARMED) };
+    assert!(set != 0, "SetPropA failed");
+}
+
+/// The style and rect the window had at the `WM_DISPLAYCHANGE` it was armed for.
+///
+/// `None` while no mode change reached the window since
+/// [`record_window_at_next_display_change`]. Reading the record ends it.
+///
+/// # Panics
+///
+/// Panics if a recorded value does not fit 32 bits, which the recorder never stores.
+#[must_use]
+pub fn window_at_display_change(hwnd: usize) -> Option<(u32, Rect)> {
+    // SAFETY: Win32 thunk; `hwnd` is a window this process created and every
+    // name is a NUL-terminated string valid for the call.
+    let state = unsafe { RemovePropA(hwnd, DISPLAY_CHANGE_STATE.as_ptr()) };
+    let [style, left, top, right, bottom] = DISPLAY_CHANGE_VALUES.map(|name| {
+        // SAFETY: as above.
+        let value = unsafe { RemovePropA(hwnd, name.as_ptr()) };
+        u32::try_from(value).expect("a recorded value is a 32-bit one")
+    });
+    (state == DISPLAY_CHANGE_RECORDED).then(|| {
+        let rect = Rect {
+            left: left.cast_signed(),
+            top: top.cast_signed(),
+            right: right.cast_signed(),
+            bottom: bottom.cast_signed(),
+        };
+        (style, rect)
+    })
+}
+
+/// Record the window as [`record_window_at_next_display_change`] armed it to, once.
+fn record_armed_display_change(hwnd: usize) {
+    // SAFETY: Win32 thunk; `hwnd` is the window this procedure runs for and
+    // the name is a NUL-terminated string valid for the call.
+    if unsafe { GetPropA(hwnd, DISPLAY_CHANGE_STATE.as_ptr()) } != DISPLAY_CHANGE_ARMED {
+        return;
+    }
+    // SAFETY: Win32 thunk with no arguments.
+    if unsafe { InSendMessage() } != 0 {
+        return;
+    }
+    let mut rect = Rect {
+        left: 0,
+        top: 0,
+        right: 0,
+        bottom: 0,
+    };
+    // SAFETY: Win32 thunk; `hwnd` is live for the call and `rect` is an owned out-param.
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+        return;
+    }
+    let style = window_long(hwnd, GWL_STYLE);
+    let values = [
+        style,
+        rect.left.cast_unsigned(),
+        rect.top.cast_unsigned(),
+        rect.right.cast_unsigned(),
+        rect.bottom.cast_unsigned(),
+    ];
+    for (name, value) in DISPLAY_CHANGE_VALUES.iter().zip(values) {
+        let value = usize::try_from(value).expect("a u32 fits usize");
+        // SAFETY: Win32 thunk; `hwnd` is live for the call and `name` a
+        // NUL-terminated string valid for the call.
+        unsafe { SetPropA(hwnd, name.as_ptr(), value) };
+    }
+    // SAFETY: as above.
+    unsafe { SetPropA(hwnd, DISPLAY_CHANGE_STATE.as_ptr(), DISPLAY_CHANGE_RECORDED) };
 }
 
 /// The procedure the harness window class registers, as an address.

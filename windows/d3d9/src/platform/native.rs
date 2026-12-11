@@ -17,13 +17,12 @@ use std::{path::Path, sync::Once};
 use mtld3d_core::{
     address_space::FreeSpace,
     capture_chord,
-    frame_pacing::{self, HostTable},
     native_host::{self, InstallError, NativeHost},
     page_box::PageSource,
     shared_texture::{RECORD_LEN, RecordReadError, ShareCreateError},
 };
 use mtld3d_lock_memory::{LockHeap, Reserve};
-use mtld3d_shared::{Thunks, ValueIn, identity};
+use mtld3d_shared::{Thunks, identity};
 use mtld3d_types::{D3D_OK, D3DERR_INVALIDCALL, STATUS_NOT_SUPPORTED};
 
 use crate::{LOG_TARGET, create9, create9_ex, surface::SurfaceDcSource};
@@ -219,31 +218,6 @@ pub unsafe extern "C" fn d3d9metal_set_present_params_hook(
     unsafe { mtld3d_core::native_host::set_present_params_hook(hook, user) };
 }
 
-/// `mtld3d_set_frame_pacer`: time the present clock's frames by the host's pacer.
-///
-/// `table` is a [`HostTable`] the host made with `mtld3d-frame-pacer`'s
-/// `HostTable::new`. `D3D_OK` once. `D3DERR_INVALIDCALL`, leaving the pacer
-/// where it was, for a null `table`, one of another layout version, and a
-/// second call. A device's show thread makes its pacer when it starts, so a
-/// device that already shows clocked frames keeps mtld3d's own pacer.
-///
-/// # Safety
-///
-/// `table` is null or the pointer `HostTable::new` returned in this
-/// process, which lives for the rest of it.
-#[unsafe(export_name = "mtld3d_set_frame_pacer")]
-pub unsafe extern "system" fn set_frame_pacer(table: *const HostTable) -> i32 {
-    // SAFETY: the caller's contract: null or a live `HostTable`.
-    let Some(table) = (unsafe { ValueIn::<HostTable>::read_opt(table.cast()) }) else {
-        return D3DERR_INVALIDCALL;
-    };
-    if frame_pacing::install(table) {
-        D3D_OK
-    } else {
-        D3DERR_INVALIDCALL
-    }
-}
-
 /// `d3d9metal_set_present_clock`: the present clock's period, `num / den` ns, over `present.clock`.
 ///
 /// `0, 0` turns the clock off. A device created or reset after it takes it,
@@ -295,6 +269,11 @@ pub const fn note_create_device() {}
 
 /// A native executable has no PE version resource.
 pub const fn main_image_version_blob() -> Option<Vec<u16>> {
+    None
+}
+
+/// A native executable has no PE header to read a link stamp from.
+pub const fn main_image_stamp() -> Option<(u32, u32)> {
     None
 }
 

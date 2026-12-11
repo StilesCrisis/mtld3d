@@ -28,16 +28,17 @@ baseline entries the subtest names `d3d8-device`, `d3d8-visual` and
 ## Running
 
 ```
-make conformance                # diff both legs (i686 and arm64x) vs baseline.txt
+make conformance                # diff both legs (i686 and x86_64) vs baseline.txt
 make conformance-i686           # one leg, one runner process (what CI runs)
-make conformance-arm64x         # the x86_64 binary against the ARM64X build
+make conformance-x86_64         # the x86_64 binary against the ARM64X build
 make conformance-scale          # both legs at render.scale = 0.75
 make conformance-scale-i686     # one leg at render.scale = 0.75 (what CI runs)
 make conformance-baseline       # re-record the four legs of baseline.txt in turn
 ```
 
-A leg is one build under the arm64 Wine and one variant. The build is named
-by the runner's `--arch` label (The legs, below): `i686-arm64` or `arm64x`.
+A leg is one test binary against one build under the arm64 Wine, and one
+variant. The leg is named after its test binary by the runner's `--arch`
+label (The legs, below): `i686` or `x86_64`.
 The `scale` variant (`--variant scale`) runs the same binary at
 `render.scale = 0.75`, so every frame is rasterized on a smaller grid and
 read back through the resolve that brings it up to the reported size; its
@@ -56,15 +57,12 @@ test binaries, below).
 
 | Target | What it runs | Key |
 | --- | --- | --- |
-| `conformance-i686` | the i386 binary against the i686 build | `i686-arm64` |
-| `conformance-arm64x` | the x86_64 binary against the ARM64X build | `arm64x` |
-
-The `-arm64` suffix of `i686-arm64` names the arm64 Wine as part of the arch,
-so the key keeps the runner's `<arch>[+variant]` grammar.
+| `conformance-i686` | the i386 binary against the i686 build | `i686` |
+| `conformance-x86_64` | the x86_64 binary against the ARM64X build | `x86_64` |
 
 The `-scale` legs and the baseline targets follow the same two
-(`conformance-baseline-arm64x`, `conformance-scale-i686` and the like), each
-recording under its key's `+scale` form, and `ARCH` takes `i686` or `arm64x`
+(`conformance-baseline-x86_64`, `conformance-scale-i686` and the like), each
+recording under its key's `+scale` form, and `ARCH` takes `i686` or `x86_64`
 for `conformance-isolate`.
 
 A key with no entries yet makes its leg's run report every failing site as
@@ -138,7 +136,19 @@ prefix's is ever read: the binary it was exec'd from, which the Makefile names
 with `--wineserver` out of the same Wine as the loader, and the directory
 it works from, which wineserver names after the device and inode of the prefix
 it serves. When no such server is running, the file says so instead of failing
-the leg. A run without the framework's `tests executed` summary is a crash
+the leg. Both samples are written before the kill. A killed process, for its
+budget or for a GPU-hang line, that has not ended 10 s after the SIGKILL is
+stuck in its exit, in a kernel wait the signal does not interrupt: the runner
+stops waiting for it, prints a line naming the process and what it was killed
+for, lists the Wine processes still running (`ps` state, where `E` is a
+process in its exit) with a `sample` of each, and keeps the same account at
+the end of the raw log. A process killed at its budget then ends the leg
+with exit code 2; one killed on a GPU-hang line keeps the hang's verdict,
+exit code 3, so the job is rerun as any GPU hang is. Every other wait of
+the runner is bounded too: each helper tool (`sample`, `ps`, `lsof`,
+`wine --version`, the session restart's steps) is killed at its deadline
+and reaped within the same 10 s.
+A run without the framework's `tests executed` summary is a crash
 whatever else it holds, and this line is what tells an unhandled Win32
 exception (Wine ends the process with the exception code, of which unix keeps
 the low byte: `code 5` is an access violation) from a signal (11 `SIGSEGV`,
@@ -393,14 +403,33 @@ record. A knob, where one makes sense, is named with its default.
   clearing reads undefined values. Sites: `z_range_test` and `texdepth_test`
   below. No knob: the gates are compile-time constants in
   `windows/core/src/passes.rs`.
-- **A partial `Lock` of a dynamic vertex or index buffer without
+- **A partial `Lock` of a dynamic vertex buffer without
   `D3DLOCK_DISCARD` returns a pointer into memory a queued draw may still
   read.** D3D9 keeps the game's writes from landing under a draw the GPU has
   not reached; here `D3DLOCK_NOOVERWRITE` semantics apply by default. Matching
   D3D9 means stalling or renaming the backing on every such lock, and a
   dynamic buffer is what a UI or particle batcher locks dozens of times per
   frame. The rename path has been measured peaking near 1.4 GB of retained
-  backings, which is why `memory.vbibRetentionCapMB` exists. Site:
+  backings, which is why `memory.vbibRetentionCapMB` exists. Index buffers
+  are not part of this divergence and keep D3D9's behaviour for this lock
+  (`settle_index_lock` in `windows/core/src/buffer_rename.rs`): each one
+  records the bytes its indexed draws read per submission, drops those of
+  submissions the GPU has retired, and a plain partial lock over what
+  remains gets a fresh backing with every byte copied, or waits for those
+  draws while another lock is open, while a lock beside them stays in
+  place. A NOOVERWRITE lock gets the same test against the reads recorded
+  at the last lock without that flag, since its promise covers only the
+  draws after that lock. A vertex buffer cannot make that test: an indexed
+  draw's vertex range is known only from below
+  (`indexed_vb_range_lower_bound` in `windows/core/src/dirty_range.rs`), so
+  every lock above a draw's base vertex would overlap and a batcher would
+  rename on every lock. For both buffer kinds, a DISCARD or plain
+  whole-buffer lock taken while another lock is open, and while a queued
+  draw still reads the buffer, gets a fresh backing, so the earlier lock's
+  pointer no longer addresses the live one; the old backing stays allocated
+  until the last `Unlock` (`windows/core/src/open_locks.rs`), so the
+  pointer stays valid but what is written through it reaches no later
+  draw. Site:
   `test_map_synchronisation` below. No knob.
 - **A contended `D3DLOCK_DISCARD` lock of a DEFAULT-pool texture level, cube
   face or offscreen plain surface hands out a released resource's bytes.**
@@ -1030,7 +1059,7 @@ ARG2:
 
 texop_test's MULTIPLYADD and LERP rows (0x00ff3300 and 0x00003333) no
 longer skip at visual.c:12818 on the d3d9 legs or at d3d8/visual.c:3311 in
-the `d3d8-visual` subtest of the i686-arm64 leg. A failing row shows as a
+the `d3d8-visual` subtest of the i686 leg. A failing row shows as a
 new site at visual.c:12835 or d3d8/visual.c:3328.
 
 ## What the baseline records — and where classes live
@@ -1176,8 +1205,8 @@ keep them.
 both, and `dlls/d3d8/tests` only gains a generated block of test-selection
 macros before each `START_TEST`, so no site moves. Recorded locally on an
 Apple Silicon machine under v0.7.0's own Wine with its test binaries: the
-arm64 Wine's keys (`i686-arm64`, `arm64x` and their `+scale` forms), with
-`d3d8.dll` loading from the `d3d8` family's mtld3d tree on `i686-arm64`.
+arm64 Wine's keys (`i686`, `x86_64` and their `+scale` forms), with
+`d3d8.dll` loading from the `d3d8` family's mtld3d tree on `i686`.
 The flaky and ceiling pins kept their values: test_wndproc 4471 and 4476
 and test_cursor_clipping 14946 read 0 on every key, and test_fetch4 15786
 read 3, all tolerated. Every other site read its old count on every key.)
@@ -1194,7 +1223,7 @@ tests add one site on every key, `test_map_partial_range` 29610,
 `expected`; `test_shared_handle` passes since an extended device creates
 shared resources (#1350). The other new tests pass. Recorded locally on an
 Apple Silicon machine under v0.6.0's own Wine with its test binaries: the
-arm64 Wine's keys (`i686-arm64`, `arm64x`
+arm64 Wine's keys (`i686`, `x86_64`
 and their `+scale` forms). Every other site reads its Wine 11.21 count at
 its new line. The flaky and ceiling pins kept their values: test_wndproc
 4471 and 4476 and test_cursor_clipping 14946 read 0 on every key, and
@@ -1210,8 +1239,8 @@ lines later, `test_window_position` from 15039 to 15081,
 15399, and no other site moves. The new test presents, destroys the
 device window and presents three more times, and passes on every key
 recorded here. Recorded locally on an Apple Silicon machine, twice, with
-the release's own test binaries: the arm64 Wine's keys (`i686-arm64`,
-`arm64x` and their `+scale` forms). The two runs read the same sites at the
+the release's own test binaries: the arm64 Wine's keys (`i686`,
+`x86_64` and their `+scale` forms). The two runs read the same sites at the
 same counts, and the keys hold every earlier count at its new line. The
 flaky and ceiling pins kept their values: test_wndproc 4471 and 4476 and
 test_cursor_clipping 14946 read 0 on every key recorded here, and
@@ -1264,7 +1293,7 @@ runner: on tests 7, 9, 15, 17, 23, 25 and 31 it is still under
 runner does not count. The pin move also brings a loadable d3d12.dll (from
 arm64-11.19-3 on), so `init_d3d9on12_modules` 15146 reads 1 on every key.
 Recorded locally on an Apple Silicon machine: the arm64 Wine's keys
-(`i686-arm64`, `arm64x` and their `+scale` forms) under arm64-11.20-1. The
+(`i686`, `x86_64` and their `+scale` forms) under arm64-11.20-1. The
 flaky and ceiling pins kept their values: test_wndproc 4471 and 4476 read 0
 on every key recorded here, and test_fetch4 15786 read 3 to 9, all
 tolerated.)
@@ -1327,8 +1356,9 @@ pin). Every other tag is documentation, so a correction between `real`,
 
 #### Desktop mode switching, and how fullscreen honors the requested size
 
-A fullscreen device sets the display mode the app asked for through user32,
-as native does, then takes a borderless window over the monitor. The
+A fullscreen device takes the window borderless at the mode's size, sets the
+display mode the app asked for through user32, as native does, and covers
+the monitor in that mode. The
 mode-set is meant to stay virtual: with Wine's `EmulateModeset` on (the
 harness pins it, and so does the launcher) win32u leaves the physical display
 alone, answers the desktop mode, `GetSystemMetrics`, `GetMonitorInfo`, the
@@ -1522,7 +1552,7 @@ app is then inactive when the test's `Reset` sets the device's mode again,
 and the second `SetForegroundWindow(GetDesktopWindow())` changes no
 activation, so no `WM_ACTIVATEAPP(FALSE)` arrives to restore it. 4298 stays
 the decision recorded above; `ceiling` keeps its pin of two and tolerates
-one. 4324 and 4325 carry no pin: `i686-arm64` reads them as zero, so a read
+one. 4324 and 4325 carry no pin: `i686` reads them as zero, so a read
 of one there is a new site.
 
 4253/4294/4420/4483 are the kept device-loss divergence, not an unwritten
@@ -1556,11 +1586,11 @@ line moves only with that decision.
 
 4471/4476 are flaky macdrv window-message timing sites;
 mtld3d does not call `SetWindowPos` or `MoveWindow` on those paths. Both are
-pinned at one on all four device legs (`i686-arm64`, `arm64x` and their
+pinned at one on all four device legs (`i686`, `x86_64` and their
 `+scale` forms). They flap there: in the runs of 2026-10-18, 4476 read one
-in four of the five native `arm64x` device runs, and at least once on
-`arm64x+scale` and `i686-arm64+scale`, reading zero only in the runs that
-recorded those sections, and 4471 read one once on `i686-arm64`. A re-record
+in four of the five native `x86_64` device runs, and at least once on
+`x86_64+scale` and `i686+scale`, reading zero only in the runs that
+recorded those sections, and 4471 read one once on `i686`. A re-record
 that reads them as zero drops the pins, and they are put back by hand: the
 tolerance applies only to a site its leg's section holds, so without a pin a
 read of one is a new failing site.
@@ -1851,8 +1881,8 @@ build ships a loadable d3d12.dll: the win_skip sits after the three
 LoadLibrary calls, and a failed load takes a plain `skip()` that counts
 nothing. Mach9's arm64 Wine ships a d3d12.dll that both the i386 and the
 x86_64 test process load from arm64-11.19-3 on (vkd3d-proton, in the dxmt
-tree its default rules select), so every key reads 1: `i686-arm64`,
-`arm64x` and their `+scale` forms. Exporting a stub `Direct3DCreate9On12`
+tree its default rules select), so every key reads 1: `i686`,
+`x86_64` and their `+scale` forms. Exporting a stub `Direct3DCreate9On12`
 would not clear it: with the export present, `test_d3d9on12` expects `S_OK`
 from the device's `QueryInterface` for `IDirect3DDevice9On12` at 15270 and
 calls through the returned pointer at 15271, so the test would crash on the
@@ -1988,9 +2018,13 @@ still clamps at `c255`), and the runner counts none of them.
 Sites: 25296=flaky
 
 The failing config is exactly the plain (no DISCARD/NOOVERWRITE) PARTIAL
-lock of a contended Direct buffer, which native stalls for. Our buffer-
-rename design deliberately removed that stall (`plan_lock` → WriteInPlace);
-re-adding it is the only fix and is a rejected perf regression. Whether the
+lock of a contended Direct vertex buffer, which native stalls for. Our buffer-
+rename design deliberately removed that stall (`plan_lock` →
+`ContendedPartial`, which `vb_lock` writes in place); re-adding it is the
+only fix and is a rejected perf regression. An index buffer settles the same
+lock against the bytes its unretired draws read (`refine_index_lock`), which
+needs no stall unless another lock is open, but a vertex buffer has no such
+bound (see the kept divergence above). Whether the
 test observes the divergence is a per-run CPU-vs-GPU race (the probe's Lock
 write lands before or after the GPU consumes the in-flight draw), so the
 count flutters between 0 and 1 across runs of the same binary; it read 0 on
@@ -2255,7 +2289,7 @@ buffer rather than handing back the pinned pointer with its contents.
 `d3d8.dll` hands each call to mtld3d's `d3d9.dll`, so most d3d8 sites are a
 D3D9 cluster's decision seen through the D3D8 API, and their prose points
 there. The sites keep d3d8's own line numbers under the `d3d8/` prefix, and
-only the `i686-arm64` keys carry them. The D3D8 differences the frontend
+only the `i686` keys carry them. The D3D8 differences the frontend
 makes itself pass: caps cut to D3D8's flags, the default `D3DRS_POINTSIZE_MIN`
 of 0, the depth surface checked against the target, the viewport checked
 against the target, `CopyRects` by pool, the refused vertex shader whose
@@ -2381,8 +2415,9 @@ As `visual.c/test_max_index16`: Metal restarts the strip at index 0xffff.
 ### d3d8/visual.c/test_map_synchronisation
 Sites: 10734=flaky
 
-As `visual.c/test_map_synchronisation`: the plain lock of a busy buffer
-writes in place without a stall, and whether the test sees it is a race.
+As `visual.c/test_map_synchronisation`: the plain partial lock of a busy
+vertex buffer writes in place without a stall, and whether the test sees it
+is a race.
 
 ### d3d8/visual.c/test_mipmap_upload
 Sites: 12242=expected

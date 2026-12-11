@@ -33,20 +33,22 @@ Two commands, both green before you commit:
 
 - `make check` is `cargo fmt --check`, clippy with `nursery` and `pedantic`,
   `make audit`, the Makefile's own tests (`test-isolation` and
-  `test-e2e-discovery`), and `make doc`. Its clippy and doc legs include
-  `clippy-native-d3d` and `doc-native-d3d`, the native build. It also runs
-  the host (`clippy-host`) and i686 clippy legs again, and the host-native
-  unit tests that `make test` runs, on a `PERF=1` build (`clippy-perf` and
-  `test-unit-perf`), since no other gate compiles the perf telemetry or the
-  tests behind `cfg(perf_tracking)`. Only the check legs deny warnings, so a
-  plain `cargo clippy` in an editor reports without failing. Each audit
-  finding names the section of `docs/CONVENTIONS.md` behind it; read that
+  `test-e2e-discovery`), the present clock driver's (`test-clock-measure`),
+  and `make doc`. Its clippy and doc legs include `clippy-native-d3d` and
+  `doc-native-d3d`, the native build. It also runs the host (`clippy-host`)
+  and i686 clippy legs again, and the host-native unit tests that `make test`
+  runs, on a `PERF=1` build (`clippy-perf` and `test-unit-perf`), since no
+  other gate compiles the perf telemetry or the tests behind
+  `cfg(perf_tracking)`. Only the check legs deny warnings, so a plain
+  `cargo clippy` in an editor reports without failing. Each audit finding
+  names the section of `docs/CONVENTIONS.md` behind it; read that
   section rather than pattern-matching your way past the grep.
 - `make test` is the host-native unit tests, `test-e2e-native-d3d` (the
   suite's macOS build against the native `libd3d9.dylib`, without Wine), and
   the end-to-end suite under the arm64 Wine `WINE_SDK` names, one leg per
-  build a game loads there: `test-e2e-i686`, the 32-bit suite against the
-  i686 build, and `test-e2e-arm64x`, the x64 suite against the ARM64X build.
+  build a game loads there, each named after its test binaries:
+  `test-e2e-i686`, the 32-bit suite against the i686 build, and
+  `test-e2e-x86_64`, the x64 suite against the ARM64X build.
   A third Wine leg, `test-e2e-arm64`, runs the suite as native ARM64
   processes against the ARM64X build's ARM64 half, in a private clone of
   `WINE_SDK` and a prefix made after its install. The native leg's known
@@ -194,20 +196,28 @@ In CI every end-to-end leg uploads all four kinds of file as its
 `e2e-logs-<leg>` artifact on every run, kept fourteen days; the directory
 holds the ten newest `.stderr`, `.layer-log` and `.process-log` files and
 the ten newest logs of each test binary, so a leg that restarted more than
-ten processes hands back the accounts of its last ten. They are the layer's
-side of a red leg, which the job log lacks: when one leg reads back black on
-test after test while its sibling legs are green, re-run the failed jobs
-first (`gh run rerun <run-id> --failed`, which lands on a fresh machine) and
-read the command buffer errors in the artifact's log, since a hosted runner's
-GPU can fail that way with no hang line in the job log and nothing else
-tells it from a regression. A `CreateBackbuffer` failure on CI is read from
-the unix line, which names the request and the device. A sane request (the
-window's size, `BGRA8Unorm`, a sample count the device answered for) that
-Metal refused is a runner fault: re-run the failed jobs and check the
-system log for the kernel's `addObject: Object already exists`, the refusal
-the probe workflow's `Paravirtual: texture create and release churn` rows
-look for. A line naming a zero dimension or a null handle is the layer's own
-bug.
+ten processes hands back the accounts of its last ten. A test that runs its
+workload in a child process logging into a directory of its own
+(`run_child_keeping_logs` in `windows/tests/tests/e2e/device.rs`) copies
+the child's log into the log directory as `<test>.<child>-<pid>.layer-log`
+when the child ends and removes the copy once its checks have passed, so a
+failed test leaves its child's log in the artifact beside its own
+`.stderr`. A child still running after `CHILD_BOUND`, which
+`windows/tests/src/harness.rs` sets below the runner's `TIMEOUT`, is
+killed, its log kept the same way, and the test fails. These files are the
+layer's side of a red leg, which the job log lacks: when one leg reads back
+black on test after test while its sibling legs are green, re-run the
+failed jobs first (`gh run rerun <run-id> --failed`, which lands on a fresh
+machine) and read the command buffer errors in the artifact's log, since a
+hosted runner's GPU can fail that way with no hang line in the job log and
+nothing else tells it from a regression. A `CreateBackbuffer` failure on CI
+is read from the unix line, which names the request and the device. A sane
+request (the window's size, `BGRA8Unorm`, a sample count the device
+answered for) that Metal refused is a runner fault: re-run the failed jobs
+and check the system log for the kernel's
+`addObject: Object already exists`, the refusal the probe workflow's
+`Paravirtual: texture create and release churn` rows look for. A line
+naming a zero dimension or a null handle is the layer's own bug.
 
 Two things are worth knowing when a test process looks wrong. Once a device
 has existed, `d3d9.dll` terminates the process from the
@@ -348,7 +358,7 @@ moves it by 8 %.
 `make bench` and `make bench-ab` run under the Wine `WINE_SDK` names and
 measure one build: `ARCH=i686`, the default, the i686 build under the i686
 benchmark binary, the path World of Warcraft 1.12 and 3.3.5a take, whose x86
-translator runs our 32-bit DLLs, and `ARCH=arm64x` the ARM64X build under the
+translator runs our 32-bit DLLs, and `ARCH=x86_64` the ARM64X build under the
 x86_64 benchmark binary. `bench-ab` gets a private clone of that Wine with
 a fresh prefix, as `test-e2e-arm64` does, and both legs run in it, so they
 share one prefix and one wineserver. The clone's own mtld3d tree holds no
@@ -358,7 +368,7 @@ leg's processes its directory as `WINEDLLPATH`, which the loader searches
 after the clone's own directories. A process that misses it finds no
 `d3d9.dll`, and the runner fails a run whose legs loaded one image of a
 binary while their directories hold two different files of it, or the other
-way round. `ARCH=arm64x make bench-ab` needs a `BASE` whose Makefile has
+way round. `ARCH=x86_64 make bench-ab` needs a `BASE` whose Makefile has
 `windows-arm64x`: it stops with a message naming `BASE` otherwise. A `BASE`
 whose Makefile predates `WINE_SDK` as the one Wine is given the variables of
 its own layout as well, all naming `WINE_SDK`, so `make bench-ab BASE=<an
@@ -414,12 +424,32 @@ base from before that change, so such a run names it in `ACCEPT`, and only
 that run: the next change to the count fails again. Against v0.11.0 or an
 older base, `cold_start`'s `prewarm.shaders` reads 98 in the base and 92 in
 the candidate. Since #1050 an unlit fixed-function draw no longer keys
-`D3DRS_SPECULARENABLE` into its vertex shader (`build_vs_flags` in
-`windows/core/src/ff_state.rs`), and the benchmark's 24 fixed-function
-combinations toggle specular on 12 unlit ones, so six pairs of them share
-one shader. Nothing goes unprepared: both legs pre-warm 196 pipelines with
-none failed or skipped, and every shader the candidate's cache holds is
-pre-warmed. Such a run takes `ACCEPT=prewarm.shaders`.
+`D3DRS_SPECULARENABLE` into its vertex shader (`canonicalize_lighting`,
+part of `FfVsKey::canonical` in `windows/core/src/dxso/ff.rs`), and the
+benchmark's 24 fixed-function combinations toggle specular on 12 unlit
+ones, so six pairs of them share one shader. Nothing goes unprepared: both
+legs pre-warm 196 pipelines with none failed or skipped, and every shader
+the candidate's cache holds is pre-warmed. Such a run takes
+`ACCEPT=prewarm.shaders`.
+
+Against a base that compiles one library per shader key, the shader keys
+whose MSL is identical share one library and, through its function, one
+pipeline. Body sharing leaves the per-key counts alone:
+`perf.cache_libs_count` and `prewarm.shaders` still count keys.
+`perf.cache_bodies_count`, the libraries, is new in the candidate. Against a
+base from before the canonical fixed-function keys and the narrowed
+variants, a benchmark whose draws differ only in state their shaders do not
+read makes fewer keys, so `perf.cache_libs_count`, `prewarm.shaders`,
+`cache.shaders`, `cache.ff_shaders`, `cache.pipelines`, `prewarm.pipelines`
+and `perf.cache_pipelines_count` can read lower; that comparison names them
+in `ACCEPT` too. `perf.cache_pipelines_count` and `cold_start`'s
+`prewarm.pipelines` read lower in a benchmark whose keys share a body, by the
+pipelines that differed only in which key's function they named, and
+`prewarm.duplicates` reads higher by as many. Such a run takes
+`ACCEPT=` naming the counts that moved. In `make bench-host`, every
+`host_emit_<corpus>` row's exact `msl.bytes_total` and `msl.bytes_max` read
+lower against a base that names entry points after kind and key, whether or
+not any keys share a body: every entry name got shorter.
 
 `make bench-host` is the one benchmark that needs no Wine: it times DXSO
 parsing and MSL emission on this machine over two synthetic corpora and any
@@ -483,6 +513,16 @@ game's count, but never closer than 5. A `shape` line without the state keys
 still parses: its state mix prints as not reported and is not judged. Run it
 by hand when building or reshaping a scene that stands for a game; it is no
 gate.
+
+`make cache-inventory CACHE='<path> <path>'` runs the host emitter of `make
+bench-host` with `--inventory`, which times nothing: per cache, it counts the
+shader records that hold the same MSL body under different keys, the
+pipeline recipes left once recipes name their shaders by body, and the
+distinct pipeline keys among them. To read a cache whose path has a space,
+copy it into a directory whose path has none and name that directory; the
+Makefile target's comment gives the forms `CACHE` takes. It reads only
+caches of this build's container format and shader schema, and names the
+versions of any other.
 
 Bench numbers come from `PROD=1 PERF=1` builds only; `make bench-ab` builds
 both legs that way and refuses any other profile, since `release` carries
@@ -576,9 +616,9 @@ instead of quietly simplifying.
 ## Working on conformance
 
 ```sh
-make conformance                       # both legs (i686 and arm64x), diffed against the baseline
+make conformance                       # both legs (i686 and x86_64), diffed against the baseline
 make conformance-i686                  # one leg, one runner process
-make conformance-isolate ONLY=visual ARCH=arm64x REPEAT=1
+make conformance-isolate ONLY=visual ARCH=x86_64 REPEAT=1
 make conformance-isolate ONLY=device ARCH=i686 REPEAT=20 VARIANT=scale LOG=debug
 make conformance-baseline-i686         # re-record this leg's entries
 ```
@@ -627,12 +667,14 @@ Each of these rots silently when it is left for later:
   the `mtld3d.conf` sample with the default and a short why.
 - A new built-in app profile ships with the rationale for every key it sets as
   the comment on its entry in `windows/core/src/app_profile.rs` and a test that
-  resolves it from the version strings the shipped binary actually carries,
-  or from its Steam app id when the binary carries no version resource.
+  resolves it from each of its identities: the version strings the shipped
+  binary actually carries, its Steam app id when the binary carries no
+  version resource, or, for a build with neither, the image's
+  `TimeDateStamp` and `SizeOfImage`, which match that one build only.
   `docs/GAMES.md` names a game's profile in its row; the settings and
   reasons stay in `app_profile.rs`.
-  A profile that pins neither a version field nor a Steam app id is not a
-  profile, it is a name collision waiting to happen.
+  An identity that pins nothing beyond the executable's name is not an
+  identity, it is a name collision waiting to happen.
 - A new `Clone` or `Copy` derive updates `scripts/derive_inventory.txt`
   (`scripts/audit.sh --update-derives`).
 
@@ -684,11 +726,12 @@ The description is what survives, and for anything non-trivial it carries:
 CI runs one Wine, the arm64 Wine of the Mach9 release the Makefile pins
 (`WINE_RELEASE`), and its macOS jobs run on one image, xcode-27 (the release
 draft job runs on `ubuntu-latest`). Each test leg is named after the
-Makefile target it runs: the e2e legs `i686`, `arm64x`, the native ARM64
-`arm64` and `native-d3d`, the macOS build against the native dylib, the
-conformance legs `i686` and `arm64x`, and one scaled leg of each suite,
-`i686-scale`. Every conformance leg runs that release's
-`d3d9_test.exe`; the `native-d3d` leg runs no Wine and skips its download.
+Makefile target it runs, and a Wine leg after its test binary: the e2e legs
+`i686`, `x86_64`, the native ARM64 `arm64` and `native-d3d`, the macOS build
+against the native dylib, the conformance legs `i686` and `x86_64`, and one
+scaled leg of each suite, `i686-scale`. Every conformance leg runs that
+release's `d3d9_test.exe`; the `native-d3d` leg runs no Wine and skips its
+download.
 
 Four jobs compile, and the test machines replay what two of them packed.
 `build` packs the layer half of the stage (`make stage-build`: the i686 and
@@ -702,7 +745,8 @@ steps of one job, and `check-perf` runs the `PERF=1` Clippy and unit-test
 legs of `make check` in parallel with it, since those build into a target
 directory of their own. Only `build` saves caches, and only those whose key
 missed, so a pull request's run saves only what main's caches lack, and
-`cache-cleanup.yml` deletes a pull request's caches when it closes.
+`cache-cleanup.yml` deletes the caches of closed pull requests in a daily
+sweep, so they live at most a day after the close.
 
 Production bundles are built by the release jobs only, also on xcode-27, so
 they carry the ARM64X pair beside the i686 build. Each of the two bundle jobs

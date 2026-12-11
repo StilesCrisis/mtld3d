@@ -1,9 +1,18 @@
 //! Display mode and device-window management for a fullscreen device.
 //!
-//! A fullscreen `CreateDevice` activates the focus window, sets the display
-//! mode the game asked for through user32, exactly as native D3D9 does, then
-//! strips the window's decoration and stretches it over the monitor rect. What
-//! it deliberately does **not** do is make the window topmost.
+//! A fullscreen `CreateDevice` activates the focus window, strips the window's
+//! decoration and sizes it to the requested mode at the monitor's origin, sets
+//! the display mode the game asked for through user32, as native D3D9 does,
+//! and stretches the window over the monitor rect, which is now the mode's.
+//! What it deliberately does **not** do is make the window topmost.
+//!
+//! The decoration goes before the mode-set. A mode change that leaves a
+//! titled window larger than the screen has `AppKit` resize it, and Wine's
+//! mac driver asks the window's thread about that resize from inside the
+//! mode change, while win32u holds its display lock; a driver that reads a
+//! display metric there waits on that lock forever (Wine bug 60968). `AppKit`
+//! keeps only a titled window on the screen, so a borderless one is never
+//! resized there.
 //!
 //! The mode-set is what keeps the game's coordinate spaces in agreement. A
 //! game sizes its rendering and its mouse handling from the mode it picked;
@@ -93,8 +102,8 @@ use std::sync::{LazyLock, Mutex};
 use log::{Level, debug, info, log, warn};
 use mtld3d_core::{
     display_mode::{
-        ModeRequest, ModeSetOutcome, RegistryRestore, effective_refresh, held_rate, mode_set_plan,
-        registry_mode_current,
+        ModeRequest, ModeSetAttempt, ModeSetOutcome, RegistryRestore, effective_refresh, held_rate,
+        mode_set_plan, registry_mode_current,
     },
     fullscreen_log::{LeaveReason, RectLabel, SessionMode, WindowPlacement},
     fullscreen_resize::REASSERTS_LOGGED_AT_INFO,
@@ -391,12 +400,14 @@ pub fn warn_if_dpi_scaled(hwnd: *mut c_void) {
 /// broadcast. A request at the current size that names another rate asks for
 /// that rate alone ([`mode_set_plan`]). Each attempt is a `CDS_FULLSCREEN`
 /// change (temporary, so the registry mode stays the desktop's for
-/// [`restore_registry_mode`]). A refused size is warned about once and the
-/// caller keeps the monitor-covering window as the fallback; a refused rate
-/// leaves a mode of the right size in place and is noted once. `held` is the
-/// session's mode before this request: a rate it set at the registry mode's
-/// size that the request drops or user32 refuses is undone by restoring the
-/// registry mode. The caller names the outcome in its transition line.
+/// [`restore_registry_mode`]), logged at info before the call
+/// ([`ModeSetAttempt`]) so a mode-set that never returns still names its
+/// mode. A refused size is warned about once and the caller keeps the
+/// monitor-covering window as the fallback; a refused rate leaves a mode of
+/// the right size in place and is noted once. `held` is the session's mode
+/// before this request: a rate it set at the registry mode's size that the
+/// request drops or user32 refuses is undone by restoring the registry mode.
+/// The caller names the outcome in its transition line.
 fn set_display_mode(request: ModeRequest, held: Option<ModeRequest>) -> ModeSetOutcome {
     let current = query_display_mode(ENUM_CURRENT_SETTINGS);
     let registry = query_display_mode(ENUM_REGISTRY_SETTINGS);
@@ -419,6 +430,7 @@ fn set_display_mode(request: ModeRequest, held: Option<ModeRequest>) -> ModeSetO
             dm.fields |= DM_DISPLAYFREQUENCY;
             dm.display_frequency = attempt.refresh_hz;
         }
+        info!(target: LOG_TARGET, "{}", ModeSetAttempt::fullscreen(attempt, was));
         ret = change_display_settings(Some(&mut dm), CDS_FULLSCREEN);
         if ret == DISP_CHANGE_SUCCESSFUL {
             return ModeSetOutcome::Changed {
@@ -503,8 +515,8 @@ fn set_requested_mode(requested: Option<ModeRequest>, held: Option<ModeRequest>)
 /// the desktop's rate back, and a session that set none leaves a rate the
 /// user chose alone. Compared, a rate either view reports as 0 or 1 is
 /// unknown and leaves the size to decide ([`registry_mode_current`]). The
-/// caller names the outcome in its own line, which says why the mode went
-/// back.
+/// call is logged at info before it is made ([`ModeSetAttempt`]); the caller
+/// names the outcome in its own line, which says why the mode went back.
 fn restore_registry_mode(session_rate: bool) -> RegistryRestore {
     let Some(cur) = query_display_mode(ENUM_CURRENT_SETTINGS) else {
         return RegistryRestore::Unreadable;
@@ -520,6 +532,7 @@ fn restore_registry_mode(session_rate: bool) -> RegistryRestore {
         return RegistryRestore::AlreadyCurrent(reported_mode(reg));
     }
     let (was, registry) = (reported_mode(cur), reported_mode(reg));
+    info!(target: LOG_TARGET, "{}", ModeSetAttempt::registry(registry, was));
     let ret = change_display_settings(None, 0);
     if ret == DISP_CHANGE_SUCCESSFUL {
         RegistryRestore::Restored { registry, was }
@@ -1003,11 +1016,13 @@ pub fn activate_focus_window(focus: *mut c_void) {
     }
 }
 
-/// Take `hwnd` fullscreen: set `mode`, then no decoration, covering the monitor.
+/// Take `hwnd` fullscreen: no decoration at the mode's size, then set `mode`.
 ///
 /// The window's pre-fullscreen style and rect are captured first so [`leave`]
 /// can put it back, in the desktop mode's coordinates since the mode-set
-/// comes after. The z-order is deliberately untouched; see the module docs.
+/// comes after. The window is made borderless at the mode's size before the
+/// mode-set ([`prepare_fullscreen_window`]) and covers the monitor after it.
+/// The z-order is deliberately untouched; see the module docs.
 /// With `manage_window` false (`D3DCREATE_NOWINDOWCHANGES`) the window half
 /// is skipped: the state is captured, the window is left to the app, and
 /// every later window transition is a no-op. The mode is set either way.
@@ -1034,12 +1049,16 @@ pub fn enter(
         mode: None,
         manage_window,
     };
+    let manage = !window_changes_suppressed(&saved);
+    if manage {
+        prepare_fullscreen_window(hwnd, &saved, mode);
+    }
     let outcome = set_requested_mode(mode, held);
     saved.mode = outcome.held_after(held);
-    let placement = if window_changes_suppressed(&saved) {
-        WindowPlacement::AppOwned
-    } else {
+    let placement = if manage {
         apply_fullscreen_window(hwnd, &saved)
+    } else {
+        WindowPlacement::AppOwned
     };
     info!(
         target: LOG_TARGET,
@@ -1208,18 +1227,53 @@ const fn fullscreen_exstyle(exstyle: u32) -> u32 {
     exstyle & !(WS_EX_WINDOWEDGE | WS_EX_CLIENTEDGE)
 }
 
-/// Strip the decoration and stretch `hwnd` over the primary monitor.
+/// Strip the decoration and size `hwnd` to `mode` at the primary monitor's origin.
 ///
-/// Runs after any mode-set: win32u recomputes a window's physical rect only
-/// on its next `SetWindowPos`, so this is also what puts the `NSWindow` onto
-/// the physical monitor once the mode is in place. Returns where the window
-/// went, for the caller's transition line.
-fn apply_fullscreen_window(hwnd: *mut c_void, saved: &SavedWindow) -> WindowPlacement {
+/// [`enter`] runs this before its mode-set, so the mode change finds a
+/// borderless window (the module docs say why), and the window's `WM_SIZE`
+/// names the back-buffer size the game asked for rather than the desktop's.
+/// A request that names no settable mode follows the window, so there the
+/// window covers the monitor. [`apply_fullscreen_window`] places the window
+/// again after the mode-set, onto the rect the mode-set left, whether it
+/// changed the mode, failed, or was emulated.
+fn prepare_fullscreen_window(hwnd: *mut c_void, saved: &SavedWindow, mode: Option<ModeRequest>) {
     let _driving = DrivingGuard::new(hwnd);
+    strip_decoration(hwnd, saved);
+    let Some(monitor) = primary_monitor_rect() else {
+        return;
+    };
+    let rect = mode.map_or(monitor, |mode| Rect {
+        right: monitor.left.saturating_add_unsigned(mode.width),
+        bottom: monitor.top.saturating_add_unsigned(mode.height),
+        ..monitor
+    });
+    set_window_pos(
+        hwnd,
+        core::ptr::null_mut(),
+        rect,
+        SWP_FRAMECHANGED | SWP_NOACTIVATE | SWP_SHOWWINDOW | SWP_NOZORDER,
+    );
+}
+
+/// Give `hwnd` the fullscreen style and extended style of its saved windowed ones.
+fn strip_decoration(hwnd: *mut c_void, saved: &SavedWindow) -> (u32, u32) {
     let style = fullscreen_style(saved.style);
     let exstyle = fullscreen_exstyle(saved.exstyle);
     set_window_long(hwnd, GWL_STYLE, style);
     set_window_long(hwnd, GWL_EXSTYLE, exstyle);
+    (style, exstyle)
+}
+
+/// Strip the decoration and stretch `hwnd` over the primary monitor.
+///
+/// Runs after the mode-set of [`enter`], [`update`] and [`reactivate`], and
+/// on an external resize ([`reassert_cover`]). win32u recomputes a window's
+/// physical rect only on its next `SetWindowPos`, so this is also what puts
+/// the `NSWindow` onto the physical monitor once the mode is in place.
+/// Returns where the window went, for the caller's transition line.
+fn apply_fullscreen_window(hwnd: *mut c_void, saved: &SavedWindow) -> WindowPlacement {
+    let _driving = DrivingGuard::new(hwnd);
+    let (style, exstyle) = strip_decoration(hwnd, saved);
 
     let Some(rect) = primary_monitor_rect() else {
         warn!(target: LOG_TARGET, "GetMonitorInfo failed — device window not resized to the monitor");
@@ -1256,7 +1310,9 @@ fn apply_fullscreen_window(hwnd: *mut c_void, saved: &SavedWindow) -> WindowPlac
 /// Client-area validation must see the restored window. Keep the original
 /// session intact for a retry, and roll back to the actual display mode and
 /// window state, which the application may have changed while fullscreen.
-/// A failed snapshot rejects the transition before anything moves.
+/// A failed snapshot rejects the transition before anything moves. The
+/// rollback's mode-set is logged at info before it is made
+/// ([`ModeSetAttempt`]).
 pub fn try_leave(saved: &SavedWindow, kind: LeaveKind, accept: impl FnOnce() -> bool) -> bool {
     let mut mode = empty_devmode();
     if !enum_display_settings(ENUM_CURRENT_SETTINGS, &mut mode) {
@@ -1281,6 +1337,9 @@ pub fn try_leave(saved: &SavedWindow, kind: LeaveKind, accept: impl FnOnce() -> 
     if accept() {
         return true;
     }
+    let snapshot = reported_mode(display_mode_from_devmode(&mode));
+    let was = query_display_mode(ENUM_CURRENT_SETTINGS).map_or(UNREAD_MODE, reported_mode);
+    info!(target: LOG_TARGET, "{}", ModeSetAttempt::rollback(snapshot, was));
     let result = change_display_settings(Some(&mut mode), CDS_FULLSCREEN);
     // A window with no snapshot was the app's or was already destroyed, and
     // is left as it is.
@@ -1300,7 +1359,6 @@ pub fn try_leave(saved: &SavedWindow, kind: LeaveKind, accept: impl FnOnce() -> 
         );
         WindowPlacement::Placed(rect.label())
     });
-    let snapshot = reported_mode(display_mode_from_devmode(&mode));
     if result == DISP_CHANGE_SUCCESSFUL {
         info!(
             target: LOG_TARGET,
