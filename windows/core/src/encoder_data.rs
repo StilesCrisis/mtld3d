@@ -28,9 +28,18 @@ use crate::{
 };
 
 bitflags::bitflags! {
+    /// What a depth bind attaches: the surface's properties, restated by every bind of it.
+    #[derive(Clone, Copy)]
     pub struct BindDepthOpFlags: u8 {
         const SAMPLEABLE = 1 << 0;
         const HAS_STENCIL = 1 << 1;
+        /// The surface was created with `Discard = TRUE`, so it loses its contents at `Present`.
+        ///
+        /// The presenting swap chain's `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL`,
+        /// which covers every surface, rides the frame instead
+        /// (`FrameDataFlags::DISCARD_DEPTH_STENCIL`). See
+        /// `CurrentAttachmentFlags::DEPTH_DISCARD`.
+        const DISCARD = 1 << 2;
     }
 }
 
@@ -580,12 +589,19 @@ pub struct DestroyTextureOp {
 
 /// A vertex or index buffer released with no CPU backing left to retire.
 ///
-/// A `D3DPOOL_DEFAULT` `D3DUSAGE_WRITEONLY` buffer drops its CPU copy once
-/// an upload has carried every byte, so its release has no `PageBox` to send
+/// A `Staged` buffer's CPU copy goes back to its allocator at the release,
+/// or once an upload has carried every byte for a `D3DPOOL_DEFAULT`
+/// `D3DUSAGE_WRITEONLY` one, so the release has no `PageBox` to send
 /// through the retention queue. The device buffer the draws bind is still
 /// cached on the encoder, and this is what takes it out.
 pub struct DestroyBufferOp {
     pub buffer_id: BufferId,
+    /// The submission the destroy waits for at least.
+    ///
+    /// The encoder waits for the last one that used the device buffer too.
+    pub after: u64,
+    /// Bytes that count toward the retention cap until the destroy, 0 for none.
+    pub counted: u64,
 }
 
 pub struct NoteColorReadOp {
@@ -884,6 +900,13 @@ bitflags::bitflags! {
         ///
         /// The paired decoder consumes this transport bit before rendering.
         const VALIDATION_INVENTORY = 1 << 4;
+        /// The swap chain this frame's `Present` shows has `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL`.
+        ///
+        /// D3D9 then drops the contents of every depth-stencil surface the
+        /// frame leaves bound or switches away from. Set at `Present` from the
+        /// presenting chain's parameters, so a frame that ends any other way
+        /// keeps them; forwarded through `FrameReset::discard_depth_stencil`.
+        const DISCARD_DEPTH_STENCIL = 1 << 5;
     }
 }
 
@@ -1053,8 +1076,8 @@ pub struct FrameInit {
     pub render_scale: RenderScale,
     /// Whether the back buffer starts each frame undefined, from the swap effect.
     ///
-    /// Forwarded to `PassState::reset_frame`: Rule A discards the back buffer
-    /// on first use only under `D3DSWAPEFFECT_DISCARD`.
+    /// Forwarded to `PassState::reset_frame`; `BackbufferContents` says what
+    /// reads it.
     pub backbuffer_contents: BackbufferContents,
     pub depth_texture: MetalHandle<MTLTextureKind>,
     /// `true` when the frame's default depth attachment is a combined depth+stencil format.
@@ -1149,6 +1172,15 @@ impl FrameData {
             self.flags.union(FrameDataFlags::NO_PRESENT)
         } else {
             self.flags.difference(FrameDataFlags::NO_PRESENT)
+        };
+    }
+
+    /// Declare whether the presenting swap chain discards depth-stencil contents at `Present`.
+    pub const fn set_discard_depth_stencil(&mut self, discard: bool) {
+        self.flags = if discard {
+            self.flags.union(FrameDataFlags::DISCARD_DEPTH_STENCIL)
+        } else {
+            self.flags.difference(FrameDataFlags::DISCARD_DEPTH_STENCIL)
         };
     }
 

@@ -13,6 +13,7 @@
 mod additional_swap_chain;
 mod back_buffer_chain;
 mod client_surface;
+mod cursor_placement;
 mod cursor_resize;
 // `d3d8.dll` is built for i686 alone.
 #[cfg(target_arch = "x86")]
@@ -31,6 +32,7 @@ mod kept_view_display;
 mod lock_lifetime;
 mod mrt;
 mod multi_device;
+mod packed_buffers;
 mod panic_report;
 mod present_clock;
 mod render_scale;
@@ -42,3 +44,4 @@ mod startup_log;
 mod textures;
 mod unwritten_levels;
 mod window_lifecycle;
+mod window_procedure;

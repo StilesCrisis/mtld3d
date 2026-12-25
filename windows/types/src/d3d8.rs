@@ -13,6 +13,9 @@ use super::{D3DLOCKED_BOX, D3DLOCKED_RECT, Guid};
 /// `D3D_SDK_VERSION` of the Direct3D 8.1 SDK, the value `Direct3DCreate8` is passed.
 pub const D3D8_SDK_VERSION: u32 = 220;
 
+/// `D3DCAPS2_CANRENDERWINDOWED`, a `Caps2` flag D3D8 has and D3D9 dropped.
+pub const D3DCAPS2_CANRENDERWINDOWED: u32 = 0x0008_0000;
+
 /// `D3DSWAPEFFECT_COPY_VSYNC`: D3D8's copy swap that waits for the vertical blank.
 pub const D3DSWAPEFFECT_COPY_VSYNC: u32 = 4;
 
@@ -765,6 +768,19 @@ pub struct IMtld3dPrivateVtbl {
     /// object answers `D3DERR_INVALIDCALL`.
     pub create_image_surface:
         unsafe extern "system" fn(*mut c_void, u32, u32, u32, *mut *mut c_void) -> i32,
+    /// `d3d8.dll` released a reference on the device and holds this many of those left itself.
+    ///
+    /// The device leaves fullscreen when managed textures alone hold the
+    /// rest. From then on it calls the function with the context after it
+    /// whenever a child gave a reference back and others are left, inside
+    /// its API lock, so that `d3d8.dll` can end it: a texture that moved here
+    /// from another device names that one there. A child object does nothing.
+    pub frontend_released: unsafe extern "system" fn(
+        *mut c_void,
+        u32,
+        unsafe extern "system" fn(*mut c_void),
+        *mut c_void,
+    ),
 }
 
 /// The slots every D3D9 resource, surface and volume opens with, through its private data.
@@ -806,6 +822,6 @@ pub struct IDirect3DBaseTexture9Head {
     pub get_level_count: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
-const _: () = assert!(core::mem::size_of::<IMtld3dPrivateVtbl>() == 8 * VTBL_SLOT);
+const _: () = assert!(core::mem::size_of::<IMtld3dPrivateVtbl>() == 9 * VTBL_SLOT);
 const _: () = assert!(core::mem::size_of::<IDirect3DResource9Head>() == 11 * VTBL_SLOT);
 const _: () = assert!(core::mem::size_of::<IDirect3DBaseTexture9Head>() == 14 * VTBL_SLOT);

@@ -407,6 +407,24 @@ fn luminance_format_samples_gray() {
 }
 
 #[test]
+fn a_dxt_resource_off_the_block_grid_is_refused() {
+    let h = Harness::new();
+    for (width, height) in [(6, 8), (8, 6)] {
+        let (hr, texture) = h.try_create_texture(width, height, 1, 0, D3DFMT_DXT5, D3DPOOL_MANAGED);
+        assert_eq!(hr, D3DERR_INVALIDCALL, "DXT5 {width}x{height}");
+        assert!(texture.is_null());
+    }
+    let (hr, cube) = h.try_create_cube_texture(6, 1, 0, D3DFMT_DXT5, D3DPOOL_MANAGED);
+    assert_eq!(hr, D3DERR_INVALIDCALL, "DXT5 cube of edge 6");
+    assert!(cube.is_null());
+    let (hr, volume) = h.try_create_volume_texture([6, 8, 4], 1, 0, D3DFMT_DXT5, D3DPOOL_MANAGED);
+    assert_eq!(hr, D3DERR_INVALIDCALL, "DXT5 volume 6x8x4");
+    assert!(volume.is_none());
+    let hr = h.create_offscreen_plain_surface_hr(6, 8, D3DFMT_DXT5, D3DPOOL_SYSTEMMEM);
+    assert_eq!(hr, D3DERR_INVALIDCALL, "DXT5 plain surface 6x8");
+}
+
+#[test]
 fn dxt1_block_samples_solid_color() {
     let h = Harness::new();
     // One DXT1 block (4×4): both endpoints = red565 (0xF800), all indices 0.
@@ -3821,9 +3839,9 @@ fn a_tiled_image_locked_with_nooverwrite_keeps_each_tiles_texels() {
 
 /// A cube face uploads whole onto the device it migrates to.
 ///
-/// A `D3DPOOL_MANAGED` cube outlives the device that created it: the
-/// application keeps the texture, releases the device, creates another and
-/// binds the texture there. That device's Metal texture is empty, so every
+/// An application keeps a `D3DPOOL_MANAGED` cube, releases the device,
+/// creates another and binds the texture there. The cube holds the first
+/// device until that bind. The second device's Metal texture is empty, so every
 /// level the application has written is uploaded again whole. A partial lock
 /// the old device never flushed leaves an upload rect behind, and honouring it
 /// on the new device would upload that rect alone and leave the rest of the
@@ -3849,8 +3867,8 @@ fn a_cube_face_uploads_whole_onto_the_device_it_migrates_to() {
         .write_u32_rect(32, 32, &[PATCH; 32 * 32]);
     assert_eq!(
         first.release_device(),
-        0,
-        "a managed cube holds no reference on the device"
+        1,
+        "the managed cube holds the device that created it"
     );
 
     let second = Harness::new();
@@ -3949,8 +3967,8 @@ fn a_texture_migrating_between_live_devices_leaves_the_first_devices_registry() 
 
 /// A `D3DPOOL_DEFAULT` texture that migrates between two live devices takes its pin with it.
 ///
-/// Every pool but `D3DPOOL_MANAGED` holds one reference on the device that
-/// created it for the texture's public lifetime, and the runtime derives that
+/// A texture holds one reference on the device that created it for the
+/// texture's public lifetime, and the runtime derives that
 /// device from the texture's current one. A bind under a second device that is
 /// alive beside the first repoints the texture, so the reference has to move
 /// at the same moment: left where it was, the last `Release` hands a reference

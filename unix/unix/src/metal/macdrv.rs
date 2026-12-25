@@ -30,6 +30,7 @@ mod cursor_overlay;
 #[cfg_attr(not(native_d3d), path = "macdrv/wine.rs")]
 #[cfg_attr(native_d3d, path = "macdrv/native.rs")]
 mod host;
+mod steam_overlay;
 
 use attachment::{AttachFlags, AttachLatches, Attachment};
 pub use cursor_overlay::{poll_from_present, set_cursor_overlay};
@@ -552,6 +553,18 @@ fn min_present_duration_change(
     (target.to_bits() != applied_seconds.to_bits()).then_some(target)
 }
 
+/// The display rate to store when the display under the window changed its rate, in micro-hertz.
+///
+/// `Some(now)` when the rate read now differs from the one the attachment
+/// holds, `None` while the two agree, which is every poll of a session whose
+/// display keeps its mode. The comparison is exact: [`screen_refresh_hz`]
+/// reads the rate of the display's current `CGDisplayMode`, a property of the
+/// mode rather than a measurement, so every read of one mode rounds to the
+/// same micro-hertz and only a mode set or another display moves it.
+fn display_rate_change(applied_micro_hz: u32, now_micro_hz: u32) -> Option<u32> {
+    (now_micro_hz != applied_micro_hz).then_some(now_micro_hz)
+}
+
 /// Warn once per rate pair when the panel's own rate paces a fullscreen mode rate it cannot.
 ///
 /// [`min_present_duration`] ignores a mode rate the panel's rate is no whole
@@ -909,22 +922,22 @@ pub fn run_on_main_thread_async<F: FnOnce() + Send + 'static>(f: F) {
     }
 }
 
-/// Apply a runtime change to the guest's vsync request.
+/// Apply a runtime change to a device's pacing.
 ///
-/// The D3D9 Reset path honouring a change of the pacing the PE side resolves
-/// from `D3DPRESENT_PARAMETERS` (the interval, or a fullscreen request's
-/// refresh rate), run by the encoder thread on the first frame after the
-/// Reset. The layer's `displaySyncEnabled` stays `false` from attach time
-/// onward; what changes is the present-throttle duration on the layer's
-/// attachment record, consulted at the present site. The encoder thread
-/// latches the new pacing on the record (the PE side re-sends the
-/// `present.maxFps` cap so it survives Resets) and queues the same
-/// main-thread reconciliation the display-follow poll uses, which walks to
-/// the window's own screen and re-derives the throttle from the latched
-/// pacing ([`follow_screen_present_throttle`]). So the panel is the one under
-/// the window rather than the main screen, nothing here touches `AppKit` off
-/// the main thread, and the new throttle is live within one present. A
-/// device's Reset re-paces that device alone.
+/// The change comes from a D3D9 Reset, whose `D3DPRESENT_PARAMETERS` move the
+/// interval or a fullscreen request's refresh rate, or from a new frame limit
+/// (the native library's `mtld3d_set_max_fps`). The encoder thread runs it on
+/// the first frame after either. The layer's `displaySyncEnabled` stays
+/// `false` from attach time onward; what changes is the present-throttle
+/// duration on the layer's attachment record, consulted at the present site.
+/// The encoder thread latches the new pacing on the record (the PE side sends
+/// the device's frame limit with every change, so it survives Resets) and
+/// queues the same main-thread reconciliation the display-follow poll uses,
+/// which walks to the window's own screen and re-derives the throttle from
+/// the latched pacing ([`follow_screen_present_throttle`]). So the panel is
+/// the one under the window rather than the main screen, nothing here touches
+/// `AppKit` off the main thread, and the new throttle is live within one
+/// present. A device's change re-paces that device alone.
 ///
 /// The hop is the asynchronous one, and has to be: the encoder thread is what
 /// the API thread waits on from inside `Present`, and winemac's main thread can
@@ -952,9 +965,9 @@ pub fn set_display_sync_enabled(
     att.set_pacing_bits(pack_pacing(pacing));
     att.set_clock_rate(clock_micro_hz);
     // The counterpart of the attach line, so a log says which present the
-    // guest's pacing change reached the layer on. One line per Reset that
-    // changed the pacing, off the encoder thread, not per frame. A layer
-    // without a clock logs the line it always did.
+    // pacing change reached the layer on. One line per Reset or new frame
+    // limit that changed the pacing, off the encoder thread, not per frame. A
+    // layer without a clock logs the line it always did.
     let clock = if clock_micro_hz == 0 {
         String::new()
     } else {
@@ -1377,6 +1390,8 @@ fn configure_metal_layer_inner(
     // SAFETY: device_handle is a previously-retained MTLDevice address.
     let device = unsafe { MetalHandle::<MTLDeviceKind>::new(device_handle) }.into_retained();
 
+    // Before the layer's first present, whose commit Steam's overlay hooks.
+    steam_overlay::cover_layer(&layer);
     // layer.device = MTLDevice
     layer.setDevice(device.as_deref());
     let cs_label = apply_layer_color(&layer, color);
@@ -1598,14 +1613,29 @@ fn follow_screen_layer_mode(
 /// so they come from the pacing latched at attach and at every Reset.
 ///
 /// The display's precise rate, which a present clock drops frames against,
-/// is read again too, from the display's current mode.
+/// is read again too, from the display's current mode. A new rate is logged
+/// as `display at <N> Hz`, the line `make clock-measure` takes the panel's
+/// rate from, so a run whose mode set switched the display reads the rate it
+/// switched to rather than the one at attach.
 ///
-/// A session that stays on one display derives the duration it already has,
-/// and nothing is stored or logged.
+/// A session that stays on one display derives the duration and the rate it
+/// already has, and nothing is stored or logged.
 fn follow_screen_present_throttle(att: &Arc<Attachment>, screen: &objc2_app_kit::NSScreen) {
     let pacing = unpack_pacing(att.pacing_bits());
     let panel_max_hz = screen_max_hz(screen);
-    att.set_display_rate(micro_hz(screen_refresh_hz(screen)));
+    let was_micro_hz = att.display_rate();
+    if let Some(now_micro_hz) =
+        display_rate_change(was_micro_hz, micro_hz(screen_refresh_hz(screen)))
+    {
+        att.set_display_rate(now_micro_hz);
+        info!(
+            target: LOG_TARGET,
+            "present: '{}' display at {:.5} Hz (was {:.5} Hz)",
+            screen.localizedName(),
+            micro_hertz::hz(now_micro_hz),
+            micro_hertz::hz(was_micro_hz),
+        );
+    }
     warn_unpaced_mode_rate(panel_max_hz, &pacing);
     att.set_refresh_period(refresh_period(panel_max_hz));
     let applied = att.min_present_duration_sec();

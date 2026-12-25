@@ -3,7 +3,10 @@
 //! `IDirect3D9` queries, caps, `TestCooperativeLevel`, and `Reset`
 //! (state-default restore, resize, malformed input).
 
-use std::time::Duration;
+use std::{
+    sync::{Mutex, MutexGuard, PoisonError},
+    time::Duration,
+};
 
 use mtld3d_core::display_mode::{served_modes, served_sizes};
 use mtld3d_tests::{
@@ -12,7 +15,7 @@ use mtld3d_tests::{
     copy_test_executable, current_test_path, run_child, spawn_scoped,
 };
 use mtld3d_types::{
-    D3D_OK, D3DDISPLAYMODE, D3DERR_DEVICENOTRESET, D3DERR_INVALIDCALL, D3DERR_NOTAVAILABLE,
+    Caps2, D3D_OK, D3DDISPLAYMODE, D3DERR_DEVICENOTRESET, D3DERR_INVALIDCALL, D3DERR_NOTAVAILABLE,
     D3DERR_NOTFOUND, D3DFILL_SOLID, D3DFMT_A2R10G10B10, D3DFMT_A8B8G8R8, D3DFMT_A8R8G8B8,
     D3DFMT_A16B16G16R16, D3DFMT_A16B16G16R16F, D3DFMT_A32B32G32R32F, D3DFMT_ATI1, D3DFMT_D24S8,
     D3DFMT_DF16, D3DFMT_DF24, D3DFMT_DXT1, D3DFMT_G16R16, D3DFMT_G16R16F, D3DFMT_G32R32F,
@@ -819,6 +822,22 @@ fn planar_yuv_is_a_plain_surface_and_a_conversion_source_only() {
             D3DERR_NOTAVAILABLE
         );
         assert_eq!(check(0, D3DRTYPE_SURFACE, format), D3D_OK);
+    }
+}
+
+#[test]
+fn caps_leave_canmanageresource_clear() {
+    let h = Harness::new();
+    for (source, caps) in [
+        ("IDirect3D9", h.device_caps()),
+        ("IDirect3DDevice9", h.created_device_caps()),
+    ] {
+        assert_eq!(
+            caps.caps2 & Caps2::CANMANAGERESOURCE.bits(),
+            0,
+            "{source}::GetDeviceCaps sets CANMANAGERESOURCE in {:#010x}",
+            caps.caps2
+        );
     }
 }
 
@@ -1741,6 +1760,18 @@ pub fn run_in_private_log_child_with(child_name: &str, filter: &str, entries: &s
     );
     assert_child_passed_one_test(output, child_name);
     child.remove();
+}
+
+/// The turn of a test whose child hands the GPU many buffers in one frame.
+///
+/// Held by the suite's process while the child runs, so no two such children
+/// load the GPU at once.
+pub fn buffer_burst_turn() -> MutexGuard<'static, ()> {
+    /// The GPU is one for the whole process, and the tests that take turns share no object.
+    ///
+    /// A failed test ends the process, so no turn is lost.
+    static TURN: Mutex<()> = Mutex::new(());
+    TURN.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// A workload child that has ended, with the private directory it logged into.
@@ -2669,6 +2700,37 @@ fn each_direct3d9_resolves_its_own_configuration() {
         probe(&hidden),
         D3DERR_NOTAVAILABLE,
         "the first interface kept its configuration"
+    );
+}
+
+#[test]
+fn an_option_variable_sets_its_option_below_the_config_variable() {
+    // `MTLD3D_CONFIG_<KEY>` sets one option of the interface created while it
+    // is set, `MTLD3D_CONFIG` wins over it, and one that names no option
+    // changes nothing.
+    let probe = |variables: &[(&str, &str)], entries: &str| {
+        Harness::factory_only_with_variables(variables, entries).check_device_format(
+            D3DFMT_X8R8G8B8,
+            D3DUSAGE_DEPTHSTENCIL,
+            D3DRTYPE_SURFACE,
+            D3DFMT_DF24,
+        )
+    };
+    let hide = [("MTLD3D_CONFIG_CAPS_DFFORMATS", "false")];
+    assert_eq!(
+        probe(&hide, ""),
+        D3DERR_NOTAVAILABLE,
+        "the variable hides DF24"
+    );
+    assert_eq!(
+        probe(&hide, "caps.dfFormats=true"),
+        D3D_OK,
+        "MTLD3D_CONFIG beats the variable"
+    );
+    assert_eq!(
+        probe(&[("MTLD3D_CONFIG_CAPS_DFFORMAT", "false")], ""),
+        D3D_OK,
+        "a variable that names no option is ignored"
     );
 }
 

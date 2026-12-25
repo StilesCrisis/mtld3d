@@ -97,52 +97,55 @@ impl ClearedTargets {
     }
 }
 
-/// Compile-time gate for Rule A (first-use `DontCare`).
+/// Compile-time gate for Rule A on the depth plane (first-use `DontCare`).
 ///
-/// On the colour side only the back buffer qualifies, and only under
-/// `D3DSWAPEFFECT_DISCARD`: its contents are undefined after `Present`, so its
-/// first pass of a frame has nothing to load. Under `FLIP` and `COPY` the back
-/// buffer's contents are defined after `Present`, and every other colour
-/// target keeps its contents across `Present` in D3D9; a game may draw over
-/// last frame's pixels without clearing, so their first use loads. The depth
-/// plane takes the same first-use `DontCare`, which together with Rule B drops
-/// depth across `Present` as a kept divergence (see
-/// [`ENABLE_LAST_USE_DEPTH_DONTCARE`]). Flip to `false` for a single-line
-/// hotfix if a game surfaces that reads prior-frame depth on first use of
-/// frame N.
-const ENABLE_FIRST_USE_DONTCARE: bool = true;
+/// Together with Rule B it drops depth across `Present`, a kept divergence
+/// (see [`ENABLE_LAST_USE_DEPTH_DONTCARE`]). No colour target takes it. D3D9
+/// keeps every colour target but the back buffer across `Present`, and calls
+/// the back buffer undefined after `Present` under `D3DSWAPEFFECT_DISCARD`,
+/// but a D3D9 driver leaves an earlier frame in it, and a game that draws
+/// part of a frame without clearing relies on that. Discarding the load would
+/// show whatever the tile memory holds around the draw. Flip to `false` for a
+/// single-line hotfix if a game surfaces that reads prior-frame depth on
+/// first use of frame N.
+const ENABLE_FIRST_USE_DEPTH_DONTCARE: bool = true;
 
 /// Compile-time gate for Rule A on the stencil plane (first-use `DontCare`).
 ///
 /// The stencil plane shares the depth texture, so its first use in a frame
 /// takes the same `DontCare` the depth plane takes, under the same
-/// predicate. Stencil written in frame N and tested in frame N+1 without a
-/// clear in between was already lost before this rule: Rule B discards the
-/// stencil store together with the depth store at frame end. Flip to
-/// `false` if a game surfaces that carries stencil across `Present` and a
-/// frame-start `Load` turns out to matter.
+/// predicate, as long as the plane holds nothing written
+/// (`stencil_written_textures`, where a stencil clear counts as a write, and
+/// which forgets a plane whose frame ended on a discarded stencil store). A
+/// written stencil plane outlives `Present`, as D3D9 keeps it: a game may draw
+/// a stencil mask once and test against it in later frames, and Rule B keeps
+/// the store that this load reads. Flip to `false` for a single-line hotfix if
+/// a game surfaces that reads, on first use of a frame, a stencil plane
+/// written through a path `stencil_written_textures` does not see, or one on
+/// a surface it asked to discard.
 const ENABLE_FIRST_USE_STENCIL_DONTCARE: bool = true;
 
-/// Compile-time gate for Rule B (last-use depth/stencil `DontCare`).
+/// Compile-time gate for Rule B (last-use depth `DontCare`).
 ///
-/// Together with Rule A's first-use `DontCare` on the depth and stencil
-/// planes, this discards the depth and stencil contents of every surface
-/// nothing samples at each `Present`. D3D9 leaves those contents undefined
-/// after `Present` only when the game asks for it:
-/// `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` on the implicit surface, or
-/// `Discard = TRUE` passed to `CreateDepthStencilSurface`. Neither is
-/// consulted. The discard is a kept divergence for the store and load
-/// bandwidth it saves on a tile-based GPU; a game that tests against depth
-/// or stencil left from an earlier frame without clearing it reads undefined
-/// values. Depth that is sampleable or has been bound as a texture keeps
-/// `Store`. The same discard reaches back over the texture's trailing passes
-/// that neither read nor write depth or stencil (an interface pass with the
-/// depth test off or always passing), since nothing in the frame reads what
-/// the pass before them stores; that part is not a divergence. The rationale
-/// and the sites it costs are in the Kept divergences section of
-/// `unix/conformance/CONFORMANCE.md`. Flipping this alone does not
-/// carry depth across `Present`: [`ENABLE_FIRST_USE_DONTCARE`] and
-/// [`ENABLE_FIRST_USE_STENCIL_DONTCARE`] discard it again on the next frame's
+/// Together with Rule A's first-use `DontCare`, this discards the depth
+/// contents of every surface nothing samples at each `Present`. D3D9 leaves
+/// depth undefined after `Present` only when the game asks for it:
+/// `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` on the presenting swap chain, for the
+/// surface bound at `Present`, or `Discard = TRUE` passed to
+/// `CreateDepthStencilSurface`. Depth is discarded either
+/// way, a kept divergence for the store and load bandwidth it saves on a
+/// tile-based GPU; a game that tests against depth left from an earlier frame
+/// without clearing it reads undefined values. The stencil plane follows
+/// D3D9: it keeps its store and its next frame's load, and is discarded only
+/// on a surface the game asked to discard. Depth that is sampleable
+/// or has been bound as a texture keeps `Store`. The same discard reaches
+/// back over the texture's trailing passes that neither read nor write depth
+/// or stencil (an interface pass with the depth test off or always passing),
+/// since nothing in the frame reads what the pass before them stores; that
+/// part is not a divergence. The rationale and the sites it costs are in the
+/// Kept divergences section of `unix/conformance/CONFORMANCE.md`. Flipping
+/// this alone does not carry depth across `Present`:
+/// [`ENABLE_FIRST_USE_DEPTH_DONTCARE`] discards it again on the next frame's
 /// first use.
 const ENABLE_LAST_USE_DEPTH_DONTCARE: bool = true;
 
@@ -387,14 +390,23 @@ const fn extent_covers(outer: (u32, u32), inner: (u32, u32)) -> bool {
 ///
 /// `Load` preserves whatever the previous pass wrote; `Clear` replaces
 /// it with the stored RGBA bits (f32 bits each); `DontCare` leaves
-/// tile memory uninitialized at pass start (used on first-frame-use
-/// of an rt whose prior contents are undefined or about to be fully
-/// overwritten).
+/// tile memory uninitialized at pass start (used when the pass's first
+/// draw overwrites the whole attachment).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColorLoad {
     Load,
     Clear { r: u32, g: u32, b: u32, a: u32 },
     DontCare,
+}
+
+impl ColorLoad {
+    /// A clear to the colour `CreateBackbuffer` leaves in a new back buffer.
+    pub const OPAQUE_BLACK: Self = Self::Clear {
+        r: 0,
+        g: 0,
+        b: 0,
+        a: 1.0f32.to_bits(),
+    };
 }
 
 /// How the next render-pass should load its depth attachment.
@@ -892,20 +904,21 @@ pub struct Pass {
     ///
     /// Flipped to `DontCare` by `finalize_store_actions` on the *last*
     /// pass with each depth texture in the frame (Rule B), unless the texture
-    /// is sampleable or sampled. D3D9 keeps depth and stencil across
-    /// `Present` unless the game asked to discard them; dropping them anyway
-    /// is a kept divergence, see [`ENABLE_LAST_USE_DEPTH_DONTCARE`]. Also
-    /// flipped when the next pass on the same texture and level clears the
-    /// depth plane in full (Rule C's depth arm).
+    /// is sampleable or sampled. D3D9 keeps depth across `Present` unless the
+    /// game asked to discard it; dropping it anyway is a kept divergence, see
+    /// [`ENABLE_LAST_USE_DEPTH_DONTCARE`]. Also flipped when the next pass on
+    /// the same texture and level clears the depth plane in full (Rule C's
+    /// depth arm).
     depth_store: StoreAction,
     /// Store action of the stencil plane of a combined texture; defaults to `Store`.
     ///
     /// Decided apart from `depth_store`, since each plane of a
     /// `Depth32Float_Stencil8` attachment takes its own store action: Rule B
-    /// discards both, Rule C's depth arm discards the plane the next pass
-    /// clears, and a stencil plane nothing has written is discarded outright
-    /// (see [`ENABLE_UNWRITTEN_STENCIL_DONTCARE`]). Inert on a texture with no
-    /// stencil plane.
+    /// discards stencil only on a surface that loses its contents at
+    /// `Present` (see [`PassState::discard_last_depth_stores`]), Rule C's depth arm discards the
+    /// plane the next pass clears, and a stencil plane nothing has written is
+    /// discarded outright (see [`ENABLE_UNWRITTEN_STENCIL_DONTCARE`]). Inert
+    /// on a texture with no stencil plane.
     stencil_store: StoreAction,
     viewport: (u32, u32, u32, u32),
     commands: Vec<Command>,
@@ -1467,6 +1480,26 @@ bitflags::bitflags! {
         /// depth surface.
         /// `end_current_pass` clears it, so no other opener can inherit it.
         const RT0_DROPPED = 1 << 4;
+        /// Set when the bound depth surface was created with `Discard = TRUE`.
+        ///
+        /// D3D9 leaves such a surface undefined after every `Present`, so Rule
+        /// B discards its stencil plane at the end of the frame as it does its
+        /// depth plane, and the next frame's first use loads it `DontCare`.
+        /// Cleared by every change of depth attachment and by `reset_frame`
+        /// (the frame's own surface is the implicit one, which has no such
+        /// switch), and restated in lockstep by `set_depth_discard`, so an
+        /// attachment nobody vouched for keeps its stencil.
+        const DEPTH_DISCARD = 1 << 5;
+        /// Set when this submission ends in a `Present` that discards depth-stencil contents.
+        ///
+        /// Comes from `FrameReset::discard_depth_stencil`, the presenting swap
+        /// chain's `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL`, and holds for the
+        /// whole submission. D3D9 drops whichever surface is bound at that
+        /// `Present`, so Rule B discards the stencil plane of the depth
+        /// attachment bound when it runs. D3D9 also drops a surface the game
+        /// switches away from under the flag, which nothing here models: that
+        /// surface keeps its stencil.
+        const DISCARD_AT_PRESENT = 1 << 6;
     }
 }
 
@@ -1486,7 +1519,7 @@ pub enum Rt0DropCandidate {
 bitflags::bitflags! {
     /// What a pass's depth attachment is, and what the pass did with it.
     ///
-    /// `SAMPLEABLE` and `HAS_STENCIL` are folded from
+    /// `SAMPLEABLE`, `HAS_STENCIL` and `DISCARD` are folded from
     /// [`CurrentAttachmentFlags`] when the pass opens; `USED` and
     /// `STENCIL_WRITTEN` are set while the pass records, by the draw path and
     /// the depth-stencil clear-quad.
@@ -1511,6 +1544,10 @@ bitflags::bitflags! {
         const USED = 1 << 2;
         /// A draw or clear-quad in the pass can write the stencil plane.
         const STENCIL_WRITTEN = 1 << 3;
+        /// The depth attachment was created with `Discard = TRUE`.
+        ///
+        /// See [`CurrentAttachmentFlags::DEPTH_DISCARD`].
+        const DISCARD = 1 << 4;
     }
 }
 
@@ -1543,14 +1580,18 @@ bitflags::bitflags! {
 /// What the back buffer holds when a frame starts, as the swap effect defines it.
 ///
 /// `D3DSWAPEFFECT_DISCARD` leaves the back buffer undefined after `Present`,
-/// which is what lets Rule A discard it on first use. `FLIP` and `COPY` define
-/// its contents after `Present`, and the texture the frame draws into keeps
-/// the pixels it holds: under `COPY` the frame just presented, under `FLIP`
-/// what back buffer 1 held before the `Present` moved it to index 0, which
-/// with one back buffer is the frame presented before that. Only a `Present`
-/// of the implicit swap chain ends the back buffer's contents: a frame that
-/// another swap chain's `Present` ended starts with the back buffer as that
-/// frame left it, whatever the swap effect.
+/// which lets a presenting submit drop its multisampled samples
+/// ([`PassState::finalize_store_actions`]) and keeps a target read into it
+/// from counting as kept ([`PassState::is_discarded_back_buffer`]). Its first
+/// use still loads the texture, which holds an earlier frame, as a game that
+/// draws only part of one expects.
+/// `FLIP` and `COPY` define its contents after `Present`, and the texture the
+/// frame draws into keeps the pixels it holds: under `COPY` the frame just
+/// presented, under `FLIP` what back buffer 1 held before the `Present` moved
+/// it to index 0, which with one back buffer is the frame presented before
+/// that. Only a `Present` of the implicit swap chain ends the back buffer's
+/// contents: a frame that another swap chain's `Present` ended starts with the
+/// back buffer as that frame left it, whatever the swap effect.
 #[derive(Clone, Copy)]
 pub enum BackbufferContents {
     /// `D3DSWAPEFFECT_DISCARD`, after the implicit swap chain's `Present`: undefined.
@@ -1630,6 +1671,12 @@ pub struct FrameReset {
     pub render_scale: RenderScale,
     /// `true` when the previous submit was a mid-frame flush, not a `Present`.
     pub continues_frame: bool,
+    /// `true` when this submission's `Present` shows a chain with the discard flag.
+    ///
+    /// The flag is `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL`. D3D9 then drops the
+    /// contents of the depth-stencil surface bound at that `Present`. Read by
+    /// Rule B; see [`CurrentAttachmentFlags::DISCARD_AT_PRESENT`].
+    pub discard_depth_stencil: bool,
 }
 
 /// Pass-management state machine.
@@ -1743,49 +1790,48 @@ pub struct PassState {
     /// still run.
     pending_leading_blits: Vec<BlitCommand>,
 
-    /// Color-attachment textures that have already been used as an rt this D3D9 frame.
-    ///
-    /// Inserted at `ensure_pass_open`. First-use opens the door to
-    /// `ColorLoad::DontCare` (Rule A) — subsequent uses default to `Load`
-    /// so accumulated draws survive across pass breaks. Consulted only by the
-    /// load/store rules (Rule A first-use, the finalisers), which reason about
-    /// the whole D3D9 frame, so a mid-frame flush does *not* clear it (the
-    /// content it tracks stays in VRAM across the flush). Reset on a real
-    /// `Present`. Capacity hint matches a typical frame shape (backbuffer + a
-    /// few CSM ping-pong RTs).
-    seen_color_rts: FxHashSet<(MetalHandle<MTLTextureKind>, u32)>,
     /// Depth-attachment textures that have already been used as a depth rt this D3D9 frame.
     ///
-    /// Same semantics as `seen_color_rts`.
+    /// Inserted at `ensure_pass_open`. First use opens the door to
+    /// `DepthLoad::DontCare` (Rule A); later uses load, so the depth survives
+    /// across pass breaks. Rule A reasons about the whole D3D9 frame, so a
+    /// mid-frame flush does *not* clear it (the content it tracks stays in
+    /// VRAM across the flush). Reset on a real `Present`.
     seen_depth_rts: FxHashSet<MetalHandle<MTLTextureKind>>,
     /// Textures a blit or upload outside the frame's render passes writes this frame.
     ///
     /// `StretchRect` destinations, mipmap regens, ordered upload passes and
     /// the back buffer's `UnlockRect` and `ReleaseDC` write-back: what a pass
-    /// that later attaches the texture must load rather than discard. Rule A
-    /// consults it, because the write may sit in an earlier pass's leading
-    /// list, in an earlier pass, or in the frame's leading blit list, not in
-    /// the leading blits of the pass that first attaches the texture. Entered
-    /// by `push_pending_leading_blit`, `push_upload_pass_with_order` and
-    /// `note_blit_written`. Frame-scoped like [`Self::seen_color_rts`]: a mid-frame
-    /// flush keeps it, since the copy stays in VRAM for the continuation, and a
-    /// real `Present` resets it.
+    /// that later attaches the texture as depth must load rather than
+    /// discard. Rule A consults it, because the write may sit in an earlier
+    /// pass's leading list, in an earlier pass, or in the frame's leading blit
+    /// list, not in the leading blits of the pass that first attaches the
+    /// texture. Entered by `push_pending_leading_blit`,
+    /// `push_upload_pass_with_order` and `note_blit_written`. Frame-scoped
+    /// like [`Self::seen_depth_rts`]: a mid-frame flush keeps it, since the
+    /// copy stays in VRAM for the continuation, and a real `Present` resets it.
     blit_written_rts: FxHashSet<MetalHandle<MTLTextureKind>>,
     /// The swap-chain backbuffer texture for this frame, captured in `reset_frame`.
     ///
-    /// Rule A's colour `DontCare` applies to this handle alone, since only the
-    /// back buffer starts a frame with undefined contents (see
-    /// [`Self::backbuffer_contents`]). Also the
+    /// The texture [`Self::is_discarded_back_buffer`] answers for, and the
     /// left-hand side of [`Self::target_scale`]'s comparison: it is what makes
     /// "is the back buffer bound" a handle identity rather than something the
     /// D3D9 layer has to infer and pass down.
     backbuffer_texture: MetalHandle<MTLTextureKind>,
     /// Whether `backbuffer_texture` starts the frame undefined, seeded in `reset_frame`.
     ///
-    /// Rule A discards the back buffer on first use only when it is
-    /// [`BackbufferContents::Undefined`]; otherwise its first use loads, like
-    /// any other colour target.
+    /// Read through [`Self::is_discarded_back_buffer`]; its first use loads
+    /// either way.
     backbuffer_contents: BackbufferContents,
+    /// Back buffers whose multisampled samples the last submit that presented them dropped.
+    ///
+    /// Such a companion holds nothing a pass may load, so the next pass that
+    /// attaches it without a clear opens it on opaque black, the colour
+    /// `CreateBackbuffer` leaves in a new one. Keyed on the single-sample
+    /// twin, since a chain that flips has several. Entered by
+    /// `assign_multisample_resolves`; any pass that attaches the back buffer
+    /// removes its entry, because its samples are defined from then on.
+    dropped_samples: FxHashSet<MetalHandle<MTLTextureKind>>,
     /// Fraction of the logical resolution the back buffer is rasterized at.
     ///
     /// Seeded per frame from `FrameData`. Applies to the back buffer alone: a
@@ -1822,10 +1868,8 @@ pub struct PassState {
     /// Populated in `emit_command` from fragment and vertex texture commands.
     /// Consumed by Rule A (`ensure_pass_open`) and
     /// `finalize_load_actions` to skip / revert `LoadAction::DontCare` on
-    /// attachments whose content a sampler reads elsewhere in the frame
-    /// (the back buffer excepted in a frame that starts it undefined, see
-    /// `is_discarded_back_buffer`),
-    /// and by `finalize_store_actions` to skip `StoreAction::DontCare` on
+    /// depth attachments whose content a sampler reads elsewhere in the
+    /// frame, and by `finalize_store_actions` to skip `StoreAction::DontCare` on
     /// the same. Closes a hole in the original load/store optimiser that
     /// discarded CSM cascade content between the caster pass that wrote
     /// it and the scene pass that sampled it. Kept across `reset_frame`,
@@ -1845,8 +1889,17 @@ pub struct PassState {
     /// that plane `DontCare`. Session-wide like `seen_sampled_textures`: an
     /// entry leaves only through `unregister_texture`, once the GPU has
     /// retired every submission that names the handle. A stale entry for a
-    /// reused address only keeps a store that could have been dropped.
+    /// reused address only keeps a store, and the next frame's first load,
+    /// that could have been dropped. Filled whatever
+    /// [`ENABLE_UNWRITTEN_STENCIL_DONTCARE`] says, since Rule A reads it too.
     stencil_written_textures: FxHashSet<MetalHandle<MTLTextureKind>>,
+    /// Textures whose stencil plane Rule B dropped at `Present`, to leave the written set.
+    ///
+    /// Filled by `discard_last_depth_stores` and drained by
+    /// `finalize_store_actions` once every store rule has run, since
+    /// `discard_unwritten_stencil` reads the set for this frame's passes.
+    /// Kept on the state so the drain reuses its capacity every `Present`.
+    stencil_dropped_at_present: Vec<MetalHandle<MTLTextureKind>>,
     /// Texture handles bound as a sampler input so far THIS frame, in op-stream order.
     ///
     /// Populated at the `emit_command` funnel beside
@@ -2026,11 +2079,11 @@ impl PassState {
             viewport_max_z: 1.0,
             last_emitted_viewport: None,
             pending_leading_blits: Vec::new(),
-            seen_color_rts: FxHashSet::with_capacity_and_hasher(4, FxBuildHasher),
             seen_depth_rts: FxHashSet::with_capacity_and_hasher(2, FxBuildHasher),
             blit_written_rts: FxHashSet::with_capacity_and_hasher(2, FxBuildHasher),
             backbuffer_texture: MetalHandle::NULL,
             backbuffer_contents: BackbufferContents::Undefined,
+            dropped_samples: FxHashSet::default(),
             // Placeholder; `reset_frame` reseeds it from the frame stamp.
             // Identity means a `PassState` that never saw a frame cannot
             // perturb a coordinate.
@@ -2040,6 +2093,7 @@ impl PassState {
             backbuffer_logical_size: (0, 0),
             seen_sampled_textures: FxHashSet::with_capacity_and_hasher(8, FxBuildHasher),
             stencil_written_textures: FxHashSet::with_capacity_and_hasher(2, FxBuildHasher),
+            stencil_dropped_at_present: Vec::new(),
             frame_sampled_textures: FxHashSet::with_capacity_and_hasher(64, FxBuildHasher),
             pass_reads: None,
             texture_view_to_base: FxHashMap::with_capacity_and_hasher(8, FxBuildHasher),
@@ -2075,12 +2129,12 @@ impl PassState {
     /// `continues_frame` is `true` when the previous submit was a mid-frame
     /// flush (a readback / retention drain, `NO_PRESENT`) rather than a
     /// `Present`. The D3D9 frame the game is drawing did not end there, so the
-    /// render targets and depth surface it already wrote keep their content in
-    /// VRAM, and so do the targets a blit copied into. The per-frame "seen" and
-    /// blit-written sets are kept across the boundary so Rule A loads those
-    /// attachments on their first use in the continuation instead of
-    /// discarding them with `DontCare` (the store side is handled by
-    /// `finalize_store_actions` skipping Rule B on the flush).
+    /// depth surface it already wrote keeps its content in VRAM, and so does
+    /// one a blit copied into. The per-frame "seen" and blit-written sets are
+    /// kept across the boundary so Rule A loads those attachments on their
+    /// first use in the continuation instead of discarding them with
+    /// `DontCare` (the store side is handled by `finalize_store_actions`
+    /// skipping Rule B on the flush).
     pub fn reset_frame(&mut self, reset: &FrameReset) {
         let &FrameReset {
             backbuffer,
@@ -2096,6 +2150,7 @@ impl PassState {
             depth_has_stencil,
             render_scale,
             continues_frame,
+            discard_depth_stencil,
         } = reset;
         // Reverse retirement keeps the first pass's capacity on top of the LIFO pool.
         for pass in self.passes.drain(..).rev() {
@@ -2160,6 +2215,12 @@ impl PassState {
             .remove(CurrentAttachmentFlags::DEPTH_SAMPLEABLE);
         self.current_attachments
             .set(CurrentAttachmentFlags::DEPTH_HAS_STENCIL, depth_has_stencil);
+        self.current_attachments
+            .remove(CurrentAttachmentFlags::DEPTH_DISCARD);
+        self.current_attachments.set(
+            CurrentAttachmentFlags::DISCARD_AT_PRESENT,
+            discard_depth_stencil,
+        );
         // The frame's depth surface is sized with the back buffer, so the
         // back buffer's scale reaches it too.
         self.current_attachments.set(
@@ -2175,13 +2236,12 @@ impl PassState {
         self.pending_stencil_clear = None;
         self.pending_leading_blits.clear();
         // Keep the frame-scoped seen-rt and blit-written sets across a mid-frame
-        // flush: the D3D9 frame continues, so the targets already drawn or
-        // copied into keep their VRAM content and their first use in the
+        // flush: the D3D9 frame continues, so the depth surfaces already drawn
+        // or copied into keep their VRAM content and their first use in the
         // continuation must Load, not `DontCare`. On a real `Present`
-        // (`continues_frame` false) the frame ended and every target starts
+        // (`continues_frame` false) the frame ended and every one starts
         // fresh.
         if !continues_frame {
-            self.seen_color_rts.clear();
             self.seen_depth_rts.clear();
             self.blit_written_rts.clear();
         }
@@ -2332,6 +2392,18 @@ impl PassState {
     /// target. A multisampled back buffer is bound through its companion but
     /// keeps the resolve target as its identity, so the companion answers
     /// through the base handle too.
+    ///
+    /// Under `shader.asyncCompile` this decides only what a read into the back
+    /// buffer does to the target read: such a read counts as rebuilt every
+    /// frame, so draws into that target may still be left out while they
+    /// build. A draw into the back buffer itself is judged by its clears,
+    /// because an uncleared one shows an earlier frame and a picture drawn
+    /// into it once has to stay. The two differ on purpose: a game that covers
+    /// an uncleared back buffer with its scene target every frame loses
+    /// nothing by a skipped scene draw, and judging the read by the clears too
+    /// would make every new shader of the scene wait. The price is a picture
+    /// drawn into a target cleared every frame and put on the back buffer
+    /// once, which can stay missing until it is drawn again.
     #[must_use]
     pub fn is_discarded_back_buffer(&self, texture: MetalHandle<MTLTextureKind>) -> bool {
         self.undefined_backbuffer() == Some(texture)
@@ -2339,11 +2411,8 @@ impl PassState {
 
     /// The back buffer, when the frame started it undefined.
     ///
-    /// Its contents at the frame's first use are undefined whatever read it
-    /// before, so a sampler or `StretchRect` read of it (in this frame or an
-    /// earlier one) gives Rule A no reason to load it. Every other texture
-    /// keeps its contents across frames and stays behind the session-wide
-    /// `seen_sampled_textures` test.
+    /// `None` under `FLIP` and `COPY`, and in a frame another swap chain's
+    /// `Present` began.
     fn undefined_backbuffer(&self) -> Option<MetalHandle<MTLTextureKind>> {
         (!self.backbuffer_texture.is_null()
             && matches!(self.backbuffer_contents, BackbufferContents::Undefined))
@@ -2444,10 +2513,10 @@ impl PassState {
     /// keep `Store` on an attachment nothing samples, and rename-at-overlap
     /// would copy a texture no draw has read.
     ///
-    /// Covers `seen_color_rts`, `seen_depth_rts`, `blit_written_rts`,
-    /// `seen_sampled_textures`, `frame_sampled_textures`,
-    /// `seen_sampleable_depth_textures`, `stencil_written_textures`, and the
-    /// two cascade-probe counters.
+    /// Covers `seen_depth_rts`, `blit_written_rts`, `seen_sampled_textures`,
+    /// `frame_sampled_textures`, `seen_sampleable_depth_textures`,
+    /// `stencil_written_textures`, `dropped_samples`, and the two
+    /// cascade-probe counters.
     /// View identity also lives until this retirement boundary, so released
     /// textures remain visible to queued pass store analysis. Current attachment
     /// handles are bindings that [`Self::reset_frame`] reseeds.
@@ -2467,13 +2536,13 @@ impl PassState {
             self.srgb_base_to_twin.remove(&base);
         }
         self.srgb_base_to_twin.remove(&texture);
-        self.seen_color_rts.retain(|&(handle, _)| handle != texture);
         self.seen_depth_rts.remove(&texture);
         self.blit_written_rts.remove(&texture);
         self.seen_sampled_textures.remove(&texture);
         self.frame_sampled_textures.remove(&texture);
         self.seen_sampleable_depth_textures.remove(&texture);
         self.stencil_written_textures.remove(&texture);
+        self.dropped_samples.remove(&texture);
         self.frame_caster_writes.remove(&texture);
         self.frame_cascade_samples.remove(&texture);
     }
@@ -2600,6 +2669,25 @@ impl PassState {
     pub const fn current_depth_unscaled(&self) -> bool {
         self.current_attachments
             .contains(CurrentAttachmentFlags::DEPTH_UNSCALED)
+    }
+
+    /// Declare whether the bound depth surface was created with `Discard = TRUE`.
+    ///
+    /// Called in lockstep with `set_depth_stencil_attachment*`, which clears
+    /// it, as `reset_frame` does. See [`CurrentAttachmentFlags::DEPTH_DISCARD`].
+    pub fn set_depth_discard(&mut self, discard: bool) {
+        self.current_attachments
+            .set(CurrentAttachmentFlags::DEPTH_DISCARD, discard);
+    }
+
+    /// Whether the bound depth surface was created with `Discard = TRUE`.
+    ///
+    /// Read by callers that bind their own attachments for a scoped pass and
+    /// put the device's binding back afterwards, beside the unscaled bit.
+    #[must_use]
+    pub const fn current_depth_discard(&self) -> bool {
+        self.current_attachments
+            .contains(CurrentAttachmentFlags::DEPTH_DISCARD)
     }
 
     /// Whether the bindings let render target 0 be left out so the depth surface sets the extent.
@@ -3661,6 +3749,12 @@ impl PassState {
         {
             flags = flags.union(PassDepthFlags::HAS_STENCIL);
         }
+        if self
+            .current_attachments
+            .contains(CurrentAttachmentFlags::DEPTH_DISCARD)
+        {
+            flags = flags.union(PassDepthFlags::DISCARD);
+        }
         flags
     }
 
@@ -3715,15 +3809,13 @@ impl PassState {
     /// the frame); consumes any pending clears and emits the current viewport
     /// as the first command of the new pass.
     ///
-    /// Rule A — first-use `DontCare`: when an attachment has not been
+    /// Rule A — first-use `DontCare`: when a depth attachment has not been
     /// seen yet this frame AND there is no pending clear AND no queued
     /// leading-blit writes the same attachment, the load action is
-    /// `DontCare` instead of `Load`. Saves the TBDR tile-fill cost on
-    /// passes that will fully overwrite undefined contents anyway. On the
-    /// colour side only the back buffer's contents are undefined at the
-    /// start of a frame, and only under the discard swap effect; any other
-    /// colour target still holds what the previous frame left in it, so it
-    /// loads.
+    /// `DontCare` instead of `Load`. A colour target without a pending clear
+    /// loads: it holds what an earlier frame left in it, the back buffer
+    /// included. A multisampled back buffer whose samples the last `Present`
+    /// dropped opens on opaque black instead ([`Self::dropped_samples`]).
     ///
     /// A pass that leaves render target 0 out ([`CurrentAttachmentFlags::RT0_DROPPED`])
     /// first lands a pending colour clear in a colour-only pass of its own,
@@ -3785,42 +3877,24 @@ impl PassState {
         // D3D9 drivers preserve depth content across frames; MTLD3D
         // must match.
         //
-        // Each plane is judged against its own attachment's extent. D3D9 only
-        // requires the depth-stencil surface to be at least as large as the
-        // render target, so a viewport that covers render target 0 exactly can
-        // still leave a larger depth surface partly un-rendered.
-        let viewport_covers_color_extent = vpx == 0
-            && vpy == 0
-            && vpw == self.current_color_size.0
-            && vph == self.current_color_size.1;
+        // Coverage is judged against the depth attachment's own extent. D3D9
+        // only requires the depth-stencil surface to be at least as large as
+        // the render target, so a viewport that covers render target 0 exactly
+        // can still leave a larger depth surface partly un-rendered.
         let pending_color_clear = if attach_color {
             self.pending_color_clear.take()
         } else {
             None
         };
         // Shared by render target 0 and every extra: a pending clear lands on
-        // all of them (D3D9 clears every bound target), and the Rule A
-        // first-use predicate is evaluated per attachment. Only the back
-        // buffer qualifies, and only when `Present` under the discard swap
-        // effect left it undefined; every other target, and the back buffer
-        // under `FLIP` or `COPY`, keeps its contents into the next frame. An
-        // earlier read of that undefined back buffer (a sampler, a
-        // `StretchRect` source) does not make its contents defined, so the
-        // session-wide sampled set has no say here.
-        let color_load_for =
-            |texture: MetalHandle<MTLTextureKind>, subresource: u32| match pending_color_clear {
-                Some((r, g, b, a)) => ColorLoad::Clear { r, g, b, a },
-                None if ENABLE_FIRST_USE_DONTCARE
-                    && viewport_covers_color_extent
-                    && self.is_discarded_back_buffer(texture)
-                    && !self.seen_color_rts.contains(&(texture, subresource))
-                    && !self.blit_written_rts.contains(&texture) =>
-                {
-                    ColorLoad::DontCare
-                }
-                None => ColorLoad::Load,
-            };
-        let color_load = color_load_for(self.current_color_texture, self.current_color_subresource);
+        // all of them (D3D9 clears every bound target), and without one each
+        // loads what it holds.
+        let color_load_for = |texture: MetalHandle<MTLTextureKind>| match pending_color_clear {
+            Some((r, g, b, a)) => ColorLoad::Clear { r, g, b, a },
+            None if self.dropped_samples.contains(&texture) => ColorLoad::OPAQUE_BLACK,
+            None => ColorLoad::Load,
+        };
+        let color_load = color_load_for(self.current_color_texture);
         let extra_color: [PassColorAttachment; 3] = core::array::from_fn(|i| {
             let slot = &self.current_extra_color[i];
             if !attach_color || self.current_extra_present_mask & (1 << i) == 0 {
@@ -3843,10 +3917,16 @@ impl PassState {
                 subresource: slot.subresource,
                 size: slot.size,
                 format: self.extra_attachment_format(i),
-                load: color_load_for(slot.texture, slot.subresource),
+                load: color_load_for(slot.texture),
                 store: StoreAction::Store,
             }
         });
+        if attach_color && !self.dropped_samples.is_empty() {
+            self.dropped_samples.remove(&self.current_color_texture);
+            for attachment in &extra_color {
+                self.dropped_samples.remove(&attachment.texture);
+            }
+        }
         // Metal takes the sample count of a render pass from its attachments
         // and rejects one where they disagree, so a depth surface that does
         // not match render target 0 is dropped instead of crashing the pass.
@@ -3898,22 +3978,19 @@ impl PassState {
         };
         let depth_load = match pending_depth {
             Some(value) => DepthLoad::Clear { value },
-            None if ENABLE_FIRST_USE_DONTCARE && depth_first_use => DepthLoad::DontCare,
+            None if ENABLE_FIRST_USE_DEPTH_DONTCARE && depth_first_use => DepthLoad::DontCare,
             None => DepthLoad::Load,
         };
         let stencil_load = match pending_stencil {
             Some(value) => StencilLoad::Clear { value },
-            None if ENABLE_FIRST_USE_STENCIL_DONTCARE && depth_first_use => StencilLoad::DontCare,
+            None if ENABLE_FIRST_USE_STENCIL_DONTCARE
+                && depth_first_use
+                && !self.stencil_written_textures.contains(&depth_texture) =>
+            {
+                StencilLoad::DontCare
+            }
             None => StencilLoad::Load,
         };
-        if attach_color && !self.current_color_texture.is_null() {
-            let key = (self.current_color_texture, self.current_color_subresource);
-            self.seen_color_rts.insert(key);
-        }
-        for attachment in extra_color.iter().filter(|a| a.is_bound()) {
-            let key = (attachment.texture, attachment.subresource);
-            self.seen_color_rts.insert(key);
-        }
         if !depth_texture.is_null() {
             self.seen_depth_rts.insert(depth_texture);
         }
@@ -4052,13 +4129,10 @@ impl PassState {
     ///
     /// The pass opens with `Load`. When `rect` covers the whole mip, the quad
     /// writes every texel, so the pass carries `FIRST_DRAW_COVERS` and Rule K
-    /// discards the load after the other rules have run. A pass opened with
-    /// `DontCare` would get its `Load` back from Rule A's correction, because
-    /// the upload puts its texture in the sampled set.
+    /// discards the load after the other rules have run.
     ///
     /// The destination is also entered into the read/write model the
-    /// load/store rules reason over: `blit_written_rts` so a later pass loads
-    /// the attachment instead of discarding it (Rule A), and the sampled set
+    /// load/store rules reason over: `blit_written_rts`, and the sampled set
     /// so the pass's own colour store survives Rule C even in a frame where
     /// nothing samples the texture.
     pub fn push_upload_pass_with_order<const ORDERED: bool>(
@@ -4128,7 +4202,6 @@ impl PassState {
             self.passes.insert(self.upload_pass_end, pass);
             self.upload_pass_end += 1;
         }
-        self.seen_color_rts.insert((target.texture, subresource));
         if ORDERED {
             self.blit_written_rts.insert(target.texture);
         }
@@ -4167,8 +4240,8 @@ impl PassState {
     /// counts as read
     /// (`seen_sampled_textures`, which Rules B/C consult before discarding a
     /// store). The destination of any texture-writing blit goes into
-    /// `blit_written_rts` so Rule A loads it instead of discarding the copy,
-    /// and one that can write a stencil plane into `stencil_written_textures`.
+    /// `blit_written_rts` so Rule A loads a depth surface instead of
+    /// discarding the copy, and one that can write a stencil plane into `stencil_written_textures`.
     pub fn push_pending_leading_blit(&mut self, blit: BlitCommand) {
         if let Some(src) = blit_read_texture(&blit) {
             self.note_texture_read(src);
@@ -4184,8 +4257,8 @@ impl PassState {
     ///
     /// The back buffer's `UnlockRect` and `ReleaseDC` write-back runs in the
     /// frame's leading blit list, ahead of every pass, so nothing here sees
-    /// it. Entering `texture` in `blit_written_rts` makes Rule A load it on
-    /// first use instead of discarding what the write left.
+    /// it. Entering `texture` in `blit_written_rts` keeps the per-frame record
+    /// of blit-written textures complete.
     pub fn note_blit_written(&mut self, texture: MetalHandle<MTLTextureKind>) {
         if !texture.is_null() {
             self.blit_written_rts.insert(texture);
@@ -4550,7 +4623,7 @@ impl PassState {
         // target 0 in every pass.
         self.current_depth_sample_count = 1;
         self.current_attachments
-            .remove(CurrentAttachmentFlags::DEPTH_UNSCALED);
+            .remove(CurrentAttachmentFlags::DEPTH_UNSCALED | CurrentAttachmentFlags::DEPTH_DISCARD);
         self.current_attachments
             .set(CurrentAttachmentFlags::DEPTH_HAS_STENCIL, has_stencil);
         self.current_attachments
@@ -4674,41 +4747,9 @@ impl PassState {
         // `Clear(NULL, white)` then `Clear(rects, red)` yields white
         // everywhere outside the rects. `ensure_pass_open` turns that pending
         // clear into `loadAction = Clear`; keep it so the whole RT clears
-        // first, then the rect quads overwrite the rects. Only when there is
-        // NO pending clear must the freshly opened pass load as `Load`: the
-        // rect quads write only the rects, so every other pixel shows the
-        // load action's result. That covers Rule A's first-use `DontCare` too
-        // — a region clear as the frame's first touch of the attachment
-        // otherwise presents undefined tile memory outside the rects.
-        //
-        // Crucially, only touch the load action when WE freshly opened the pass.
-        // If a pass is already open — e.g. a sequence of region clears in one
-        // frame like `Clear(NULL,green)` then `Clear(rect,red)` under a scissor
-        // — its load action is already committed (and may carry an earlier
-        // realised whole-RT Clear); rewriting it to Load here would drop that
-        // clear and the prior frame's content would load through instead.
-        let was_closed = self.current_pass_closed();
-        let had_pending_clear = self.pending_color_clear.is_some();
+        // first, then the rect quads overwrite the rects. Without one the pass
+        // loads, so every pixel outside the rects keeps what it held.
         self.ensure_pass_open();
-        if was_closed
-            && !had_pending_clear
-            && let Some(pass) = self.passes.last_mut()
-        {
-            if matches!(
-                pass.color_load,
-                ColorLoad::Clear { .. } | ColorLoad::DontCare
-            ) {
-                pass.color_load = ColorLoad::Load;
-            }
-            for attachment in pass.extra_color.iter_mut().filter(|a| a.is_bound()) {
-                if matches!(
-                    attachment.load,
-                    ColorLoad::Clear { .. } | ColorLoad::DontCare
-                ) {
-                    attachment.load = ColorLoad::Load;
-                }
-            }
-        }
         self.color_attachment_format()
     }
 
@@ -5656,9 +5697,7 @@ impl PassState {
     /// the one before it is no longer one of them. Runs after every other
     /// rule, which therefore all reasoned over the `Load`: a covered pass that
     /// discarded from the start would stop Rule E from folding a clear into it
-    /// and Rule J from joining it onto the pass before, and Rule A's
-    /// correction would put the load back whenever anything samples the
-    /// attachment, though no pixel of the result reads it.
+    /// and Rule J from joining it onto the pass before.
     pub fn discard_covered_color_loads(&mut self) {
         if !ENABLE_COVERED_COLOR_DONTCARE {
             return;
@@ -6063,46 +6102,13 @@ impl PassState {
     /// it would read tile memory that was never loaded. The revert fires for
     /// every depth and stencil discard on a texture in the session-wide
     /// sampled set, even when the sampler bind came earlier in the frame than
-    /// the attachment, trading one tile load for safety.
-    ///
-    /// For colour it fires on no Rule A discard. Pass open discards a colour
-    /// attachment only when it is the back buffer the frame started undefined
-    /// (see [`Self::is_discarded_back_buffer`]), and that texture is exempt
-    /// here, since no read before its first use makes its contents defined.
+    /// the attachment, trading one tile load for safety. Colour needs none: no
+    /// colour attachment has opened with a discard when this runs.
     pub fn finalize_load_actions(&mut self) {
-        if !ENABLE_FIRST_USE_DONTCARE && !ENABLE_FIRST_USE_STENCIL_DONTCARE {
+        if !ENABLE_FIRST_USE_DEPTH_DONTCARE && !ENABLE_FIRST_USE_STENCIL_DONTCARE {
             return;
         }
-        let undefined_backbuffer = self.undefined_backbuffer();
-        let keeps_discard = |texture: MetalHandle<MTLTextureKind>| {
-            undefined_backbuffer == Some(texture) || !self.seen_sampled_textures.contains(&texture)
-        };
         for pass in &mut self.passes {
-            if matches!(pass.color_load, ColorLoad::DontCare) && !keeps_discard(pass.color_texture)
-            {
-                pass.color_load = ColorLoad::Load;
-                if log_enabled!(target: TRACE_TARGET, Level::Trace) {
-                    trace!(
-                        target: TRACE_TARGET,
-                        "pass-load color={:#x} DontCare → Load (sampled this frame)",
-                        pass.color_texture,
-                    );
-                }
-            }
-            for attachment in pass.extra_color.iter_mut().filter(|a| a.is_bound()) {
-                if matches!(attachment.load, ColorLoad::DontCare)
-                    && !keeps_discard(attachment.texture)
-                {
-                    attachment.load = ColorLoad::Load;
-                    if log_enabled!(target: TRACE_TARGET, Level::Trace) {
-                        trace!(
-                            target: TRACE_TARGET,
-                            "pass-load color={:#x} DontCare → Load (sampled this frame)",
-                            attachment.texture,
-                        );
-                    }
-                }
-            }
             if matches!(pass.depth_load, DepthLoad::DontCare)
                 && self.seen_sampled_textures.contains(&pass.depth_texture)
             {
@@ -6134,9 +6140,10 @@ impl PassState {
     ///
     /// Scoped to this frame. D3D9 keeps depth and stencil across `Present`
     /// unless the game set `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` or created
-    /// the surface with `Discard = TRUE`; this rule discards them regardless,
+    /// the surface with `Discard = TRUE`. Rule B discards depth regardless,
     /// as a kept divergence that saves the final flush back to device memory
-    /// on TBDR (see `ENABLE_LAST_USE_DEPTH_DONTCARE`).
+    /// on TBDR (see `ENABLE_LAST_USE_DEPTH_DONTCARE`), and stencil only on a
+    /// surface the game asked to discard.
     ///
     /// Also flips `color_store` to `DontCare` on a pass whose very
     /// next consumer of the same color rt this frame begins with a
@@ -6155,9 +6162,9 @@ impl PassState {
     ///
     /// Each rule is one reverse walk over `passes`:
     /// - Rule B (`discard_last_depth_stores`): the first pass we see with a
-    ///   given `depth_texture` is the last in forward order; flip it, and
-    ///   keep flipping earlier passes on the texture while every pass after
-    ///   them uses neither depth nor stencil.
+    ///   given `depth_texture` is the last in forward order; flip its depth
+    ///   store, and keep flipping earlier passes on the texture while every
+    ///   pass after them uses neither depth nor stencil.
     /// - Rule C: maintain `next_color_use: HashMap<u64, usize>` from
     ///   color texture to the most-recently-seen pass (i.e. the next
     ///   in forward order). For pass `i`, if `next_color_use[i.color]`
@@ -6187,6 +6194,7 @@ impl PassState {
             !(frame_continues && presents_backbuffer),
             "a mid-frame flush presents nothing"
         );
+        self.note_stencil_writes();
         if ENABLE_LAST_USE_DEPTH_DONTCARE && !frame_continues {
             self.discard_last_depth_stores();
         }
@@ -6195,7 +6203,7 @@ impl PassState {
             // forward order, so the load action consulted is the one of the
             // slot the texture is bound to there.
             let mut next_color_use: FxHashMap<(MetalHandle<MTLTextureKind>, u32), (usize, usize)> =
-                FxHashMap::with_capacity_and_hasher(self.seen_color_rts.len(), FxBuildHasher);
+                FxHashMap::with_capacity_and_hasher(self.passes.len(), FxBuildHasher);
             for i in (0..self.passes.len()).rev() {
                 let attachments = self.passes[i].bound_color_attachments();
                 for attachment in attachments.iter() {
@@ -6229,23 +6237,64 @@ impl PassState {
         if ENABLE_UNUSED_DEPTH_LOAD_DONTCARE {
             self.discard_unused_depth_loads();
         }
+        // A plane Rule B dropped holds nothing D3D9 defines after the frame,
+        // so the next frame's first use loads it `DontCare` (Rule A).
+        for texture in self.stencil_dropped_at_present.drain(..) {
+            self.stencil_written_textures.remove(&texture);
+        }
         self.assign_multisample_resolves(presents_backbuffer);
     }
 
-    /// Rule B: discard the depth and stencil stores nothing later in the frame reads.
+    /// Whether a blit after pass `index` writes `texture`.
     ///
-    /// Walked back to front. A depth texture's last pass discards both
-    /// stores. So does an earlier pass on it when every later pass on the
-    /// texture discards its stores and leaves depth and stencil unused (not
-    /// tagged `USED`), and nothing running in between touches the texture
-    /// (`depth_touched_between`): those later passes read nothing of what it
-    /// stores, and `discard_unused_depth_loads` then drops their loads too.
-    /// The chain stops at the first pass from the end that uses a plane,
-    /// which keeps its `Store` for the passes before it. Sampleable and
+    /// The leading blits of every later pass, and the blits queued after the
+    /// last pass, which the submit carries in a blit-only pass of their own.
+    fn blit_writes_after(&self, index: usize, texture: MetalHandle<MTLTextureKind>) -> bool {
+        self.passes[index + 1..]
+            .iter()
+            .any(|pass| blit_list_writes(&pass.leading_blits, texture))
+            || blit_list_writes(&self.pending_leading_blits, texture)
+    }
+
+    /// Rule B: discard the depth stores nothing later in the frame reads.
+    ///
+    /// Walked back to front. A depth texture's last pass discards its depth
+    /// store. An earlier pass on it discards the same when every later pass
+    /// on the texture discards its depth store and leaves depth and stencil
+    /// unused (not tagged `USED`), and nothing running in between touches the
+    /// texture (`depth_touched_between`): those later passes read nothing of
+    /// what it stores, and `discard_unused_depth_loads` then drops their
+    /// loads too. The chain stops at the first pass from the end that uses a
+    /// plane, which keeps its `Store` for the passes before it. Sampleable and
     /// ever-sampled textures keep every store: a sampler, a blit source or a
     /// readback reads device memory. The caller skips this on a mid-frame
     /// flush, where the frame goes on.
+    ///
+    /// A stencil plane outlives the frame, as D3D9 keeps it: a game may draw
+    /// a stencil mask once and test against it in later frames, redrawing it
+    /// only when its shape changes. So every pass on a texture with a stencil
+    /// plane keeps its stencil store here, on the chain or off it, and the
+    /// unused passes of the chain keep loading it; a dead plane's store is
+    /// left to the rules that know it is dead (`discard_unwritten_stencil`,
+    /// `discard_depth_stores_before_clears`). The exception is a surface that
+    /// loses its contents at `Present`: one created with `Discard = TRUE`
+    /// (`PassDepthFlags::DISCARD`), and the one bound when a swap chain with
+    /// `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` presents
+    /// (`CurrentAttachmentFlags::DISCARD_AT_PRESENT`). Its passes on the
+    /// chain discard the stencil store with the depth one, so
+    /// `discard_unused_depth_loads` drops the stencil loads of its unused
+    /// passes too. Its last pass enters it in `stencil_dropped_at_present`,
+    /// so the next frame loads the plane `DontCare`, unless a blit after that
+    /// pass writes the plane (`blit_writes_after`).
     fn discard_last_depth_stores(&mut self) {
+        let discarded_at_present = if self
+            .current_attachments
+            .contains(CurrentAttachmentFlags::DISCARD_AT_PRESENT)
+        {
+            self.current_depth_texture
+        } else {
+            MetalHandle::NULL
+        };
         // Value: the next pass on the texture in forward order while every
         // pass on it from there on discards its stores and uses neither plane,
         // `None` once one of them keeps a store or uses a plane.
@@ -6263,6 +6312,17 @@ impl PassState {
                 }
                 Some(_) => None,
             };
+            let flags = self.passes[i].depth_flags;
+            let drops_stencil_at_present = flags.contains(PassDepthFlags::HAS_STENCIL)
+                && (flags.contains(PassDepthFlags::DISCARD) || texture == discarded_at_present);
+            // D3D9 drops a `Discard = TRUE` surface's contents when the game
+            // binds another one, so a blit into its plane after its last pass
+            // is still there at the next frame's first use. The surface bound
+            // under the present flag loses that blit at `Present`; keeping it
+            // there only costs the next frame a load.
+            let forget_stencil = drops_stencil_at_present
+                && !unused_tail.contains_key(&texture)
+                && !self.blit_writes_after(i, texture);
             let pass = &mut self.passes[i];
             let mut discarded = false;
             if let Some(reason) = reason {
@@ -6282,7 +6342,14 @@ impl PassState {
                     }
                 } else {
                     pass.depth_store = StoreAction::DontCare;
-                    pass.stencil_store = StoreAction::DontCare;
+                    if !pass.depth_flags.contains(PassDepthFlags::HAS_STENCIL)
+                        || drops_stencil_at_present
+                    {
+                        pass.stencil_store = StoreAction::DontCare;
+                    }
+                    if forget_stencil {
+                        self.stencil_dropped_at_present.push(texture);
+                    }
                     discarded = true;
                     if log_enabled!(target: TRACE_TARGET, Level::Trace) {
                         trace!(
@@ -6381,16 +6448,13 @@ impl PassState {
         })
     }
 
-    /// Discard the stencil plane of every pass on a texture whose stencil nothing has written.
+    /// Enter each texture this submission writes stencil into in `stencil_written_textures`.
     ///
-    /// First enters every texture a pass of this submission writes stencil
-    /// into (a stencil `Clear` load, or a draw or clear-quad tagged
-    /// `STENCIL_WRITTEN`) into `stencil_written_textures`, so a write
-    /// anywhere in the submission keeps every pass on that texture as it was.
-    /// A pass whose texture has a stencil plane and is still absent then
-    /// loads and stores that plane `DontCare`: the plane holds nothing D3D9
-    /// defines, and no pass reads it.
-    fn discard_unwritten_stencil(&mut self) {
+    /// A write is a stencil `Clear` load, or a draw or clear-quad tagged
+    /// `STENCIL_WRITTEN`. Runs whatever the gates say: Rule A reads the set
+    /// to keep a written plane's load across `Present`, so it has to be
+    /// filled even with [`ENABLE_UNWRITTEN_STENCIL_DONTCARE`] off.
+    fn note_stencil_writes(&mut self) {
         for pass in &self.passes {
             if !pass.depth_texture.is_null()
                 && (pass.depth_flags.contains(PassDepthFlags::STENCIL_WRITTEN)
@@ -6399,6 +6463,16 @@ impl PassState {
                 self.stencil_written_textures.insert(pass.depth_texture);
             }
         }
+    }
+
+    /// Discard the stencil plane of every pass on a texture whose stencil nothing has written.
+    ///
+    /// Runs after [`Self::note_stencil_writes`], so a write anywhere in the
+    /// submission keeps every pass on that texture as it was. A pass whose
+    /// texture has a stencil plane and is still absent from
+    /// `stencil_written_textures` loads and stores that plane `DontCare`: the
+    /// plane holds nothing D3D9 defines, and no pass reads it.
+    fn discard_unwritten_stencil(&mut self) {
         for pass in &mut self.passes {
             if pass.depth_texture.is_null()
                 || !pass.depth_flags.contains(PassDepthFlags::HAS_STENCIL)
@@ -6484,7 +6558,8 @@ impl PassState {
     /// carries `MultisampleResolve`). D3D9 allows a multisampled back buffer
     /// only with `D3DSWAPEFFECT_DISCARD`, which leaves its contents undefined
     /// after the implicit swap chain's `Present`, and everything outside a
-    /// render pass reads the resolved twin. A mid-frame flush keeps the
+    /// render pass reads the resolved twin. The next pass on it finds it in
+    /// [`Self::dropped_samples`]. A mid-frame flush keeps the
     /// samples, since the frame goes on and a later pass may load them, and
     /// so does another swap chain's `Present`, after which the next frame
     /// starts with the back buffer as this one left it. Every other target
@@ -6494,7 +6569,7 @@ impl PassState {
         let discard_backbuffer_samples =
             presents_backbuffer && self.undefined_backbuffer().is_some();
         let mut resolved: FxHashSet<(MetalHandle<MTLTextureKind>, u32)> =
-            FxHashSet::with_capacity_and_hasher(self.seen_color_rts.len(), FxBuildHasher);
+            FxHashSet::with_capacity_and_hasher(self.passes.len(), FxBuildHasher);
         for pass in self.passes.iter_mut().rev() {
             if !pass.color_msaa_texture.is_null()
                 && resolved.insert((pass.color_texture, pass.color_subresource))
@@ -6502,6 +6577,7 @@ impl PassState {
                 pass.color_resolve_texture = pass.color_resolve_view();
                 if discard_backbuffer_samples && pass.color_texture == backbuffer {
                     pass.color_store = StoreAction::DontCare;
+                    self.dropped_samples.insert(backbuffer);
                     if log_enabled!(target: TRACE_TARGET, Level::Trace) {
                         trace!(
                             target: TRACE_TARGET,
@@ -6517,6 +6593,7 @@ impl PassState {
                     attachment.resolve_texture = attachment.resolve_view();
                     if discard_backbuffer_samples && attachment.texture == backbuffer {
                         attachment.store = StoreAction::DontCare;
+                        self.dropped_samples.insert(backbuffer);
                     }
                 }
             }
@@ -6675,6 +6752,10 @@ fn merge_join(
 /// only while it is bound: a stripped attachment keeps its old extent and
 /// format, which no pass descriptor reads.
 fn attachments_match(a: &Pass, b: &Pass) -> bool {
+    // What the depth attachment is, as opposed to what the pass did with it.
+    const ATTACHMENT_DEPTH_FLAGS: PassDepthFlags = PassDepthFlags::SAMPLEABLE
+        .union(PassDepthFlags::HAS_STENCIL)
+        .union(PassDepthFlags::DISCARD);
     let color = a.color_texture == b.color_texture
         && (a.color_texture.is_null()
             || (a.color_srgb_texture == b.color_srgb_texture
@@ -6697,10 +6778,8 @@ fn attachments_match(a: &Pass, b: &Pass) -> bool {
         && (a.depth_texture.is_null()
             || (a.depth_level == b.depth_level
                 && a.depth_size == b.depth_size
-                && a.depth_flags
-                    .intersection(PassDepthFlags::SAMPLEABLE | PassDepthFlags::HAS_STENCIL)
-                    == b.depth_flags
-                        .intersection(PassDepthFlags::SAMPLEABLE | PassDepthFlags::HAS_STENCIL)));
+                && a.depth_flags.intersection(ATTACHMENT_DEPTH_FLAGS)
+                    == b.depth_flags.intersection(ATTACHMENT_DEPTH_FLAGS)));
     let binds_any = !a.color_texture.is_null()
         || !a.depth_texture.is_null()
         || a.extra_color.iter().any(PassColorAttachment::is_bound);

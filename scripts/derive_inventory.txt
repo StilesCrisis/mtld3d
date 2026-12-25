@@ -4,6 +4,8 @@ unix/conformance/src/model.rs Leg Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,H
 unix/conformance/src/model.rs Site Clone,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
 unix/conformance/src/model.rs Subtest Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
 unix/conformance/src/model.rs Variant Clone,Copy,PartialEq,Eq,PartialOrd,Ord,Debug,Hash
+unix/e2e/src/main.rs CutShort Debug,Clone,Copy,PartialEq,Eq
+unix/e2e/src/run.rs Cause Debug,Clone,Copy,PartialEq,Eq
 unix/e2e/src/run.rs ExitKind Debug,Clone,Copy,PartialEq,Eq
 unix/e2e/src/run.rs Loader Debug,Clone,PartialEq,Eq
 unix/shared/src/commands.rs BlitCommand Clone,Copy
@@ -118,6 +120,8 @@ windows/core/src/depth_stencil_state.rs DepthStencilKey Clone,Copy,PartialEq,Eq,
 windows/core/src/depth_stencil_state.rs DepthStencilSnapshot Clone,Copy,Debug
 windows/core/src/depth_stencil_state.rs StencilFaceDescription Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/depth_stencil_state.rs StencilFaceState Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/device_refs.rs RefCounts Clone,Copy,Debug,PartialEq,Eq
+windows/core/src/device_refs.rs RefHolder Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dirty_range.rs DirtyRange Clone,Copy,Debug,PartialEq,Eq,Default
 windows/core/src/dirty_rect.rs DirtyRect Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/display_mode.rs ModeRequest Clone,Copy,Debug,PartialEq,Eq
@@ -165,6 +169,7 @@ windows/core/src/dxso/link.rs Element Clone,Copy
 windows/core/src/dxso/link.rs Semantic Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dxso/opcode.rs Opcode Clone,Copy,Debug,PartialEq,Eq
 windows/core/src/dxso/reads.rs ProgramReads Clone,Copy,Default
+windows/core/src/encoder_data.rs BindDepthOpFlags Clone,Copy
 windows/core/src/encoder_data.rs DepthBinding Clone
 windows/core/src/encoder_data.rs FrameDataFlags Clone,Copy,Debug,Default,PartialEq,Eq
 windows/core/src/encoder_data.rs RtBinding Clone
@@ -251,11 +256,13 @@ windows/d3d9/src/device.rs ResetCall Clone,Copy
 windows/d3d9/src/device.rs SnapshotDirty Clone,Copy,Debug,PartialEq,Eq
 windows/d3d9/src/device.rs TextureCreateArgs Clone,Copy
 windows/d3d9/src/device/cursor.rs CursorFlags Clone,Copy,Debug,Default,PartialEq,Eq
+windows/d3d9/src/device/cursor.rs PlacedCursor Clone,Copy,PartialEq,Eq
 windows/d3d9/src/direct3d9.rs DisplayModeInfo Clone,Copy
 windows/d3d9/src/pixel_shader.rs PsUsage Clone,Copy,Debug,Default,PartialEq,Eq
 windows/d3d9/src/platform/native.rs SurfaceDc Clone,Copy
 windows/d3d9/src/platform/win32/fullscreen.rs Rect Clone,Copy
 windows/d3d9/src/platform/win32/surface_dc.rs SurfaceDc Clone,Copy
+windows/d3d9/src/private_interface.rs FrontendHold Clone,Copy
 windows/d3d9/src/stage_bindings.rs TextureSwapDelta Clone,Copy,Debug,Default,PartialEq,Eq
 windows/d3d9/src/surface.rs ImplicitKind Clone,Copy,PartialEq,Eq
 windows/d3d9/src/surface.rs SurfaceFlags Clone,Copy,Debug,Default,PartialEq,Eq

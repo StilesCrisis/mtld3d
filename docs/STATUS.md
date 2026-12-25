@@ -403,12 +403,13 @@ does less than the build Wine loads:
   resource unshared and leaves the slot null.
 - The capture hotkey is not read, which is logged once.
 - App profiles match only by a Steam app id: a host has no PE version
-  resource and no PE header, so only the `csgo`, `left4dead` and `postal2`
-  profiles can match, `postal2` by its Steam identity alone.
+  resource and no PE header, so only the `csgo`, `dungeon-siege-2`,
+  `left4dead` and `postal2` profiles can match, `dungeon-siege-2` and
+  `postal2` by their Steam identity alone.
 - No adapter monitor, and a zero adapter LUID.
-- Four exported symbols, the three factories (`Direct3DCreate9`,
-  `Direct3DCreate9Ex`, `Direct3DCreate8`) and
-  `mtld3d_set_lock_memory_source`, and one copy of the library per process.
+- Five exported symbols, the three factories (`Direct3DCreate9`,
+  `Direct3DCreate9Ex`, `Direct3DCreate8`), `mtld3d_set_lock_memory_source`
+  and `mtld3d_set_max_fps`, and one copy of the library per process.
   Of `d3d8.dll`'s exports only `Direct3DCreate8` is there.
 - The unix side's latency-critical activity is declared in the host process.
 - No crash handler and no panic hook are installed: the process's signals
@@ -493,13 +494,20 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   so a caller polling before Present can make progress. No knob.
 - An EVENT query poll can answer completed at once instead of waiting for
   the GPU. `query.eventImmediate`, off by default.
-- Depth and stencil are discarded at every `Present` on a surface nothing
-  samples. D3D9 keeps them unless the game sets
-  `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` or creates the surface with
-  `Discard = TRUE`, and neither is consulted. Keeping them costs a store and
-  a load of the depth surface every frame on a tile-based GPU. A game that
-  tests against an earlier frame's depth or stencil without clearing reads
-  undefined values. No knob.
+- Depth is discarded at every `Present` on a surface nothing samples. D3D9
+  keeps it unless the game sets `D3DPRESENTFLAG_DISCARD_DEPTHSTENCIL` or
+  creates the surface with `Discard = TRUE`. Keeping it costs a store and a
+  load of the depth surface every frame on a tile-based GPU. A game that
+  tests against an earlier frame's depth without clearing reads undefined
+  values. Stencil is not part of this divergence: a stencil plane written
+  since its surface was created (a stencil clear counts) is kept across
+  `Present`, and dropped only on a surface created with `Discard = TRUE` or
+  on the surface bound when a swap chain with the flag presents. No knob.
+- A frame that draws into a multisampled `D3DSWAPEFFECT_DISCARD` back buffer
+  without clearing it starts on opaque black, unless nothing was drawn into
+  the buffer between a mid-frame flush (a read-back, say) and its `Present`.
+  D3D9 leaves the contents undefined, and DXVK shows an earlier frame, as
+  this layer does without multisampling. No knob.
 - A partial `Lock` of a dynamic vertex buffer without
   `D3DLOCK_DISCARD` returns a pointer a queued draw may still read. Index
   buffers are not part of this divergence and keep D3D9's behaviour: such a
@@ -532,6 +540,14 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
 - The window procedure carrying cursor realization and the windowed
   auto-resize is the device window's, and follows a `Reset` that names another
   window; D3D9 subclasses the focus window instead. No knob.
+- A fullscreen device that only `D3DPOOL_MANAGED` textures still hold leaves
+  fullscreen at the `Release` that left it so; D3D9 keeps it fullscreen until
+  the last texture goes. No knob.
+- A fullscreen cursor is the system cursor at every bitmap size, except while
+  the game hides the Win32 cursor and calls `SetCursorPosition`: the overlay
+  then draws it there and the pointer stays. The reference implementations
+  decide by size: 32x32 is the system cursor, hidden with the Win32 one, and
+  any other size is drawn into the frame. No knob.
 - A rejected `Reset` leaves render target 0 on the back buffer and the
   depth stencil on the implicit surface, as a successful one does, where
   the reference implementations leave both unbound; what D3D9 itself
@@ -586,11 +602,15 @@ is in [`CONFORMANCE.md`](../unix/conformance/CONFORMANCE.md#kept-divergences).
   swap chain carries a ramp. No knob.
 - A draw whose shader library or render pipeline is still building is left
   out of its frame when everything it depends on is rebuilt every frame
-  (the discard-effect back buffer, or targets and depth or stencil planes
-  cleared in this frame and the one before), none of it was copied or
-  sampled into kept content in the last 600 frames, and no occlusion
-  query counts,
-  and appears once the build lands; D3D9 draws every call in its frame.
+  (targets, the back buffer included, and depth or stencil planes cleared
+  in this frame and the one before), none of it was copied or sampled into
+  kept content in the last 600 frames, and no occlusion query counts, and
+  appears once the build lands; D3D9 draws every call in its frame. The
+  discard-effect back buffer does not count as kept content, so a picture
+  first drawn into a target cleared every frame and then put on an uncleared
+  back buffer once can stay missing until it is drawn again. So can a
+  picture drawn in the last of several cleared frames, when the frames after
+  it no longer clear the target.
   Building inline stalls the frame for the length of a Metal compile.
   `shader.asyncCompile`, on by default.
 - The fixed-function specular add clamps its sum to [0, 1] before fog

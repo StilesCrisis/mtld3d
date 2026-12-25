@@ -17,7 +17,6 @@ mod swapchain;
 
 use core::ffi::c_void;
 
-pub use device::device9_of;
 use mtld3d_core::d3d8::{TokenStep, declaration_token_step, shader_token_step, token_count};
 
 /// The `log` target of every line this crate writes; `RUST_LOG=mtld3d::d3d8=...` scopes to it.
@@ -45,6 +44,16 @@ pub fn create8(sdk_version: u32, create9: fn() -> *mut c_void) -> *mut c_void {
     }
     log::info!(target: LOG_TARGET, "Direct3DCreate8({sdk_version}): interface created");
     direct3d8::Direct3D8::create(d3d9).cast::<c_void>()
+}
+
+/// The `IDirect3DDevice9` behind `device`, `None` when it is no live `IDirect3DDevice8` of ours.
+///
+/// # Safety
+/// `device` is null or points at a live COM object.
+#[must_use]
+pub unsafe fn device9_of(device: *mut c_void) -> Option<*mut c_void> {
+    // SAFETY: the caller's contract.
+    unsafe { device::Device8::inner_of(device) }
 }
 
 /// Read an application's token stream, a shader program or a declaration, through its end token.

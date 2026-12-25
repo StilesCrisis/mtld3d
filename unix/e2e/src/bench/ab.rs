@@ -59,7 +59,7 @@ use super::{
     shape::{self, Identity, SHAPE_RUST_LOG},
 };
 use crate::{
-    attribute::{self, BinaryOutcome, Launcher as _, Report, TestResult, Verdict},
+    attribute::{self, BinaryOutcome, Launcher as _, ListError, Report, TestResult, Verdict},
     binary::{BinaryLauncher, binary_name, stderr_tail},
     run::{ExitKind, Loader},
     select::{selected, test_id},
@@ -663,7 +663,7 @@ fn select_benches(
     for exe in &config.exes {
         let binary = binary_name(exe);
         let mut launcher = leg_launcher(&config.cand, exe, None, config.timeout, "info")?;
-        for name in launcher.list()? {
+        for name in launcher.list().map_err(ListError::message)? {
             let id = test_id(&binary, &name);
             if selected(&id, patterns) {
                 found.push(Bench {
@@ -841,10 +841,19 @@ fn run_round(
     let names: Vec<String> = benches.iter().map(|bench| bench.name.clone()).collect();
     let mut outcome = Outcome::default();
     let run = attribute::run_binary(&mut launcher, Some(names), 1, true, &mut outcome)?;
-    if run.outcome == BinaryOutcome::GpuHang {
+    if matches!(
+        run.outcome,
+        BinaryOutcome::GpuHang | BinaryOutcome::Deadlocked
+    ) {
         return Err(format!(
-            "the round under {}: the driver reported a GPU hang; no number after it can be \
-             trusted{}",
+            "the round under {}: the GPU hung; no number after it can be trusted{}",
+            dir.display(),
+            outcome.notes()
+        ));
+    }
+    if run.outcome == BinaryOutcome::Unreaped {
+        return Err(format!(
+            "the round under {}: a process did not exit after it was killed{}",
             dir.display(),
             outcome.notes()
         ));
@@ -1011,9 +1020,10 @@ fn run_shape(
     let mut watch = shape::Watch::default();
     let end = launcher.run_until(&bench.name, &mut |log, stdout| watch.look(log, stdout))?;
     let what = format!("the shape run of {} under {}", bench.id, dir.display());
-    if end.gpu_hang {
+    if let Some(hang) = &end.gpu_hang {
         return Err(format!(
-            "{what}: the driver reported a GPU hang; no number after it can be trusted"
+            "{what}: {}; no number after it can be trusted",
+            hang.describe()
         ));
     }
     if !matches!(end.kind, ExitKind::Stopped | ExitKind::Code(0)) {

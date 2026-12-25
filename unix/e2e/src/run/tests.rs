@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{ExitKind, Loader, ProcessGroup, run, run_until};
+use super::{ExitKind, Loader, ProcessGroup, Watchdog, run, run_until};
 
 const DRIVER_HANG: &str = "Caused GPU Hang Error \
     (00000003:kIOAccelCommandBufferCallbackErrorHang)";
@@ -33,7 +33,10 @@ fn run_script(path: &Path, timeout: Duration) -> (super::Exit, Duration, Vec<Str
         path,
         &[],
         &[],
-        timeout,
+        Watchdog {
+            timeout,
+            on_silence: &mut |_| {},
+        },
         &mut |line| {
             lines.push(line.to_owned());
         },
@@ -108,7 +111,10 @@ fn a_caller_that_has_what_it_wanted_stops_the_process_at_once() {
         &path,
         &[],
         &[],
-        Duration::from_secs(20),
+        Watchdog {
+            timeout: Duration::from_secs(20),
+            on_silence: &mut |_| {},
+        },
         &mut |line| {
             ready.set(ready.get() || line == "ready");
             lines.push(line.to_owned());
@@ -138,7 +144,10 @@ fn a_process_that_ends_before_the_caller_is_done_reports_its_own_exit() {
         &path,
         &[],
         &[],
-        Duration::from_secs(5),
+        Watchdog {
+            timeout: Duration::from_secs(5),
+            on_silence: &mut |_| {},
+        },
         &mut |_| {},
         &mut |_| false,
     )
@@ -154,6 +163,133 @@ fn silence_on_stdout_is_killed_after_the_timeout() {
     assert_eq!(exit.kind, ExitKind::TimedOut(timeout));
     assert_eq!(lines, ["start"]);
     assert!(elapsed < Duration::from_secs(5), "took {elapsed:?}");
+}
+
+/// The pids a run of `body` reports as silent, and whether each still ran when it did.
+fn silences(name: &str, body: &str, timeout: Duration) -> (super::Exit, Vec<(u32, bool)>) {
+    let path = script(name, body);
+    let mut heard = Vec::new();
+    let exit = run(
+        &Loader::Wine(PathBuf::from("/bin/sh")),
+        &path,
+        &[],
+        &[],
+        Watchdog {
+            timeout,
+            on_silence: &mut |pid| {
+                let id = libc::pid_t::try_from(pid).expect("child PID fits pid_t");
+                // SAFETY: signal 0 checks that the process exists and sends nothing.
+                heard.push((pid, unsafe { libc::kill(id, 0) } == 0));
+            },
+        },
+        &mut |_| {},
+    )
+    .expect("spawn sh");
+    (exit, heard)
+}
+
+#[test]
+fn a_silent_process_is_reported_once_while_it_still_runs() {
+    let timeout = Duration::from_millis(600);
+    let (exit, heard) = silences("silence", "echo start\nsleep 30\n", timeout);
+    assert_eq!(exit.kind, ExitKind::TimedOut(timeout));
+    assert_eq!(heard, [(exit.pid, true)]);
+}
+
+#[test]
+fn a_line_after_a_reported_silence_lets_the_next_one_be_reported() {
+    let timeout = Duration::from_secs(6);
+    let (exit, heard) = silences(
+        "silence-twice",
+        "echo start\nsleep 3.5\necho late\nsleep 3.5\necho end\n",
+        timeout,
+    );
+    assert_eq!(exit.kind, ExitKind::Code(0));
+    assert_eq!(heard, [(exit.pid, true), (exit.pid, true)]);
+}
+
+/// What libtest prints on stdout after 60 s of a test, as a line of a script.
+const WARNING: &str = "echo 'test a::one has been running for over 60 seconds'";
+
+#[test]
+fn libtests_slow_warning_does_not_put_off_the_report_of_a_silence() {
+    let (exit, heard) = silences(
+        "warning-in-silence",
+        &format!("echo start\nsleep 2\n{WARNING}\nsleep 2\n"),
+        Duration::from_secs(6),
+    );
+    assert_eq!(exit.kind, ExitKind::Code(0));
+    assert_eq!(heard, [(exit.pid, true)]);
+}
+
+#[test]
+fn libtests_slow_warning_puts_off_the_kill() {
+    let path = script(
+        "warning-before-kill",
+        &format!("echo start\nsleep 2\n{WARNING}\nsleep 2\n"),
+    );
+    let (exit, _, lines) = run_script(&path, Duration::from_secs(3));
+    assert_eq!(exit.kind, ExitKind::Code(0));
+    assert_eq!(lines.len(), 2);
+}
+
+/// How a run of `body` ends, and its lines, when the call at 2 s of silence outlasts the 4 s.
+fn run_past_a_slow_call(name: &str, body: &str) -> (ExitKind, Vec<String>) {
+    let path = script(name, body);
+    let mut lines = Vec::new();
+    let exit = run(
+        &Loader::Wine(PathBuf::from("/bin/sh")),
+        &path,
+        &[],
+        &[],
+        Watchdog {
+            timeout: Duration::from_secs(4),
+            on_silence: &mut |_| thread::sleep(Duration::from_secs(3)),
+        },
+        &mut |line| lines.push(line.to_owned()),
+    )
+    .expect("spawn sh");
+    (exit.kind, lines)
+}
+
+#[test]
+fn a_line_during_a_slow_report_of_the_silence_keeps_the_process() {
+    let (kind, lines) = run_past_a_slow_call(
+        "line-in-slow-call",
+        "echo start\nsleep 2.5\necho late\nsleep 3.5\n",
+    );
+    assert_eq!(kind, ExitKind::Code(0));
+    assert_eq!(lines, ["start", "late"]);
+}
+
+#[test]
+fn an_end_during_a_slow_report_of_the_silence_is_the_processes_own() {
+    let (kind, lines) = run_past_a_slow_call("end-in-slow-call", "echo start\nsleep 2.5\nexit 7\n");
+    assert_eq!(kind, ExitKind::Code(7));
+    assert_eq!(lines, ["start"]);
+}
+
+#[test]
+fn a_process_that_stays_after_closing_stdout_is_reported_too() {
+    let timeout = Duration::from_millis(600);
+    let (exit, heard) = silences(
+        "silence-closed",
+        "echo last\nexec 1>&-\nexec 2>&-\nsleep 30\n",
+        timeout,
+    );
+    assert_eq!(exit.kind, ExitKind::Hung(timeout));
+    assert_eq!(heard, [(exit.pid, true)]);
+}
+
+#[test]
+fn a_process_that_keeps_reporting_is_never_reported_silent() {
+    let (exit, heard) = silences(
+        "no-silence",
+        "for i in 1 2 3 4 5; do echo $i; sleep 0.2; done\n",
+        Duration::from_secs(2),
+    );
+    assert_eq!(exit.kind, ExitKind::Code(0));
+    assert_eq!(heard, []);
 }
 
 #[test]
@@ -269,7 +405,7 @@ fn observing_a_clean_exit_keeps_the_leader_waitable() {
     let pid = child.id();
     let mut group = ProcessGroup::new(child);
     let gpu_hang = std::sync::atomic::AtomicBool::new(false);
-    let observed = super::wait_bounded(&mut group, Duration::from_secs(2), &gpu_hang)
+    let observed = super::wait_bounded(&mut group, Duration::from_secs(2), &gpu_hang, &mut |_| {})
         .expect("observe group leader");
     assert!(matches!(observed, super::Wait::Exited));
     assert_waitable(pid);
@@ -551,6 +687,117 @@ impl Faults {
     }
 }
 
+/// Collect a script whose group no signal reaches, so the kill leaves a process that does not exit.
+fn collect_unsignalable(name: &str, body: &str) -> (super::Exit, Vec<String>) {
+    let child = Command::new("/bin/sh")
+        .arg(script(name, body))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0)
+        .spawn()
+        .expect("spawn group leader");
+    let pid = libc::pid_t::try_from(child.id()).expect("child PID fits pid_t");
+    let mut group = ProcessGroup::new(child);
+    group.faults.signal = Some(libc::EPERM);
+    let mut lines = Vec::new();
+    let exit = super::collect(
+        group,
+        Watchdog {
+            timeout: Duration::from_millis(500),
+            on_silence: &mut |_| {},
+        },
+        &mut |line| lines.push(line.to_owned()),
+        &mut |_| false,
+        |reader| thread::Builder::new().spawn(reader),
+    );
+    // SAFETY: the runner gave up on the child without reaping it, so the PID
+    // still names this fixture's own group.
+    assert_eq!(unsafe { libc::kill(-pid, libc::SIGKILL) }, 0);
+    let mut status = 0;
+    // SAFETY: status is writable and pid selects only this fixture's child.
+    assert_eq!(unsafe { libc::waitpid(pid, &raw mut status, 0) }, pid);
+    (
+        exit.expect("an unreaped process is an end of its own"),
+        lines,
+    )
+}
+
+#[test]
+fn the_ps_listing_keeps_the_process_its_children_and_its_group() {
+    let listing = "  PID  PPID  PGID STAT  ELAPSED COMMAND\n\
+                    1     0     1 Ss   10:00 /sbin/launchd\n\
+                    42    7    42 ?E   00:30 wine a.exe\n\
+                    43   42    42 S    00:30 child\n\
+                    44    1    42 S    00:30 adopted\n\
+                    421   1   421 S    00:30 other\n";
+    let rows = super::session_rows(listing, 42);
+    let kept: Vec<&str> = rows
+        .lines()
+        .map(|row| row.split_whitespace().last().expect("a column"))
+        .collect();
+    assert_eq!(kept, ["COMMAND", "a.exe", "child", "adopted"]);
+}
+
+#[test]
+fn an_unreaped_process_keeps_its_lines_stderr_and_kill_reason() {
+    let (exit, lines) = collect_unsignalable(
+        "unreaped",
+        "echo 'test a ... ok'\necho '[e2e] running b' >&2\nexec sleep 30\n",
+    );
+    assert_eq!(lines, ["test a ... ok"]);
+    assert_eq!(exit.stderr.lines().next(), Some("[e2e] running b"));
+    assert!(!exit.gpu_hang);
+    assert_eq!(
+        exit.kind.describe(),
+        "no output for 0 s, and the process did not exit"
+    );
+}
+
+#[test]
+fn an_unreaped_process_with_a_reported_hang_keeps_the_hang() {
+    let (exit, lines) = collect_unsignalable(
+        "unreaped-hang",
+        &format!(
+            "echo 'test a ... ok'\nsleep 0.1\nprintf '%s\\n' '{DRIVER_HANG}' >&2\nexec sleep 30\n"
+        ),
+    );
+    assert_eq!(lines, ["test a ... ok"]);
+    assert_eq!(exit.stderr.lines().next(), Some(DRIVER_HANG));
+    assert!(exit.gpu_hang);
+    assert_eq!(
+        exit.kind.describe(),
+        "the driver's GPU-hang report, and the process did not exit"
+    );
+}
+
+#[test]
+fn an_unreaped_process_keeps_output_without_a_newline() {
+    let (exit, lines) = collect_unsignalable(
+        "unreaped-partial",
+        "printf 'test a ... ok\\ntest b ... '\nprintf 'whole\\ntail' >&2\nexec sleep 30\n",
+    );
+    assert_eq!(lines, ["test a ... ok", "test b ... "]);
+    let stderr: Vec<&str> = exit.stderr.lines().collect();
+    assert_eq!(stderr[..2], ["whole", "tail"], "{stderr:?}");
+}
+
+#[test]
+fn a_hang_report_in_an_unterminated_line_split_across_writes_is_seen() {
+    let (exit, _) = collect_unsignalable(
+        "unreaped-partial-hang",
+        "printf 'kIOAccelCommandBuffer' >&2\nsleep 0.1\n\
+         printf 'CallbackErrorHang' >&2\nexec sleep 30\n",
+    );
+    assert!(exit.gpu_hang);
+    assert!(
+        exit.stderr
+            .starts_with("kIOAccelCommandBufferCallbackErrorHang"),
+        "{:?}",
+        exit.stderr
+    );
+}
+
 /// Invoked only by the parent test, so fatal cleanup cannot end the test runner.
 #[test]
 fn fatal_cleanup_fixture() {
@@ -612,17 +859,22 @@ fn fatal_cleanup_fixture() {
             create_fixture_phase(&Path::new(&directory).join("fault"), fault_name);
             eprintln!("[fixture] consuming reap fault armed: {fault_name}");
             let error = group.reap().expect_err("injected consuming wait failure");
-            panic!("reap returned after failed cleanup: {error}");
+            eprintln!("initial reap: {error}");
+            drop(group);
         }
         "reap" => {
             group.faults.reap = Some(libc::EIO);
             let error = group.reap().expect_err("live child cannot be reaped");
-            panic!("reap returned after failed cleanup: {error}");
+            eprintln!("initial reap: {error}");
+            drop(group);
         }
         "spawn" => {
             let error = super::collect(
                 group,
-                Duration::from_millis(10),
+                Watchdog {
+                    timeout: Duration::from_millis(10),
+                    on_silence: &mut |_| {},
+                },
                 &mut |_| {},
                 &mut |_| false,
                 |_| Err(std::io::Error::from_raw_os_error(libc::EAGAIN)),
@@ -849,7 +1101,10 @@ fn failure_to_start_either_reader_stops_and_reaps_the_owned_child() {
         let mut readers = Vec::new();
         let error = super::collect(
             ProcessGroup::new(child),
-            Duration::from_secs(1),
+            Watchdog {
+                timeout: Duration::from_secs(1),
+                on_silence: &mut |_| {},
+            },
             &mut |_| {},
             &mut |_| false,
             |reader| {
@@ -953,7 +1208,7 @@ fn stderr_chunks_do_not_restart_the_drain_deadline() {
         }
     });
     let started = Instant::now();
-    let stderr = super::drain_stderr(&chunks, Duration::from_millis(30));
+    let stderr = super::drain(&chunks, Duration::from_millis(30));
     let elapsed = started.elapsed();
     drop(chunks);
     producer.join().expect("producer retired");
@@ -976,6 +1231,7 @@ fn transient_wait_interruptions_preserve_successful_wait_kill_and_reap() {
         &mut group,
         Duration::from_secs(1),
         &std::sync::atomic::AtomicBool::new(false),
+        &mut |_| {},
     )
     .expect("normal wait retries an interruption");
     assert!(matches!(result, super::Wait::Exited));
@@ -1039,7 +1295,10 @@ fn a_direct_loader_starts_the_executable_itself_with_its_arguments() {
         &path,
         &["--list".to_owned()],
         &[],
-        Duration::from_secs(5),
+        Watchdog {
+            timeout: Duration::from_secs(5),
+            on_silence: &mut |_| {},
+        },
         &mut |line| lines.push(line.to_owned()),
     )
     .expect("spawn the script");
@@ -1056,7 +1315,10 @@ fn a_wine_loader_takes_the_executable_as_its_first_argument() {
         &path,
         &["--list".to_owned()],
         &[],
-        Duration::from_secs(5),
+        Watchdog {
+            timeout: Duration::from_secs(5),
+            on_silence: &mut |_| {},
+        },
         &mut |line| lines.push(line.to_owned()),
     )
     .expect("spawn sh");

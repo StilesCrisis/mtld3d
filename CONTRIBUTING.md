@@ -34,8 +34,9 @@ Two commands, both green before you commit:
 - `make check` is `cargo fmt --check`, clippy with `nursery` and `pedantic`,
   `make audit`, the Makefile's own tests (`test-isolation` and
   `test-e2e-discovery`), the present clock driver's (`test-clock-measure`),
-  and `make doc`. Its clippy and doc legs include `clippy-native-d3d` and
-  `doc-native-d3d`, the native build. It also runs the host (`clippy-host`)
+  the NotProton plugin's (`test-notproton`), and `make doc`. Its clippy and
+  doc legs include `clippy-native-d3d` and `doc-native-d3d`, the native
+  build. It also runs the host (`clippy-host`)
   and i686 clippy legs again, and the host-native unit tests that `make test`
   runs, on a `PERF=1` build (`clippy-perf` and `test-unit-perf`), since no
   other gate compiles the perf telemetry or the tests behind
@@ -144,7 +145,8 @@ failures among them, are counted as not run, so the total covers that
 binary's selection; each binary after it is one `SKIP <binary>::` line,
 uncounted. After a GPU hang the leg has no verdict (exit code 3, below), and
 its total counts only the results of the processes that ended before the
-hung one: what the hung process reported is neither printed nor counted.
+hung one: what the hung process reported is neither printed nor counted,
+unless it did not exit (below).
 
 A process that ends with tests unaccounted for leaves its whole stderr in the
 same directory as `<binary>-<pid>.stderr`, and every line the runner prints
@@ -167,13 +169,28 @@ the process printed after it.
 
 Process cleanup has one two-second budget from the first termination or cleanup
 attempt, including signal-error retries and the final reap. The leader stays
-unreaped until the last group signal. If cleanup cannot establish exit and reap,
-the runner reports the unresolved PID and exits immediately with infrastructure
-code 2. A survivor may still be running: macOS adopts the remaining children and
-owns their eventual reap. No background thread survives the runner to do that
-work. This bounds the runner's wait/retry loops, subject to scheduling, syscalls
-and diagnostic output; the kernel can also delay process exit while closing
-file descriptors. No further binary runs after this failure.
+unreaped until the last group signal. If cleanup cannot establish exit and
+reap, the process is unreaped: the runner names its PID, prints the `ps` state
+of it and its children (`E` is a process in its exit), reports the results it
+had delivered, fails the tests that were running in it, keeps its `.stderr` and
+`.layer-log`, and fails the leg with `e2e: UNREAPED in <binary>` and exit code
+2. After a GPU hang the line is the `e2e: GPU HANG in` one and the code 3. After
+a deadlock of the GPU driver (below) the results of the process do not count
+either, and the code is 1 when a test had failed in an earlier process. No
+further process starts, so no further binary runs. A survivor may still be
+running: macOS adopts the remaining children and owns their eventual reap. No
+background thread survives the runner to do that work.
+This bounds the runner's wait/retry loops, subject to scheduling, syscalls and
+diagnostic output; the kernel can also delay process exit while closing file
+descriptors. A failure with no process to report on, such as a reader thread
+that did not start, still exits at once with code 2.
+
+A binary that cannot list itself after a process ended with tests unaccounted
+for (`--list` hangs, fails or does not exit) has no fresh process to run them
+in: the tests running in that process fail, the process is noted with its kept
+files, and with no such test the binary's rest fails as one
+`<binary>::(tests left unrun)`. CI re-runs none of these; only a GPU hang is
+re-run ("Pull requests").
 
 An explicit driver GPU-hang report ends the leg with exit code 3 and no
 verdict, even under `FAIL_FAST=0` or when the process itself exits cleanly.
@@ -182,6 +199,17 @@ it can launch another process, and keeps both accounts of the initiating
 process. Assertions after that report are not measurements of the source: the
 later results may reflect the hosted GPU's failed state. CI re-runs such a leg
 on a fresh machine; "Pull requests" below says when.
+
+A deadlock of the CI machines' GPU driver (athei/mtld3d#1484) counts as such a
+hang, though the driver reports none. The runner reads it from the `spindump`
+of a silent process's record (below): in every sample the kernel's
+`IOGPU Completion` thread is in
+`AppleParavirtMemoryMap::releaseFromGPUPageTable` and waits for a thread of the
+test's process group that is in `AppleParavirtResourceHeap::resize`. The record
+no longer counts once a test passes after it. The results of the deadlocked
+process do not count, and the note names the tests that failed in it. A failure
+in an earlier process does count: the leg then ends with code 1 and is not
+re-run.
 
 When every test is accounted for but the process ends abnormally, the runner
 keeps its full captured stdout, stderr and exit status together in
@@ -192,9 +220,26 @@ reported in the note without changing those verdicts. Clean successful and
 expected self-exiting processes create no such file. As with stderr, the
 newest ten bundles remain in the selected log directory.
 
-In CI every end-to-end leg uploads all four kinds of file as its
+A process that reports nothing for half of `TIMEOUT` (libtest's warning that a
+test has run for over 60 seconds does not count) has its state recorded while
+it still runs, in `<binary>-<pid>.stall-log`, and the logs its children have
+open are copied beside it as `.layer-log` files. The runner names the file on
+stderr. The record holds these sections, headed `== <command>`:
+
+- `ps`, `lsof` and `sample` of every process of the group
+- `ioreg`, twice: the GPU's submitted and finished counts at the start and end
+- `mtld3d-e2e gpu-probe`: a fresh process without the layer has the GPU copy a
+  buffer. When its last line is not `copy completed`, the GPU finished no work
+  for a fresh process in that time.
+- `spindump`, with `SYSTEM_STACKS=1` (CI): the kernel and user stacks of the
+  group, of WindowServer and of the kernel
+
+The benchmarks (`--ignored`) are never recorded, since a sample would disturb
+the measurement.
+
+In CI every end-to-end leg uploads all five kinds of file as its
 `e2e-logs-<leg>` artifact on every run, kept fourteen days; the directory
-holds the ten newest `.stderr`, `.layer-log` and `.process-log` files and
+holds the ten newest files of each kept kind and
 the ten newest logs of each test binary, so a leg that restarted more than
 ten processes hands back the accounts of its last ten. A test that runs its
 workload in a child process logging into a directory of its own
@@ -663,8 +708,9 @@ Each of these rots silently when it is left for later:
   Bump the shader-cache schema for incompatible shader keys or pipeline-translation
   semantics, and the container version for binary-format changes. Programmable
   DXSO survives emitter changes; fixed-function entries rebuild on first use.
-- A new config key ships with its dispatch arm, its unit test, and its entry in
-  the `mtld3d.conf` sample with the default and a short why.
+- A new config key ships with its dispatch arm, its place in `KEYS`, its unit
+  test, and its entry in the `mtld3d.conf` sample with the default and a short
+  why. `KEYS` gives it its `MTLD3D_CONFIG_<KEY>` variable.
 - A new built-in app profile ships with the rationale for every key it sets as
   the comment on its entry in `windows/core/src/app_profile.rs` and a test that
   resolves it from each of its identities: the version strings the shipped
@@ -682,8 +728,9 @@ Each of these rots silently when it is left for later:
 
 The full set is in `docs/CONVENTIONS.md`. These are the ones a newcomer trips:
 
-- No new `MTLD3D_*` environment variable. A runtime knob is a `mtld3d.conf` key;
-  a diagnostic is a narrowed `mtld3d::*` log target consumed through `RUST_LOG`.
+- No new `MTLD3D_*` environment variable. A runtime knob is a `mtld3d.conf` key,
+  whose `MTLD3D_CONFIG_<KEY>` variable the parser derives from its name; a
+  diagnostic is a narrowed `mtld3d::*` log target consumed through `RUST_LOG`.
 - No fourth `#[allow]`. The tree carries exactly three, and complexity lints are
   never suppressed: introduce a parameter struct instead.
 - No silent failures. Every stub, fallback and catch-all arm logs once.
@@ -795,7 +842,8 @@ failure, is for a person to read, and the failed jobs are re-run by hand with
 ## What sends a pull request back
 
 - `make check` or `make test` is red, or the run was judged by the summary.
-- A new lint suppression, or a new environment variable.
+- A new lint suppression, or an environment variable other than the one a
+  config key derives.
 - A conformance regression with no re-recorded baseline and no rationale.
 - An end-to-end assertion deleted without saying which behaviour it contradicted.
 - A behaviour change that diverges from D3D9 without being written down as a
@@ -842,32 +890,33 @@ being true, edit the body rather than correcting it in a comment trail.
 
 ## Cutting a release
 
-A release is a `v*` tag, and pushing one is the whole trigger: CI drafts the
-release, attaches the two archives `make bundle` produces and the two `make
+A release is a lightweight `vX.Y.Z` tag on a commit of `main`, and pushing
+it is the whole trigger: no commit goes with it. CI drafts the release,
+attaches the three archives `make bundle` produces and the two `make
 bundle-native-d3d` produces, and leaves the body empty for the notes, which
 are written by hand. [`docs/BUILDING.md`](docs/BUILDING.md#release-bundle)
 says what each archive holds.
 
-The version lives in the `[workspace.package]` table of both `Cargo.toml`s and
-in the local-crate entries of both `Cargo.lock`s, so the bump is its own commit
-touching four files. Refresh each lock with `cargo metadata --format-version 1
---manifest-path <workspace>/Cargo.toml > /dev/null`, which rewrites the version
-lines without the dependency churn `cargo update` would bring, and check the bump
-before tagging with `make version-check TAG=vX.Y.Z`.
+The version lives only in the tag. The crates carry none, and every binary
+stamps `git describe --tags --always --match 'v[0-9]*'`, so a build at the
+tagged commit names the release. A build outside a git checkout stamps
+`unknown`, and `make bundle` and `make bundle-native-d3d` refuse it.
 
-Before the bump, measure the release against the previous one on a quiet
+Before the tag, measure the release against the previous one on a quiet
 machine with `make bench-ab BASE=<previous tag> BENCH_SET=full
 LOG_DIR=$PWD/.codex/evidence/bench-release/<version>`, which archives the runs
 and the report there. A regression it reports is fixed before the tag or named
 in the notes.
 
-Land that commit and wait for its run on `main` to go green. Then push the
-tag. The tag runs three jobs. The bundle jobs build the bundles, after the
-tag exists, because every binary stamps `git describe` and one built before
-the tag names the previous release, and each first refuses a tag whose
-version disagrees with either workspace. They run in parallel, each with one
-end-to-end leg against what it packs, four tests at a time as the e2e legs
-run:
+The commit to tag needs a run on `main` that is green or still running: the
+`release` job below waits up to 45 minutes for one that has not finished. It
+refuses a cancelled or failed run, so rerun such a run first (`gh run rerun
+<run-id>`). Then tag that commit and push the tag (`git tag vX.Y.Z
+<commit>`, `git push origin vX.Y.Z`). The tag runs three jobs. The bundle
+jobs build the bundles, after the tag exists, because every binary stamps
+`git describe` and one built before the tag names the previous release. They
+run in parallel, each with one end-to-end leg against what it packs, four
+tests at a time as the e2e legs run:
 
 - `release-native-d3d`: `make bundle-native-d3d`, then `make
   test-e2e-native-d3d PROD=1`, which links the dylib again, byte for byte
@@ -875,19 +924,20 @@ run:
 - `release-wine`: `make bundle`, then the i686 leg (`make -o windows-i686 -o
   unix-arm64 test-e2e-i686 PROD=1`), which installs the bundle's binaries
   without linking them again, and the job compares the installed files with
-  the bundle's `wine/` ones.
+  the bundle's `wine/` ones. Before the leg, `make test-notproton` checks the
+  packed NotProton plugin and, on a tag, updates an older install to it.
 
-Each hands its two archives on as an artifact. The last job, `release`,
+Each hands its archives on as an artifact. The last job, `release`,
 needs both: it refuses a commit with no green run on `main`, waiting for a
 run still going rather than rejecting it, and drafts the release with the
-four archives; it builds nothing. A red leg drafts nothing. Main's run tested
+five archives; it builds nothing. A red leg drafts nothing. Main's run tested
 the `release` profile; these legs are the only test of the files that ship.
 The ARM64X pair ships tested in the `release` profile only.
 
 A change to these jobs is run before it lands by dispatching `ci.yml` on its
 branch with `release_dry_run`: `gh workflow run ci.yml --ref <branch> -f
 release_dry_run=true`. That runs the three jobs and none of the matrix, and
-skips the version check, the wait for `main` and the draft.
+skips the wait for `main` and the draft.
 
 What is left is the notes and the publish. Group the points into sections rather
 than one flat list, give the two or three headline items a section each, and end

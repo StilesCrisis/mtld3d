@@ -159,7 +159,8 @@ fn execute_control(
         ),
         EncoderOpcode::DestroyTexture => enc.destroy_cached_texture(texture_id(payload)?),
         EncoderOpcode::DestroyBuffer => {
-            enc.destroy_cached_buffer(BufferId::from_raw(borrow::<records::IdRecord>(payload)?.id));
+            let r = borrow::<records::DestroyBufferRecord>(payload)?;
+            enc.destroy_cached_buffer(BufferId::from_raw(r.id), r.after, r.counted);
         }
         EncoderOpcode::ReadTextureColorHandle | EncoderOpcode::ReadTextureHandle => {
             let r = borrow::<records::ReadHandleRecord>(payload)?;
@@ -1018,6 +1019,7 @@ fn bind_depth(enc: &mut FrameEncoder, operand: u16, payload: &[u8]) -> Result<()
     );
     enc.set_depth_sample_count(byte(samples)?);
     enc.set_depth_unscaled(unscaled);
+    enc.set_depth_discard(flags.contains(BindDepthOpFlags::DISCARD));
     Ok(())
 }
 

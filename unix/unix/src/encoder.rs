@@ -1413,13 +1413,13 @@ struct BufferGpuState {
 /// Take the device buffer of a released `Staged` buffer out of the cache.
 ///
 /// Returns the retention entry that destroys it once the GPU has retired
-/// `seq` and every submission that bound it. A `Direct` entry wraps a CPU
+/// `after` and every submission that used it. A `Direct` entry wraps a CPU
 /// backing, which reaches the cache only through the retention queue with
 /// that backing attached, so it is left where it is.
 fn take_released_buffer(
     buffer_cache: &mut FxHashMap<BufferId, BufferGpuState>,
     buffer_id: BufferId,
-    seq: u64,
+    after: u64,
 ) -> Option<PendingResourceRetention> {
     if !buffer_cache.get(&buffer_id)?.is_staged {
         return None;
@@ -1430,7 +1430,7 @@ fn take_released_buffer(
         handle: state.device_buffer.raw(),
         page_box: None,
         staging_arc: None,
-        seq: state.last_submit_seq.max(seq),
+        seq: state.last_submit_seq.max(after),
         from_texture: false,
     })
 }
@@ -1470,6 +1470,11 @@ impl FanIndexBuffer {
 enum RetainedPages {
     Page(PageBox),
     GuestLease(GuestOwnedPage),
+    /// Length of a backing freed at its buffer's release.
+    ///
+    /// Holds no memory. It keeps the length counted toward the retention cap
+    /// for as long as the entry holds the buffer's device buffer.
+    Freed(usize),
 }
 
 impl RetainedPages {
@@ -1477,6 +1482,7 @@ impl RetainedPages {
         match self {
             Self::Page(page) => page.len(),
             Self::GuestLease(page) => page.len(),
+            Self::Freed(len) => *len,
         }
     }
 }
@@ -2362,53 +2368,24 @@ impl FrameEncoder {
         // frame's own slot allocator and buffer.
         self.visibility.resume_open_spans(self.current_submit_seq);
         mtld3d_shared::crumb!("phase:BfPassRst");
-        // The frame's default depth attachment is created at the rasterized
-        // back-buffer size so it matches the colour one exactly, and `Clear`
-        // measures the viewport against that.
-        let depth_size = if frame.depth_texture().is_null() {
-            (0, 0)
-        } else {
-            frame.render_scale().size((
-                frame.header().backbuffer_width,
-                frame.header().backbuffer_height,
-            ))
-        };
-        let depth_has_stencil = frame.flags().contains(FrameDataFlags::DEPTH_HAS_STENCIL);
+        // Keep the seen-rt sets when the previous submit was a mid-frame flush
+        // (the D3D9 frame did not end there); `finalize_submit` consumes the
+        // flag by the time this reads it.
+        let reset = frame_reset(&frame, self.prev_submit_no_present);
         // The default attachment arrives with the frame, not through a
         // `BindDepth` op, so its descriptor is set here; a bind later in the
         // frame replaces both. Without it a RESZ of the implicit surface
         // would measure a descriptor left at zero or by an earlier bind.
         self.set_depth_attachment_desc(
-            depth_size.0,
-            depth_size.1,
-            if depth_has_stencil {
+            reset.depth_size.0,
+            reset.depth_size.1,
+            if reset.depth_has_stencil {
                 PixelFormat::Depth32FloatStencil8
             } else {
                 PixelFormat::Depth32Float
             },
         );
-        // Keep the seen-rt sets when the previous submit was a mid-frame flush
-        // (the D3D9 frame did not end there); `finalize_submit` consumes the
-        // flag by the time this reads it.
-        self.pass_state
-            .reset_frame(&mtld3d_core::passes::FrameReset {
-                backbuffer: frame.backbuffer_handle(),
-                backbuffer_srgb: frame.backbuffer_srgb_handle(),
-                backbuffer_msaa: frame.backbuffer_msaa_handle(),
-                backbuffer_msaa_srgb: frame.backbuffer_msaa_srgb_handle(),
-                backbuffer_sample_count: frame.sample_count(),
-                backbuffer_size: (
-                    frame.header().backbuffer_width,
-                    frame.header().backbuffer_height,
-                ),
-                backbuffer_format: frame.backbuffer_format(),
-                backbuffer_contents: frame.backbuffer_contents(),
-                depth_texture: frame.depth_texture(),
-                depth_size,
-                depth_has_stencil,
-                render_scale: frame.render_scale(),
-                continues_frame: self.prev_submit_no_present,
-            });
+        self.pass_state.reset_frame(&reset);
         // After `reset_frame`: a replayed upload is a frame-leading blit,
         // and the rename-at-overlap bookkeeping it must not trip on still
         // holds the previous frame's draws until the reset above runs.
@@ -3853,6 +3830,7 @@ impl FrameEncoder {
         let prev_depth_has_stencil = self.pass_state.current_depth_has_stencil();
         let prev_depth_sample_count = self.pass_state.current_depth_sample_count();
         let prev_depth_unscaled = self.pass_state.current_depth_unscaled();
+        let prev_depth_discard = self.pass_state.current_depth_discard();
         for slot in 1..4usize {
             if saved.extra_matches_rt0(slot) {
                 continue;
@@ -3896,6 +3874,7 @@ impl FrameEncoder {
         // The unscaled bit was reset with the count and comes back the same
         // way; left cleared, the device's depth surface would read as scaled.
         self.pass_state.set_depth_unscaled(prev_depth_unscaled);
+        self.pass_state.set_depth_discard(prev_depth_discard);
         self.pass_state.restore_color_attachments(saved);
     }
 
@@ -3977,6 +3956,14 @@ impl FrameEncoder {
     /// clears it.
     pub fn set_depth_unscaled(&mut self, unscaled: bool) {
         self.pass_state.set_depth_unscaled(unscaled);
+    }
+
+    /// Declare whether the bound depth surface was created with `Discard = TRUE`.
+    ///
+    /// Called in lockstep with `set_depth_stencil_attachment_level`, which
+    /// clears it.
+    pub fn set_depth_discard(&mut self, discard: bool) {
+        self.pass_state.set_depth_discard(discard);
     }
 
     /// Apply a whole-target colour `Clear` whose viewport covers target 0.
@@ -4839,6 +4826,7 @@ impl FrameEncoder {
         let prev_depth_has_stencil = self.pass_state.current_depth_has_stencil();
         let prev_depth_sample_count = self.pass_state.current_depth_sample_count();
         let prev_depth_unscaled = self.pass_state.current_depth_unscaled();
+        let prev_depth_discard = self.pass_state.current_depth_discard();
         let prev_viewport = self.pass_state.viewport();
         let (prev_min_z, prev_max_z) = self.pass_state.viewport_depth_range();
 
@@ -4943,6 +4931,7 @@ impl FrameEncoder {
         // The unscaled bit was reset with the count and comes back the same
         // way; left cleared, the device's depth surface would read as scaled.
         self.pass_state.set_depth_unscaled(prev_depth_unscaled);
+        self.pass_state.set_depth_discard(prev_depth_discard);
         let (pvx, pvy, pvw, pvh) = prev_viewport;
         self.pass_state
             .set_viewport(pvx, pvy, pvw, pvh, prev_min_z, prev_max_z);
@@ -4991,6 +4980,7 @@ impl FrameEncoder {
         let prev_depth_has_stencil = self.pass_state.current_depth_has_stencil();
         let prev_depth_sample_count = self.pass_state.current_depth_sample_count();
         let prev_depth_unscaled = self.pass_state.current_depth_unscaled();
+        let prev_depth_discard = self.pass_state.current_depth_discard();
         let prev_viewport = self.pass_state.viewport();
         let (prev_min_z, prev_max_z) = self.pass_state.viewport_depth_range();
 
@@ -5048,6 +5038,7 @@ impl FrameEncoder {
         // The unscaled bit was reset with the count and comes back the same
         // way; left cleared, the device's depth surface would read as scaled.
         self.pass_state.set_depth_unscaled(prev_depth_unscaled);
+        self.pass_state.set_depth_discard(prev_depth_discard);
         let (pvx, pvy, pvw, pvh) = prev_viewport;
         self.pass_state
             .set_viewport(pvx, pvy, pvw, pvh, prev_min_z, prev_max_z);
@@ -7107,7 +7098,7 @@ impl FrameEncoder {
                 continue;
             }
             let RetainedPages::Page(pb) = pb else {
-                // The guest guard acknowledges only here, after every wrapper was destroyed.
+                // A guest guard acknowledges only here, after every wrapper was destroyed.
                 continue;
             };
             let len = pb.len();
@@ -8865,13 +8856,20 @@ impl FrameEncoder {
 
     /// Retire the device buffer of a VB/IB released without a CPU backing.
     ///
-    /// Ordered after every draw of this frame that bound the buffer, so the
-    /// destroy is gated on the current submit seq like a texture's. A buffer
-    /// no draw ever bound has no entry, and nothing to retire.
-    pub fn destroy_cached_buffer(&mut self, buffer_id: BufferId) {
-        if let Some(entry) =
-            take_released_buffer(&mut self.buffer_cache, buffer_id, self.current_submit_seq)
-        {
+    /// Ordered after every upload and draw of this frame that used the
+    /// buffer, each of which recorded its submission in the entry, a draw
+    /// that still waits for its pipeline included. The destroy waits for the
+    /// last of them, and for `after`, the submission the release names.
+    /// `counted` bytes count toward the retention cap until then. A buffer
+    /// without an entry has nothing to retire.
+    pub fn destroy_cached_buffer(&mut self, buffer_id: BufferId, after: u64, counted: u64) {
+        if let Some(mut entry) = take_released_buffer(&mut self.buffer_cache, buffer_id, after) {
+            let counted = usize::try_from(counted).expect("a buffer's length");
+            if counted != 0 {
+                self.perf.bump_vbib_retained_add(counted);
+                self.add_retained_bytes(counted);
+                entry.page_box = Some(RetainedPages::Freed(counted));
+            }
             debug!(
                 target: LOG_TARGET,
                 "buffer {:#x} left the encoder cache; its device buffer retires behind submission {}",
@@ -10144,6 +10142,45 @@ fn run_frame(
     mtld3d_shared::crumb!("phase:Submit");
     mtld3d_shared::crumb!("phase:FrameDone");
     Ok(())
+}
+
+/// The pass state's reset for the submission `frame` opens.
+///
+/// `continues_frame` says whether the submission before it was a mid-frame
+/// flush. The frame's default depth attachment is created at the rasterized
+/// back-buffer size so it matches the colour one exactly, and `Clear`
+/// measures the viewport against that.
+fn frame_reset(
+    frame: &mtld3d_core::encoder_packet::metadata::FrameView<'_>,
+    continues_frame: bool,
+) -> mtld3d_core::passes::FrameReset {
+    let backbuffer_size = (
+        frame.header().backbuffer_width,
+        frame.header().backbuffer_height,
+    );
+    let depth_size = if frame.depth_texture().is_null() {
+        (0, 0)
+    } else {
+        frame.render_scale().size(backbuffer_size)
+    };
+    mtld3d_core::passes::FrameReset {
+        backbuffer: frame.backbuffer_handle(),
+        backbuffer_srgb: frame.backbuffer_srgb_handle(),
+        backbuffer_msaa: frame.backbuffer_msaa_handle(),
+        backbuffer_msaa_srgb: frame.backbuffer_msaa_srgb_handle(),
+        backbuffer_sample_count: frame.sample_count(),
+        backbuffer_size,
+        backbuffer_format: frame.backbuffer_format(),
+        backbuffer_contents: frame.backbuffer_contents(),
+        depth_texture: frame.depth_texture(),
+        depth_size,
+        depth_has_stencil: frame.flags().contains(FrameDataFlags::DEPTH_HAS_STENCIL),
+        render_scale: frame.render_scale(),
+        continues_frame,
+        discard_depth_stencil: frame
+            .flags()
+            .contains(FrameDataFlags::DISCARD_DEPTH_STENCIL),
+    }
 }
 
 /// Finalize the frame, submit it through the native backend, and recycle the payload.

@@ -10,16 +10,20 @@
 //! `MTLD3D_CONFIG` and the Wine variables.
 //!
 //! Exit code 0 when every selected test passed, 1 when any failed or was
-//! left unrun by a failure, 2 when the runner itself could not do its job,
-//! and 3 when a GPU hang stopped the leg without a verdict. A known failure
-//! (`--known-failures`, see `known`) that fails as expected leaves the code
-//! alone; one that passes is a failure.
+//! left unrun by a failure, 2 when the runner itself could not do its job or
+//! a test process did not exit after it was killed (the `e2e: UNREAPED in`
+//! line), and 3 when a GPU hang stopped the leg without a verdict: one the
+//! driver reported, or its deadlock in the record of a silent process (see
+//! `stall`). The code after a deadlock is 1 when a test had failed in an
+//! earlier process. A known failure (`--known-failures`, see `known`) that
+//! fails as expected leaves the code alone; one that passes is a failure.
 //!
 //! Two subcommands, named as the first argument, compare two builds of the
 //! layer on the suite's benchmarks instead (see `bench`): `bench-ab` runs
 //! them against both builds and judges the result, `bench-compare` judges a
 //! directory `bench-ab` left behind. A third, `bench-shape`, checks one
-//! benchmark's frame against a frame a game dumped.
+//! benchmark's frame against a frame a game dumped. A fourth, `gpu-probe`,
+//! is the runner's own: whether a fresh process gets work done on the GPU.
 
 mod attribute;
 mod bench;
@@ -27,14 +31,17 @@ mod binary;
 mod cli;
 mod known;
 mod libtest;
+mod probe;
 mod report;
 mod run;
 mod select;
+mod stall;
+mod tool;
 
 use std::{collections::BTreeSet, path::Path, process::ExitCode};
 
 use crate::{
-    attribute::{BinaryOutcome, Launcher as _, Report as _, TestResult, Verdict},
+    attribute::{BinaryOutcome, Launcher as _, ListError, Report as _, TestResult, Verdict},
     binary::{BinaryLauncher, binary_name},
     cli::Config,
     known::KnownFailures,
@@ -42,8 +49,104 @@ use crate::{
     select::{selected, skipped, test_id},
 };
 
-/// A leg stopped after the driver reported a GPU hang, with no test verdict.
+/// A leg with a failed test.
+const FAILED_EXIT: u8 = 1;
+
+/// A leg stopped after a GPU hang, with no test verdict.
 const GPU_HANG_EXIT: u8 = 3;
+
+/// A leg stopped on a process that did not exit; the runner's infrastructure code.
+const UNREAPED_EXIT: u8 = 2;
+
+/// Why a leg was cut short.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CutShort {
+    /// The driver reported a GPU hang.
+    GpuHang,
+    /// The record of a silent process shows the paravirtual GPU driver's deadlock.
+    Deadlocked,
+    /// A test process did not exit after it was killed.
+    Unreaped,
+}
+
+impl CutShort {
+    /// The cause a binary's run ended on, if it cut the leg short.
+    const fn of(outcome: &BinaryOutcome) -> Option<Self> {
+        match outcome {
+            BinaryOutcome::Complete => None,
+            BinaryOutcome::GpuHang => Some(Self::GpuHang),
+            BinaryOutcome::Deadlocked => Some(Self::Deadlocked),
+            BinaryOutcome::Unreaped => Some(Self::Unreaped),
+        }
+    }
+
+    /// The last line of a leg cut short in `binary`, and the runner's exit code.
+    ///
+    /// CI's leg report matches the hang's line with
+    /// `^(e2e|conformance): GPU HANG in ` and has the leg run once more. A
+    /// deadlock after a failure (`red`) has no such line, since the repeat
+    /// would replace the failure.
+    fn verdict(self, binary: &str, red: bool) -> (String, u8) {
+        match self {
+            Self::GpuHang => (
+                format!("e2e: GPU HANG in {binary}; the leg was cut short and has no verdict"),
+                GPU_HANG_EXIT,
+            ),
+            Self::Deadlocked if red => (
+                format!(
+                    "e2e: Apple's paravirtual GPU driver deadlocked (athei/mtld3d#1484) in \
+                     {binary}, but tests had failed before; the leg failed"
+                ),
+                FAILED_EXIT,
+            ),
+            Self::Deadlocked => (
+                format!(
+                    "e2e: GPU HANG in {binary}; CI repeats the leg once, because Apple's \
+                     paravirtual GPU driver deadlocked (athei/mtld3d#1484)"
+                ),
+                GPU_HANG_EXIT,
+            ),
+            Self::Unreaped => (
+                format!(
+                    "e2e: UNREAPED in {binary}; a test process did not exit, and the leg failed"
+                ),
+                UNREAPED_EXIT,
+            ),
+        }
+    }
+
+    /// Why the binaries after the one that cut the leg short are skipped.
+    const fn skip_reason(self) -> &'static str {
+        match self {
+            Self::GpuHang | Self::Deadlocked => "not run after a GPU hang",
+            Self::Unreaped => "not run after an unreaped process",
+        }
+    }
+}
+
+/// Print the line of a leg cut short in `binary` and give its exit code.
+///
+/// `red` is whether a test had failed by then.
+fn end_cut_short(cause: CutShort, binary: &str, red: bool) -> ExitCode {
+    let (line, code) = cause.verdict(binary, red);
+    println!("{line}");
+    ExitCode::from(code)
+}
+
+/// The end of a leg whose `--list` of `binary` failed before any result.
+///
+/// # Errors
+///
+/// Returns the reason when the failure was anything but an unreaped process.
+fn list_failed(error: ListError, binary: &str) -> Result<ExitCode, String> {
+    match error {
+        ListError::Unreaped(message) => {
+            eprintln!("e2e: {message}");
+            Ok(end_cut_short(CutShort::Unreaped, binary, false))
+        }
+        ListError::Failed(message) => Err(message),
+    }
+}
 
 fn main() -> ExitCode {
     match real_main() {
@@ -61,6 +164,7 @@ fn real_main() -> Result<ExitCode, String> {
         Some(bench::AB) => return bench::ab_main(args.skip(1)),
         Some(bench::COMPARE) => return bench::compare_main(args.skip(1)),
         Some(bench::SHAPE) => return bench::shape_main(args.skip(1)),
+        Some(probe::PROBE) => return probe::main(),
         _ => {}
     }
     let config = cli::parse_args(args)?;
@@ -72,18 +176,22 @@ fn real_main() -> Result<ExitCode, String> {
     if let Some(known) = &known {
         let mut lists = Vec::new();
         for exe in &config.exes {
-            lists.push((binary_name(exe), new_launcher(&config, exe)?.list()?));
+            let name = binary_name(exe);
+            match new_launcher(&config, exe)?.list() {
+                Ok(list) => lists.push((name, list)),
+                Err(error) => return list_failed(error, &name),
+            }
         }
         check_known_listed(known, &lists)?;
     }
     let chosen = |id: &str| selected(id, &config.filter) && !skipped(id, &config.skip);
     let mut tally = Tally::default();
     let mut stopped_at: Option<String> = None;
-    let mut gpu_hang_at: Option<String> = None;
+    let mut cut_short: Option<(CutShort, String)> = None;
     for exe in &config.exes {
         let name = binary_name(exe);
-        if gpu_hang_at.is_some() {
-            println!("SKIP {name}:: (not run after a GPU hang)");
+        if let Some((cause, _)) = &cut_short {
+            println!("SKIP {name}:: ({})", cause.skip_reason());
             continue;
         }
         if stopped_at.is_some() {
@@ -99,8 +207,18 @@ fn real_main() -> Result<ExitCode, String> {
         let selection = if config.filter.is_empty() && config.skip.is_empty() {
             None
         } else {
-            let names: Vec<String> = launcher
-                .list()?
+            let listed = match launcher.list() {
+                Ok(listed) => listed,
+                Err(error @ ListError::Unreaped(_)) => {
+                    tally.print_summary();
+                    return list_failed(error, &name);
+                }
+                Err(error) => {
+                    tally.print_summary();
+                    return Err(error.message());
+                }
+            };
+            let names: Vec<String> = listed
                 .into_iter()
                 .filter(|test| chosen(&test_id(&name, test)))
                 .collect();
@@ -119,9 +237,9 @@ fn real_main() -> Result<ExitCode, String> {
                 },
             )?;
             tally.processes += run.processes;
-            if run.outcome == BinaryOutcome::GpuHang {
-                gpu_hang_at = Some(name.clone());
-                end = MainEnd::GpuHang;
+            if let Some(cause) = CutShort::of(&run.outcome) {
+                cut_short = Some((cause, name.clone()));
+                end = MainEnd::CutShort;
             } else if run.failed && config.fail_fast {
                 stopped_at = Some(name.clone());
                 end = MainEnd::FailFast;
@@ -162,18 +280,17 @@ fn real_main() -> Result<ExitCode, String> {
                     &mut report,
                 )?;
                 tally.processes += run.processes;
-                if run.outcome == BinaryOutcome::GpuHang {
-                    gpu_hang_at = Some(name);
+                if let Some(cause) = CutShort::of(&run.outcome) {
+                    cut_short = Some((cause, name));
                 } else if tally.failed > failed_before && config.fail_fast {
                     stopped_at = Some(name);
                 }
             }
         }
     }
-    if let Some(name) = gpu_hang_at {
+    if let Some((cause, name)) = cut_short {
         tally.print_summary();
-        println!("e2e: GPU HANG in {name}; the leg was cut short and has no verdict");
-        return Ok(ExitCode::from(GPU_HANG_EXIT));
+        return Ok(end_cut_short(cause, &name, tally.is_red()));
     }
     if tally.total() == 0 {
         if config.filter.is_empty() && config.skip.is_empty() {
@@ -186,7 +303,7 @@ fn real_main() -> Result<ExitCode, String> {
         println!("stopped after the first failure (in {name}); --no-fail-fast runs everything");
     }
     Ok(if tally.is_red() {
-        ExitCode::from(1)
+        ExitCode::from(FAILED_EXIT)
     } else {
         ExitCode::SUCCESS
     })
@@ -209,8 +326,8 @@ enum MainEnd {
     Ran,
     /// A failure under fail-fast stopped the leg.
     FailFast,
-    /// The driver reported a GPU hang: the leg stops with no verdict.
-    GpuHang,
+    /// A GPU hang or an unreaped process cut the leg short.
+    CutShort,
 }
 
 /// Fail unless every known failure is a test one of the binaries lists.
@@ -237,9 +354,10 @@ fn check_known_listed(
 ///
 /// The ones `filter` and `skip` select run apart once the main run `end`ed.
 /// After a fail-fast stop they are counted as not run instead, so the total
-/// still equals the selection. After a GPU hang nothing more is counted: the
-/// leg has no verdict, and the main run's own rest is not counted either. A
-/// run of the `#[ignore]` tests (`ignored`) selects none of them.
+/// still equals the selection. After a leg was cut short nothing more is
+/// counted: no further process starts, and the main run's own rest is not
+/// counted either. A run of the `#[ignore]` tests (`ignored`) selects none of
+/// them.
 fn known_round(
     names: Vec<String>,
     binary: &str,
@@ -248,7 +366,7 @@ fn known_round(
     ignored: bool,
     end: &MainEnd,
 ) -> KnownRound {
-    if ignored || matches!(end, MainEnd::GpuHang) {
+    if ignored || matches!(end, MainEnd::CutShort) {
         return KnownRound::Nothing;
     }
     let chosen: Vec<String> = names
@@ -280,6 +398,7 @@ fn new_launcher(config: &Config, exe: &Path) -> Result<BinaryLauncher, String> {
         config.timeout,
         Box::new(|_| {}),
     )
+    .map(|launcher| launcher.with_system_stacks(config.system_stacks))
 }
 
 // The crate root would look for `src/tests.rs`; the tests of `main.rs` live

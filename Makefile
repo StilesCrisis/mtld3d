@@ -17,7 +17,9 @@
 # (WINE_ARM64_CHECK, below).
 #
 # WINE_SDK_REQUIRE below lists what it has to hold; a runtime-only Wine is
-# refused.
+# refused. A make naming a goal that runs Wine in a test prefix also refuses a
+# Wine before Mach9 v0.8.0 while it parses, before anything is built or cloned
+# (WINE_MODESET_GOALS, below).
 #
 # The PE builds read two more paths with no default, each failing the build
 # naming it when it is unset or points at the wrong thing:
@@ -54,13 +56,21 @@ only_goals = $(if $(MAKECMDGOALS),$(if $(filter-out $(1),$(MAKECMDGOALS)),,1))
 # Wine is the default WINE_SDK. It is pinned here, as RUST_NIGHTLY is, for
 # developers and CI alike: its `:=` ignores a WINE_RELEASE in the environment,
 # and the CI actions and workflows read this line, so it keeps the form
-# `WINE_RELEASE := <tag>`. A release's asset `wine-<tag>-macos-arm64.tar.xz`
+# `WINE_RELEASE := <tag>`. A release's asset `wine-<tag>-macos-arm64-dev.tar.xz`
 # unpacks to `wine/`: the runtime, the link archives of every PE architecture,
 # and Wine's test binaries under `lib/wine/tests` with a VERSION file naming the
-# Wine they were built from. It has to be arm64-11.19-2 or later, the first
-# whose winebuild writes hybrid placeholders, which the install requires.
-# v0.7.0 needs macOS 27, carries wine-12.0-rc1-76-gaf7a71d352 and is the first
-# with the `d3d8` family, whose mtld3d tree the d3d8 tests load `d3d8.dll` from.
+# Wine they were built from. The asset without `-dev` is the runtime alone,
+# with neither tests nor link archives. `wine/` holds `wine.app`, and its
+# `bin`, `lib`, `share` and `include` are relative links into
+# `wine.app/Contents/SharedSupport/wine`, so the paths below read through them
+# and a clone of the tree (`clone_tree`) keeps them as links. It has to be
+# arm64-11.19-2 or later, the first whose winebuild writes hybrid placeholders,
+# which the install requires, and v0.7.0 or later, the first with the `d3d8`
+# family, whose mtld3d tree the d3d8 tests load `d3d8.dll` from, and v0.8.0 or
+# later, the first whose compatdb's built-in `emulate_modeset` rule keeps the
+# display mode changes of every process virtual, which the test legs rely on
+# (configure-test-prefix). v0.8.1 needs macOS 27 and carries
+# wine-12.0-rc2-99-gba2c1c0c41e, the same Wine as v0.8.0.
 #
 # The tag names the release and the baseline's `# Wine:` header the
 # `wine --version` of the Wine its tests came from, the first line of their
@@ -69,8 +79,8 @@ only_goals = $(if $(MAKECMDGOALS),$(if $(filter-out $(1),$(MAKECMDGOALS)),,1))
 # tag, `make conformance-baseline`, which fetches the new release and writes
 # its tests' version into the header, and the `Sites:` tokens of
 # unix/conformance/CONFORMANCE.md renumbered to match.
-WINE_RELEASE := v0.7.0
-WINE_RELEASE_ASSET = https://github.com/athei/mach9/releases/download/$(WINE_RELEASE)/wine-$(WINE_RELEASE)-macos-arm64.tar.xz
+WINE_RELEASE := v0.8.1
+WINE_RELEASE_ASSET = https://github.com/athei/mach9/releases/download/$(WINE_RELEASE)/wine-$(WINE_RELEASE)-macos-arm64-dev.tar.xz
 
 # Where the `wine/` tree of each release fetched is kept, one directory per tag:
 # in the directory every worktree of this repository shares, where
@@ -139,18 +149,37 @@ if ! { $(call wine_release_complete,"$$tree") ; }; then \
 fi
 endef
 
+# The release identity of this checkout, the same expression
+# `unix/shared/build.rs` stamps into the binaries, including the fallback to
+# `unknown` outside a checkout, so the two cannot drift. The release version
+# lives only in the `vX.Y.Z` tag, so `unknown` is a build with no release
+# identity.
+BUILD_ID := $(shell git describe --tags --always --match 'v[0-9]*' 2>/dev/null || echo unknown)
+
+# A bundle whose BUILD_ID is empty or `unknown` names no release, so its
+# archives could not be paired with a log or a tag. The refusal comes while
+# the Makefile is read, before the default WINE_SDK below is fetched and before
+# the production build. No target has `bundle` or `bundle-native-d3d` as a
+# prerequisite, so the command line's goals are the only way to them. A bare
+# commit hash, the stamp of a checkout with no `v[0-9]*` tag in reach, passes.
+ifneq ($(filter bundle bundle-native-d3d,$(MAKECMDGOALS)),)
+ifeq ($(filter-out unknown,$(BUILD_ID)),)
+$(error $(filter bundle bundle-native-d3d,$(MAKECMDGOALS)): the build identity is '$(BUILD_ID)'; the release version comes from a vX.Y.Z tag, so bundle from a git checkout that has the tags)
+endif
+endif
+
 # The goals that read nothing in WINE_SDK: the native build's, those that
 # format, audit, clean or set up, `setup-wine` among them, which fetches the
 # pinned release itself, `fetch`, which runs only `cargo fetch`, the two
-# Makefile tests, whose scripts name every Wine their makes use, and
+# Makefile tests, whose scripts name every Wine their makes use,
 # `clock-measure-report` and `test-clock-measure`, which read logs and run a
-# stand-in Wine. A make naming only these runs with WINE_SDK unset and
-# fetches nothing for it.
+# stand-in Wine, and `test-notproton`, which packs stand-in binaries. A make
+# naming only these runs with WINE_SDK unset and fetches nothing for it.
 WINE_FREE_GOALS := native-d3d clippy-native-d3d doc-native-d3d test-e2e-native-d3d bundle-native-d3d \
 	native-host clippy-native-host \
-	fmt fmt-check audit version-check clean clean-isolated clean-isolated-orphans clean-bench-ab \
+	fmt fmt-check audit clean clean-isolated clean-isolated-orphans clean-bench-ab \
 	upgrade upgrade-incompat setup setup-rust setup-nextest setup-dev setup-wine fetch \
-	test-isolation test-e2e-discovery clock-measure-report test-clock-measure
+	test-isolation test-e2e-discovery clock-measure-report test-clock-measure test-notproton
 
 # The default WINE_SDK, fetched here at parse time rather than by a recipe: the
 # Makefile reads WINE_SDK while it parses (WINE_SDK_IDENTITY, the ISOLATED=1
@@ -229,6 +258,65 @@ $(error `make $(firstword $(filter bench-ab clock-measure-ab,$(MAKECMDGOALS)))` 
 endif
 endif
 
+# What a target that builds, lints, documents or sets up a tree from WINE_SDK
+# checks first, so that a Wine that cannot serve is named instead of surfacing
+# as a build-script, link or loader error: the three tools, the link archives
+# of each PE architecture the builds link, the compatdb.so that loads the
+# mtld3d tree, that tree itself and the ARM64X `libntdll.a` the ARM64X link
+# takes. A runtime-only Wine, such as CrossOver's, has no winebuild or
+# archives, and an x86_64 Wine has no compatdb.so. One shell line that exits 2
+# with a message on the first thing missing.
+WINE_SDK_FILES := lib/wine/aarch64-unix/compatdb.so lib/wine/i386-windows/libwinecrt0.a \
+	lib/wine/aarch64-windows/libwinecrt0.a lib/wine/aarch64-windows/libntdll.a
+WINE_SDK_KIND  := a wine-build arm64 Wine built with its link libraries (an x86_64 Wine holds lib/wine/x86_64-unix and cannot run the ARM64X build)
+define WINE_SDK_REQUIRE
+for tool in wine wineserver winebuild; do \
+	[ -x '$(WINE_SDK)/bin/'$$tool ] || { echo "WINE_SDK=$(WINE_SDK) has no bin/$$tool; it names $(WINE_SDK_KIND)" >&2; exit 2; }; \
+done; \
+for file in $(WINE_SDK_FILES); do \
+	[ -f '$(WINE_SDK)/'$$file ] || { echo "WINE_SDK=$(WINE_SDK) holds no $$file; it names $(WINE_SDK_KIND), which carries it" >&2; exit 2; }; \
+done; \
+[ -d '$(WINE_SDK)/lib/wine/d3d9/mtld3d' ] || { echo "WINE_SDK=$(WINE_SDK) has no lib/wine/d3d9/mtld3d tree; it names a wine-build arm64 Wine, which loads mtld3d from there" >&2; exit 2; }
+endef
+
+# Whether the Wine tree $(1) is Mach9 v0.8.0 or later, whose compatdb's
+# built-in `emulate_modeset` rule keeps the tests' mode-sets off the physical
+# display, since the test prefix sets no EmulateModeset. The check is the
+# capability itself: compatdb.so names its `emulate_modeset` key, which no
+# earlier Mach9 knows, and a Wine without compatdb.so, such as CrossOver's,
+# has no such rule at all. A version would not do: a Mach9 tree holds no file
+# naming its release, and the Wine version it carries says nothing about
+# compatdb. WINE_MODESET_REQUIRE is the same check as one shell line that
+# exits 2 with a message when it fails; `configure-test-prefix` runs it on the
+# tree of its loader, and the parse-time check below on WINE_SDK.
+WINE_MODESET_RELEASE := v0.8.0
+WINE_MODESET_KNOWN = grep -qF emulate_modeset "$(1)/lib/wine/aarch64-unix/compatdb.so" 2>/dev/null
+define WINE_MODESET_REQUIRE
+$(call WINE_MODESET_KNOWN,$(1)) || { echo "$(1) is no Mach9 $(WINE_MODESET_RELEASE) or later: it has no lib/wine/aarch64-unix/compatdb.so that knows the emulate_modeset rule, which keeps the test legs' mode-sets off the display; the test, conformance and benchmark legs and clock-measure need Mach9 $(WINE_MODESET_RELEASE) or later" >&2; exit 2; }
+endef
+
+# The goals that run Wine in a test prefix. A make naming one refuses a
+# WINE_SDK before Mach9 v0.8.0 here, while it parses: before make runs any
+# prerequisite that builds or installs, before the ISOLATED=1 clone below, and
+# before `bench-ab` and `clock-measure-ab` add their base worktree or a leg
+# clones its tree. A tree that is not even what WINE_SDK_REQUIRE asks for, a
+# missing one included, is named by that check's message instead, which is
+# read only when the modeset check fails. Only the top-level make checks: the
+# one sub-make of these goals this file runs, a `conformance-baseline` leg,
+# has a parent that checked. `configure-test-prefix` still checks the tree of
+# the loader it runs, which covers a WINE_LOADER given apart from WINE_SDK and
+# a make started by another make.
+WINE_MODESET_GOALS := test test-e2e-i686 test-e2e-x86_64 test-e2e-arm64 bench bench-ab \
+	clock-measure clock-measure-ab conformance conformance-%
+ifeq ($(MAKELEVEL),0)
+ifneq ($(filter $(WINE_MODESET_GOALS),$(MAKECMDGOALS)),)
+WINE_MODESET_REFUSAL := $(shell { $(call WINE_MODESET_KNOWN,$(WINE_SDK)) || { $(WINE_SDK_REQUIRE) ; $(call WINE_MODESET_REQUIRE,$(WINE_SDK)) ; } ; } 2>&1 >/dev/null)
+ifneq ($(WINE_MODESET_REFUSAL),)
+$(error $(WINE_MODESET_REFUSAL))
+endif
+endif
+endif
+
 # Fails unless the Wine root $(1) is one mtld3d installs into: an arm64 Wine,
 # whose `lib/wine` holds `aarch64-unix`, with the mtld3d subtree of a
 # wine-build arm64 bundle. An x86_64 Wine is named as one, since it cannot run
@@ -291,27 +379,6 @@ endif
 # `windows/shim/build.rs` reads it for the link archives of whichever PE target
 # it builds for.
 export WINE_SDK
-
-# What a target that builds, lints, documents or sets up a tree from WINE_SDK
-# checks first, so that a Wine that cannot serve is named instead of surfacing
-# as a build-script, link or loader error: the three tools, the link archives
-# of each PE architecture the builds link, the compatdb.so that loads the
-# mtld3d tree, that tree itself and the ARM64X `libntdll.a` the ARM64X link
-# takes. A runtime-only Wine, such as CrossOver's, has no winebuild or
-# archives, and an x86_64 Wine has no compatdb.so. One shell line that exits 2
-# with a message on the first thing missing.
-WINE_SDK_FILES := lib/wine/aarch64-unix/compatdb.so lib/wine/i386-windows/libwinecrt0.a \
-	lib/wine/aarch64-windows/libwinecrt0.a lib/wine/aarch64-windows/libntdll.a
-WINE_SDK_KIND  := a wine-build arm64 Wine built with its link libraries (an x86_64 Wine holds lib/wine/x86_64-unix and cannot run the ARM64X build)
-define WINE_SDK_REQUIRE
-for tool in wine wineserver winebuild; do \
-	[ -x '$(WINE_SDK)/bin/'$$tool ] || { echo "WINE_SDK=$(WINE_SDK) has no bin/$$tool; it names $(WINE_SDK_KIND)" >&2; exit 2; }; \
-done; \
-for file in $(WINE_SDK_FILES); do \
-	[ -f '$(WINE_SDK)/'$$file ] || { echo "WINE_SDK=$(WINE_SDK) holds no $$file; it names $(WINE_SDK_KIND), which carries it" >&2; exit 2; }; \
-done; \
-[ -d '$(WINE_SDK)/lib/wine/d3d9/mtld3d' ] || { echo "WINE_SDK=$(WINE_SDK) has no lib/wine/d3d9/mtld3d tree; it names a wine-build arm64 Wine, which loads mtld3d from there" >&2; exit 2; }
-endef
 
 # The prefix the test legs boot, named unconditionally: ISOLATED=1 points it at
 # the clone above, otherwise it is the ambient `WINEPREFIX` or Wine's default.
@@ -657,6 +724,12 @@ export MTC_CRASH_ON_REPORT ?= 1
 export WINEDLLOVERRIDES = mscoree,mshtml=
 export WINEDEBUG=+msync
 export WINEMSYNC=1
+# The suites, the benchmarks and clock-measure each pin their options through
+# `MTLD3D_CONFIG`. An `MTLD3D_CONFIG_<KEY>` variable of the caller's shell would
+# still set an option they do not pin, so none of these reaches a recipe.
+ifneq ($(filter MTLD3D_CONFIG_%,$(.VARIABLES)),)
+unexport $(filter MTLD3D_CONFIG_%,$(.VARIABLES))
+endif
 # A Wine with the `d3d8` family (Mach9 v0.7.0 and later) gives a 32-bit process
 # Wine's d3d8 unless a rule sets `d3d8=mtld3d`, and no built-in rule does. The
 # d3d8 end-to-end tests and conformance subtests are there to run mtld3d's, so
@@ -710,17 +783,12 @@ BUNDLE_STAGE := $(CURDIR)/windows/target/bundle
 DEBUG_NAME   := mtld3d-debug.tar.xz
 DEBUG_OUT    := $(CURDIR)/windows/target/$(DEBUG_NAME)
 DEBUG_STAGE  := $(CURDIR)/windows/target/bundle-debug
-# Same expression `unix/shared/build.rs` stamps into the binaries, including the
-# fall back to the manifest version outside a checkout, so the two cannot drift.
-BUILD_ID     := $(shell git describe --tags --always 2>/dev/null || \
-                        sed -n 's/^version = "\(.*\)"/v\1/p' windows/Cargo.toml)
 
-# The tag a release is cut at. Defaults to the one on HEAD, so a checkout of a
-# tag needs no argument; the release jobs pass the ref they were triggered by,
-# and a maintainer about to cut a release passes the tag they are about to
-# create (`make version-check TAG=v0.9.0`), which is the only way to check a
-# bump before the tag exists.
-TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
+# The plugin for NotProton, packed out of the bundle's stage by
+# scripts/bundle-notproton.sh: the same binaries in the folders NotProton
+# takes them from, with the plugin files of `notproton/`.
+NOTPROTON_OUT   := $(CURDIR)/windows/target/mtld3d-notproton.tar.xz
+NOTPROTON_STAGE := $(CURDIR)/windows/target/bundle-notproton
 
 # Target naming, two vocabularies with one rule each:
 #
@@ -748,14 +816,14 @@ TAG          ?= $(shell git describe --tags --exact-match 2>/dev/null)
 # Wine install, never into a file named after the target.
 .PHONY: native-host clippy-native-host all windows windows-i686 windows-arm64x unix unix-arm64 \
 	install install-windows-i686 install-windows-arm64x install-unix-arm64 \
-	bundle version-check production-assert-gate stage stage-build stage-tests \
+	bundle production-assert-gate stage stage-build stage-tests \
 	clean-isolated clean-isolated-orphans \
 	configure-test-prefix configure-test-prefix-locked configure-test-prefix-session \
 	configure-test-prefix-boot \
 	hybrid-winebuild-check test test-unit test-e2e-i686 test-e2e-x86_64 test-e2e-arm64 \
 	test-e2e-native-d3d \
 	bench bench-ab bench-compare bench-shape clean-bench-ab bench-host bench-host-build \
-	clock-measure clock-measure-ab clock-measure-report test-clock-measure \
+	clock-measure clock-measure-ab clock-measure-report test-clock-measure test-notproton \
 	cache-inventory \
 	conformance conformance-i686 conformance-x86_64 \
 	conformance-baseline conformance-baseline-i686 conformance-baseline-x86_64 \
@@ -1352,43 +1420,6 @@ $(if $(3),$(call PE_PAIR_INSTALL,$$dir,$(3),aarch64-windows,x86_64-windows) ; )\
 $(call UNIX_INSTALL,$$dir,$(4),$(UNIX_WINEDIR_arm64))
 endef
 
-# The gate a release tag has to pass. Every shipped binary stamps `git describe`
-# (BUILD_ID above), so a tag that disagrees with the version the workspaces
-# carry ships DLLs naming a release nobody published, and nothing says so until
-# a user reports a version that does not exist. The locks are read alongside the
-# manifests because they record the version of every local crate: a bump that
-# refreshed one workspace's lock and not the other leaves the tree disagreeing
-# with itself.
-#
-# A local crate is one the lock gives no `source`. Clearing the name on that
-# line is what keeps a registry crate's own version out of the comparison, since
-# every package but ours has one.
-define LOCK_VERSIONS
-function chk() {
-    if (n != "" && v != "\"" w "\"") {
-        printf "version-check: %s records %s for %s, the manifest says \"%s\"\n", \
-            FILENAME, v, n, w
-        e = 1
-    }
-    n = ""; v = ""
-}
-/^name = /    { n = $$3 }
-/^version = / { v = $$3 }
-/^source = /  { n = "" }
-/^$$/         { chk() }
-END           { chk(); exit e }
-endef
-export LOCK_VERSIONS
-
-version-check:
-	test -n "$(TAG)" || { echo "version-check: HEAD carries no tag and none was given; pass the tag you are about to create, TAG=vX.Y.Z" >&2; exit 2; }
-	for ws in windows unix; do \
-		manifest=$$(sed -n 's/^version = "\(.*\)"/v\1/p' $$ws/Cargo.toml | head -1) ; \
-		test "$$manifest" = "$(TAG)" || { echo "version-check: $$ws/Cargo.toml says $$manifest, the tag says $(TAG)" >&2; exit 1; } ; \
-		awk -v w="$${manifest#v}" "$$LOCK_VERSIONS" $$ws/Cargo.lock >&2 || exit 1 ; \
-	done
-	echo "version-check: $(TAG) matches both workspaces"
-
 # Distribution bundle, serving both install routes (see INSTALL.md, which is
 # shipped inside): wine/ mirrors a Wine installation's lib/wine/ with every
 # PE builtin-marked (drop-in for a Wine tree the user owns), while native/
@@ -1401,11 +1432,12 @@ version-check:
 # is the ARM64X build's hybrid one, which a native ARM64 process accepts as
 # well as an x64 one, and the 32-bit marker is in `syswow64/`.
 #
-# Two archives come out of one run: the bundle users install, and the symbols
-# that make a crash report from one of them readable.
+# Three archives come out of one run: the bundle users install, the same
+# binaries as a plugin for NotProton, and the symbols that make a crash report
+# from one of them readable.
 bundle: all
 	$(call PRODUCTION_ASSERT_CHECK,$(ASSERT_GATE_FILES))
-	rm -rf $(BUNDLE_STAGE) $(BUNDLE_OUT) $(DEBUG_STAGE) $(DEBUG_OUT)
+	rm -rf $(BUNDLE_STAGE) $(BUNDLE_OUT) $(NOTPROTON_STAGE) $(NOTPROTON_OUT) $(DEBUG_STAGE) $(DEBUG_OUT)
 	mkdir -p $(BUNDLE_STAGE)/wine/i386-windows
 	mkdir -p $(BUNDLE_STAGE)/wine/aarch64-windows
 	mkdir -p $(BUNDLE_STAGE)/wine/$(UNIX_WINEDIR_arm64)
@@ -1442,18 +1474,18 @@ bundle: all
 	cp -c $(CURDIR)/LICENSE                $(BUNDLE_STAGE)/
 	# The identity every binary stamps has to be this build's: a bundle
 	# assembled from a stale target dir is how a release ships DLLs naming the
-	# previous tag, and neither the version gate nor the archive itself can see
-	# that. A binary carries exactly one of these, so finding this one is
-	# enough. The prefix markers are winebuild placeholders holding no code,
-	# so they carry no stamp and are not swept.
-	test -n "$(BUILD_ID)" || { echo "bundle: this build has no identity to check the binaries against" >&2; exit 1; }
+	# previous tag, and the archive itself cannot show that. A binary carries
+	# exactly one of these, so finding this one is enough. The prefix markers
+	# are winebuild placeholders holding no code, so they carry no stamp and
+	# are not swept.
 	for f in $(BUNDLE_STAGE)/wine/i386-windows/*.dll \
 	         $(BUNDLE_STAGE)/wine/aarch64-windows/*.dll \
 	         $(BUNDLE_STAGE)/wine/$(UNIX_WINEDIR_arm64)/mtld3d.so ; do \
 		LC_ALL=C grep -a -q -F "$(BUILD_ID)" $$f || { echo "bundle: $$f is not stamped $(BUILD_ID); it was built at another commit, rebuild it" >&2; exit 1; } ; \
 	done
 	tar -cJf $(BUNDLE_OUT) -C $(BUNDLE_STAGE) wine native prefix-markers mtld3d.conf INSTALL.md LICENSE
-	# The symbols for exactly these binaries, as a second archive. Laid out by
+	scripts/bundle-notproton.sh '$(BUNDLE_STAGE)' '$(BUILD_ID)' '$(NOTPROTON_STAGE)' '$(NOTPROTON_OUT)'
+	# The symbols for exactly these binaries, as a third archive. Laid out by
 	# arch alone, with no wine/native split: debug info has no install route, and
 	# the two d3d9.dll flavors are one binary with one `.pdb`.
 	mkdir -p $(DEBUG_STAGE)/i386-windows
@@ -1683,13 +1715,21 @@ endef
 # as the session's desktop (unix/conformance/CONFORMANCE.md, "The test
 # binaries"). The lock keeps a configure from booting a second server beside
 # it, but the restart still ends the session for every run in this prefix.
+#
+# A Wine before Mach9 v0.8.0 is refused before the prefix is touched
+# (WINE_MODESET_REQUIRE): nothing would keep the tests' mode-sets off the
+# display. A make naming one of WINE_MODESET_GOALS refused it while it parsed;
+# this check reads the loader's tree instead, so a leg in a tree of its own is
+# checked against its clone, and a WINE_LOADER given apart from WINE_SDK
+# against the Wine it names.
 configure-test-prefix:
 	[ -x '$(WINE_LOADER)' ] || { echo "$(WINE_LOADER) is no Wine loader; WINE_SDK names the Wine the test, conformance and benchmark legs run under" >&2; exit 2; }
+	tree=$$(dirname "$$(dirname '$(WINE_LOADER)')"); $(call WINE_MODESET_REQUIRE,$$tree)
 	mkdir -p $(TEST_PREFIX)
 	lockf -k $(TEST_PREFIX_LOCK) $(MAKE) configure-test-prefix-locked
 
 # Runs only while that lock is held. A prefix whose persistent wineserver is up
-# and whose three keys read back through it is configured, and there is nothing
+# and whose two keys read back through it is configured, and there is nothing
 # to restart. `wineserver -k0` is the server probe: it sends signal 0 to
 # whatever holds the server's lock file, so it reports whether a server runs
 # without touching one and without blocking, which `-w` cannot do here since
@@ -1699,7 +1739,7 @@ configure-test-prefix:
 # that finds no server also proves this prefix has no test process attached to
 # one.
 #
-# A prefix with no server whose registry file already holds the three values
+# A prefix with no server whose registry file already holds the two values
 # (a clone of a configured prefix, or one whose server a finished run stopped)
 # needs no session to write them and so no restart: the server it boots reads
 # them before it enumerates the display. It only needs its persistent server
@@ -1708,12 +1748,10 @@ configure-test-prefix:
 configure-test-prefix-locked:
 	if $(WINE_SERVER) -k0 >/dev/null 2>&1 \
 		&& $(call WINE_REG_IS,'HKCU\Software\Wine\WineDbg',ShowCrashDialog,0x0) \
-		&& $(call WINE_REG_IS,'HKCU\Software\Wine\X11 Driver',EmulateModeset,Y) \
 		&& $(call WINE_REG_IS,'HKCU\Software\Wine\Mac Driver',RetinaMode,Y); \
 	then exit 0; fi; \
 	if ! $(WINE_SERVER) -k0 >/dev/null 2>&1 \
 		&& $(call WINE_REG_FILE_IS,Software\\Wine\\WineDbg,"ShowCrashDialog"=dword:00000000) \
-		&& $(call WINE_REG_FILE_IS,Software\\Wine\\X11 Driver,"EmulateModeset"="Y") \
 		&& $(call WINE_REG_FILE_IS,Software\\Wine\\Mac Driver,"RetinaMode"="Y"); \
 	then $(MAKE) configure-test-prefix-boot; exit; fi; \
 	$(MAKE) configure-test-prefix-session
@@ -1732,14 +1770,15 @@ configure-test-prefix-boot:
 
 configure-test-prefix-session:
 	# Keep automated tests non-interactive and independent of mutable prefix
-	# display settings. EmulateModeset prevents physical host mode changes;
-	# RetinaMode keeps Win32 monitor geometry in the same physical-pixel space
-	# as mtld3d's adapter modes. The first `reg add` also creates the prefix if
-	# it does not exist yet, which is the case on a fresh machine. Quiet when
-	# it works, since the prefix boot chatters; everything Wine said when it
-	# does not, since that is the only account of why.
+	# display settings. RetinaMode keeps Win32 monitor geometry in the same
+	# physical-pixel space as mtld3d's adapter modes. No registry value keeps
+	# the tests' mode-sets off the physical display: compatdb's built-in
+	# `emulate_modeset` rule (Mach9 v0.8.0 and later) does, in every process,
+	# and wins over the registry's EmulateModeset. The first `reg add` also
+	# creates the prefix if it does not exist yet, which is the case on a fresh
+	# machine. Quiet when it works, since the prefix boot chatters; everything
+	# Wine said when it does not, since that is the only account of why.
 	$(call WINE_REG_ADD,'HKCU\Software\Wine\WineDbg' /v ShowCrashDialog /t REG_DWORD /d 0 /f)
-	$(call WINE_REG_ADD,'HKCU\Software\Wine\X11 Driver' /v EmulateModeset /t REG_SZ /d Y /f)
 	$(call WINE_REG_ADD,'HKCU\Software\Wine\Mac Driver' /v RetinaMode /t REG_SZ /d Y /f)
 	# A wineserver session enumerates the display once, when its desktop
 	# starts, and serves that geometry to every process in it afterwards. The
@@ -1834,13 +1873,21 @@ test-unit:
 # The default run keeps fail-fast: there the first failure is a regression to
 # fix, not a survey to read.
 #
+# A process silent for half of TIMEOUT, libtest's warnings about slow tests
+# aside, has its state recorded while it still runs, before the runner kills
+# it: a <binary>-<pid>.stall-log in the log directory, beside copies of the
+# logs its children have open.
+# SYSTEM_STACKS=1 adds the user and kernel stacks of those processes, of
+# WindowServer and of the kernel, through `sudo -n spindump`. CI sets it; it
+# needs a sudo that asks for no password.
+#
 # FILTER='<patterns>' narrows the run to the tests whose id (`<binary>::<test
 # path>`, e.g. `e2e::msaa::resolve_counts_edge_pixels`) contains any of the
 # whitespace-separated patterns: `msaa::` is one file, `stencil` every test
 # with the word. A filter that selects nothing passes.
 JOBS ?= 4
 TIMEOUT ?= 120
-E2E_FLAGS := --jobs $(JOBS) --timeout $(TIMEOUT) $(if $(filter 0,$(FAIL_FAST))$(SCALE),--no-fail-fast) $(if $(FILTER),--filter '$(FILTER)') $(if $(LOG_DIR),--log-dir '$(LOG_DIR)')
+E2E_FLAGS := --jobs $(JOBS) --timeout $(TIMEOUT) $(if $(filter 0,$(FAIL_FAST))$(SCALE),--no-fail-fast) $(if $(FILTER),--filter '$(FILTER)') $(if $(LOG_DIR),--log-dir '$(LOG_DIR)') $(if $(filter 1,$(SYSTEM_STACKS)),--system-stacks)
 
 # The test binaries of one PE arch, from cargo's own account of what it built:
 # `cargo test --no-run` prints one JSON message per artifact, and the test
@@ -1950,7 +1997,8 @@ LEG_SUBMAKE = $(MAKE)
 # install into its `sdk` (a LEG_INSTALL of `$(1)/sdk`). Takes down what an
 # earlier run left, clones WINE_SDK, installs into the clone, boots the prefix
 # and configures it. The boot's output goes to a file beside the prefix and is
-# shown when it fails.
+# shown when it fails. A make naming a goal that runs it refuses a
+# WINE_SDK before Mach9 v0.8.0 before this starts (WINE_MODESET_GOALS).
 define LEG_TREE_SETUP
 $(WINE_SDK_REQUIRE) ; \
 root='$(1)' ; \
@@ -2466,11 +2514,11 @@ BENCH_BASE_DIR := $(BENCH_CHECKOUT)/.codex/worktrees/bench-base-$(BENCH_BASE_SHO
 # The tree a run of the earlier layout, a Wine tree per leg, left in the base
 # worktree; each run takes it down.
 BENCH_BASE_ISO := $(BENCH_BASE_DIR)/.wine-isolated
-# The stamp `unix/shared/build.rs` compiles in: `git describe --tags --always`
-# of the commit, never `--dirty`, so a candidate with uncommitted changes
-# carries its commit's stamp.
-BENCH_BASE_STAMP := $(shell git describe --tags --always $(BENCH_BASE_SHA))
-BENCH_CAND_STAMP := $(shell git describe --tags --always)
+# The stamp `unix/shared/build.rs` compiles in: `git describe --tags --always
+# --match 'v[0-9]*'` of the commit, never `--dirty`, so a candidate with
+# uncommitted changes carries its commit's stamp.
+BENCH_BASE_STAMP := $(shell git describe --tags --always --match 'v[0-9]*' $(BENCH_BASE_SHA))
+BENCH_CAND_STAMP := $(shell git describe --tags --always --match 'v[0-9]*')
 BENCH_AB_OUT := $(if $(filter clock-measure-ab,$(AB_GOAL)),$(CLOCK_ROOT),$(BENCH_AB_ROOT))/$(BENCH_BASE_SHORT)-vs-$(BENCH_CAND_SHORT)-$(shell date +%Y%m%d-%H%M%S)
 # Whether BASE carries the host emitter benchmark, read from its Makefile in
 # git, since its worktree may not exist yet.
@@ -2568,12 +2616,36 @@ bench-compare:
 # `make clock-measure-report CLOCK_DIR=<dir>` prints the table of a run's
 # directory again and rewrites its `report.md` and each run's `summary.txt`.
 #
+# CLOCK_MODESET=1 runs the cases of either target with real mode-sets: the
+# driver adds the compatdb rule `exe=*;emulate_modeset=false` after the
+# WINE_COMPATDB rules of every Wine process it starts, so a fullscreen case's
+# rate switches the display, and each run starts a Wine session of its own,
+# whose desktop builds the display's own mode list under the rule. It fails a
+# run whose Wine output lacks compatdb's line for the rule, which a Wine
+# before Mach9 v0.8.0 does not print, a run whose layer logged that the mode
+# set was refused, and a run of a case that asks for a rate whose layer's last
+# `display at <N> Hz` line names another, as it does after an emulated mode
+# set. A display whose mode CoreGraphics stops reporting after a run fails it
+# and stops the batch, as one left in another mode does. Its default cases
+# are the fixed-rate ones (CLOCK_MODESET_CASES): fullscreen at 50, 59.94 and
+# 60 Hz, each with a clock at the rate and about a thousandth below and above
+# it. Without it every process keeps compatdb's built-in rule, which keeps
+# mode-sets virtual, as `make test` does. Either way a run after which the
+# main display is not back in the mode the batch started in fails and stops
+# the batch.
+#
 # The screen, the display's rate and the window's focus are part of what
 # they measure: nothing else may run meanwhile, and the display stays awake.
-CLOCK_CASES ?= full_50hz full_59_94hz full_60hz full_119_98hz full_120hz full_144hz full_240hz long_120hz
+CLOCK_MODESET ?=
+CLOCK_MODESET_CASES := full50_49_95hz full50_50hz full50_50_05hz full59_59_88hz full59_59_94hz full59_60hz \
+	full60_59_94hz full60_60hz full60_60_06hz
+CLOCK_CASES ?= $(if $(filter 1,$(CLOCK_MODESET)),$(CLOCK_MODESET_CASES),full_50hz full_59_94hz full_60hz full_119_98hz full_120hz full_144hz full_240hz long_120hz)
 CLOCK_ROUNDS ?= 1
 CLOCK_CONF := $(BENCH_CONF);debug.mainThreadChecker=false$(if $(BENCH_CONFIG),;$(BENCH_CONFIG))
-CLOCK_LOG_FILTER := warn,mtld3d::unix=info,mtld3d::unix::present=trace
+# `mtld3d::d3d9::display=info` keeps the mode-set lines, among them the one
+# that says the rate a case asked for is not listed, which fails a
+# CLOCK_MODESET=1 run.
+CLOCK_LOG_FILTER := warn,mtld3d::unix=info,mtld3d::unix::present=trace,mtld3d::d3d9::display=info
 CLOCK_SCRIPT := python3 -I '$(CURDIR)/scripts/clock-measure.py'
 # The variables each leg's build sub-make is given, as BENCH_LEG_MAKE.
 CLOCK_LEG_MAKE = PROD=1 PERF=0 WINE_SDK='$(WINE_SDK)'
@@ -2586,10 +2658,14 @@ clock_bin_copy = rm -rf '$(1)/bin' && mkdir -p '$(1)/bin' && \
 # $(1) = a run's directory. The driver's `run` command; each target adds its
 # Wine, prefix and legs.
 clock_run = $(CLOCK_SCRIPT) run --out '$(1)' --exe '$(1)/bin/clock_measure.exe' --cases '$(CLOCK_CASES)' \
-	--rounds $(CLOCK_ROUNDS) --config '$(CLOCK_CONF)' --log-filter '$(CLOCK_LOG_FILTER)'
+	--rounds $(CLOCK_ROUNDS) --config '$(CLOCK_CONF)' --log-filter '$(CLOCK_LOG_FILTER)' \
+	$(if $(filter 1,$(CLOCK_MODESET)),--modeset)
 ifneq ($(filter clock-measure clock-measure-ab,$(MAKECMDGOALS)),)
 ifneq ($(ARCH),i686)
 $(error ARCH=$(ARCH): the present clock probe is the i686 program against the i686 build; run it without ARCH)
+endif
+ifneq ($(filter-out 1,$(CLOCK_MODESET)),)
+$(error CLOCK_MODESET=$(CLOCK_MODESET): 1 runs the cases with real mode-sets, and empty with emulated ones)
 endif
 endif
 # The driver ends each run's Wine session with `wineserver -k`, which in a
@@ -2599,7 +2675,7 @@ ifneq ($(filter clock-measure,$(MAKECMDGOALS)),)
 ifneq ($(ISOLATED),1)
 $(error `make clock-measure` ends every Wine process of its prefix after each run; run it with ISOLATED=1)
 endif
-CLOCK_STAMP := $(shell git describe --tags --always)
+CLOCK_STAMP := $(shell git describe --tags --always --match 'v[0-9]*')
 CLOCK_OUT := $(CLOCK_ROOT)/$(shell git rev-parse --short=12 HEAD)$(if $(shell git status --porcelain --untracked-files=no),-dirty)-$(shell date +%Y%m%d-%H%M%S)
 endif
 # A BASE whose presenter traces no clock ticks has nothing for the driver to read.
@@ -2837,7 +2913,8 @@ NATIVE_D3D_DYLIB_REL = windows/target/native/$(UNIX_NATIVE_TARGET)/$(PROFILE)/li
 NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
 # The symbols `libd3d9.dylib` exports, and the only ones it may: the link
 # exports these and NATIVE_EXPORT_GATE fails a dylib that exports another.
-NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source
+NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source \
+	_mtld3d_set_max_fps
 # Writes the `.dSYM` of a staged or bundled dylib; a variable so the
 # Makefile's own tests can stage a file that is no Mach-O image.
 DSYMUTIL := dsymutil
@@ -2952,7 +3029,6 @@ bundle-native-d3d: native-d3d
 	rm -rf '$(NATIVE_D3D_BUNDLE_STAGE)' '$(NATIVE_D3D_BUNDLE_OUT)' '$(NATIVE_D3D_DEBUG_STAGE)' '$(NATIVE_D3D_DEBUG_OUT)'
 	mkdir -p '$(NATIVE_D3D_BUNDLE_STAGE)' '$(NATIVE_D3D_DEBUG_STAGE)'
 	cp -c '$(NATIVE_D3D_DYLIB)' '$(NATIVE_D3D_BUNDLE_STAGE)/libd3d9.dylib'
-	test -n "$(BUILD_ID)" || { echo "bundle-native-d3d: this build has no identity to check the binary against" >&2; exit 1; }
 	LC_ALL=C grep -a -q -F "$(BUILD_ID)" '$(NATIVE_D3D_BUNDLE_STAGE)/libd3d9.dylib' || { echo "bundle-native-d3d: libd3d9.dylib is not stamped $(BUILD_ID); it was built at another commit, rebuild it" >&2; exit 1; }
 	cp -c '$(CURDIR)/NATIVE.md' '$(NATIVE_D3D_BUNDLE_STAGE)/README.md'
 	cp -c '$(CURDIR)/mtld3d.conf' '$(CURDIR)/LICENSE' '$(NATIVE_D3D_BUNDLE_STAGE)/'
@@ -2972,6 +3048,13 @@ test-isolation:
 
 test-e2e-discovery:
 	python3 scripts/test-e2e-discovery.py
+
+# The NotProton plugin: the layout of its archive and its update script, on
+# archives packed from stand-in binaries and a server on the loopback
+# interface. NOTPROTON_ARCHIVE=<mtld3d-notproton.tar.xz> also checks that
+# archive, as CI does with the one it releases.
+test-notproton:
+	$(if $(NOTPROTON_ARCHIVE),NOTPROTON_ARCHIVE='$(abspath $(NOTPROTON_ARCHIVE))') python3 -I scripts/test-notproton.py
 
 # rustdoc's own lints, which no other target sees: broken and private intra-doc
 # links, malformed HTML in doc comments. `audit` gates the *shape* of a doc block
@@ -3023,12 +3106,16 @@ check:
 	$(MAKE) test-isolation
 	$(MAKE) test-e2e-discovery
 	$(MAKE) test-clock-measure
+	$(MAKE) test-notproton
 	$(MAKE) test-unit-perf
 	$(MAKE) doc
 
 clean:
 	cd windows && cargo +$(RUST_STABLE) clean
 	cd unix && cargo +$(RUST_STABLE) clean
+
+# Where a Mach9 tree from v0.8.0 on keeps its tools, below its root.
+WINE_APP_BIN := wine.app/Contents/SharedSupport/wine/bin
 
 # Take down what ISOLATED=1 left under the isolated root $(1): the Wine session
 # of its private prefix first, then the clones. Three steps, because a session
@@ -3051,7 +3138,10 @@ clean:
 # already gone is still taken down, and how one that did not answer `-k` ends:
 # SIGTERM, five seconds, SIGKILL. A server is recognised by its executable path
 # (`ps -o comm=`, one field however many spaces it holds), never by splitting a
-# command line into words.
+# command line into words. In a Mach9 tree from v0.8.0 on that path is either
+# the clone's `bin/wineserver`, for a server started by that name, or the one
+# inside its `wine.app` (WINE_APP_BIN), for one the loader started: the loader
+# finds the server beside its own libraries, whose path it resolves.
 #
 # Whatever is left is matched by what it holds open. A service process carries
 # the Windows path `C:\windows\system32\winedevice.exe` as its `comm`, so its
@@ -3087,8 +3177,9 @@ if [ -x "$$iso_root/sdk/bin/wineserver" ]; then \
 	kill -9 $$ender 2>/dev/null || true ; \
 	wait $$ender 2>/dev/null || true ; \
 fi ; \
-for pid in $$(pgrep -f '/\.wine-isolated/sdk/bin/wineserver'); do \
-	[ "$$(ps -o comm= -p $$pid 2>/dev/null)" = "$$iso_root/sdk/bin/wineserver" ] || continue ; \
+for pid in $$(pgrep -f '/\.wine-isolated/sdk/.*bin/wineserver'); do \
+	comm=$$(ps -o comm= -p $$pid 2>/dev/null) ; \
+	[ "$$comm" = "$$iso_root/sdk/bin/wineserver" ] || [ "$$comm" = "$$iso_root/sdk/$(WINE_APP_BIN)/wineserver" ] || continue ; \
 	kill $$pid 2>/dev/null || true ; \
 	for i in 1 2 3 4 5 6 7 8 9 10; do \
 		kill -0 $$pid 2>/dev/null || break ; \
